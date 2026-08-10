@@ -34,8 +34,23 @@ from gr00t.model.modules.g1_spatial_ref_head import (
     G1SpatialActionDecoder,
     G1SpatialConditioner,
     build_group_loss_weight,
+    g1_spatial_physics_losses,
     parse_action_groups,
+    project_quat_group_in_action,
 )
+
+
+def _require_finite_g1_tensor(name: str, tensor: torch.Tensor) -> None:
+    """Fail before an invalid G1 batch can corrupt optimizer state."""
+
+    finite = torch.isfinite(tensor)
+    if bool(finite.all()):
+        return
+    invalid = int((~finite).sum().item())
+    raise FloatingPointError(
+        f"Non-finite G1 tensor {name}: invalid={invalid}/{tensor.numel()}, "
+        f"shape={tuple(tensor.shape)}, dtype={tensor.dtype}"
+    )
 
 
 logger = logging.getLogger(__name__)
@@ -69,9 +84,12 @@ class Gr00tN1d7ActionHead(nn.Module):
         self.action_horizon = config.action_horizon
         self.num_inference_timesteps = config.num_inference_timesteps
 
+        state_encoder_input_dim = config.max_state_dim * config.state_history_length
+        if config.use_g1_spatial_ref_head and int(config.g1_spatial_condition_dim) > 0:
+            state_encoder_input_dim = config.max_state_dim
         self.state_encoder = CategorySpecificMLP(
             num_categories=config.max_num_embodiments,
-            input_dim=config.max_state_dim * config.state_history_length,
+            input_dim=state_encoder_input_dim,
             hidden_dim=self.hidden_size,
             output_dim=self.input_embedding_dim,
         )
@@ -106,6 +124,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                     condition_dim=int(config.g1_spatial_condition_dim),
                     hidden_dim=self.hidden_size,
                     output_dim=self.input_embedding_dim,
+                    max_history_length=int(config.state_history_length),
                     zero_init=bool(config.g1_spatial_zero_init_conditioner),
                 )
         else:
@@ -221,25 +240,24 @@ class Gr00tN1d7ActionHead(nn.Module):
 
     def _apply_g1_spatial_conditioning(
         self,
-        state_features: torch.Tensor,
         state_history: torch.Tensor,
     ) -> torch.Tensor:
         if self.g1_spatial_conditioner is None:
-            return state_features
-        current_state = state_history[:, -1, :]
+            raise RuntimeError("G1 spatial conditioner is not initialized")
         start = int(self.config.g1_spatial_condition_state_start)
         end = int(self.config.g1_spatial_condition_state_end)
         if end <= start:
             end = start + int(self.config.g1_spatial_condition_dim)
-        condition = current_state[:, start:end]
+        condition = state_history[:, :, start:end]
         if condition.shape[-1] != int(self.config.g1_spatial_condition_dim):
             raise ValueError(
                 "G1 spatial condition slice has width "
                 f"{condition.shape[-1]}, expected {self.config.g1_spatial_condition_dim}. "
                 "Check max_state_dim and G1_SPATIAL_CONDITION_SLICE."
             )
-        condition_emb = self.g1_spatial_conditioner(condition.to(dtype=state_features.dtype))
-        return state_features + condition_emb.unsqueeze(1)
+        condition_param = next(self.g1_spatial_conditioner.parameters())
+        condition = condition.to(dtype=condition_param.dtype, device=condition_param.device)
+        return self.g1_spatial_conditioner(condition)
 
     def forward(self, backbone_output: BatchFeature, action_input: BatchFeature) -> BatchFeature:
         """
@@ -267,6 +285,8 @@ class Gr00tN1d7ActionHead(nn.Module):
         # Get vision and language embeddings.
         vl_embeds = backbone_output.backbone_features
         device = vl_embeds.device
+        if self.g1_spatial_action_groups is not None:
+            _require_finite_g1_tensor("backbone_features", vl_embeds)
 
         # Get embodiment ID.
         embodiment_id = action_input.embodiment_id
@@ -274,11 +294,17 @@ class Gr00tN1d7ActionHead(nn.Module):
         # Handle state history
         assert action_input.state.shape[1] == self.config.state_history_length
         state_history = action_input.state
-        action_input.state = state_history.view(state_history.shape[0], 1, -1)
+        if self.g1_spatial_action_groups is not None:
+            _require_finite_g1_tensor("state_history", state_history)
 
         # Embed state.
-        state_features = self.state_encoder(action_input.state, embodiment_id)
-        state_features = self._apply_g1_spatial_conditioning(state_features, state_history)
+        if self.g1_spatial_conditioner is not None:
+            state_features = self._apply_g1_spatial_conditioning(state_history)
+        else:
+            action_input.state = state_history.view(state_history.shape[0], 1, -1)
+            state_features = self.state_encoder(action_input.state, embodiment_id)
+        if self.g1_spatial_action_groups is not None:
+            _require_finite_g1_tensor("state_features", state_features)
 
         # Dropout state features (training only): zero out dropped states.
         if self.training and self.state_dropout_prob > 0:
@@ -291,6 +317,8 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         # Embed noised action trajectory.
         actions = action_input.action
+        if self.g1_spatial_action_groups is not None:
+            _require_finite_g1_tensor("actions", actions)
         noise = torch.randn(actions.shape, device=actions.device, dtype=actions.dtype)
         t = self.sample_time(actions.shape[0], device=actions.device, dtype=actions.dtype)
         t = t[:, None, None]  # shape (B,1,1) for broadcast
@@ -301,6 +329,8 @@ class Gr00tN1d7ActionHead(nn.Module):
         # Convert (continuous) t -> discrete if needed
         t_discretized = (t[:, 0, 0] * self.num_timestep_buckets).long()
         action_features = self.action_encoder(noisy_trajectory, t_discretized, embodiment_id)
+        if self.g1_spatial_action_groups is not None:
+            _require_finite_g1_tensor("action_features", action_features)
 
         # Maybe add position embedding.
         if self.config.add_pos_embed:
@@ -335,6 +365,9 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         pred = self.action_decoder(model_output, embodiment_id)
         pred_actions = pred[:, -actions.shape[1] :]
+        if self.g1_spatial_action_groups is not None:
+            _require_finite_g1_tensor("dit_output", model_output)
+            _require_finite_g1_tensor("pred_actions", pred_actions)
 
         # Slice out only the action portion of pred and target.
         action_mask = action_input.action_mask
@@ -346,6 +379,43 @@ class Gr00tN1d7ActionHead(nn.Module):
         else:
             action_loss = F.mse_loss(pred_actions, velocity, reduction="none") * action_mask
             loss = action_loss.sum() / (action_mask.sum() + 1e-6)
+        if self.g1_spatial_action_groups is not None:
+            _require_finite_g1_tensor("action_loss", action_loss)
+            _require_finite_g1_tensor("reduced_action_loss", loss)
+
+        physics_loss = None
+        physics_terms = {}
+        if (
+            self.g1_spatial_action_groups is not None
+            and float(getattr(self.config, "g1_spatial_physics_loss_weight", 0.0)) > 0.0
+        ):
+            # In flow matching, pred_actions is velocity. The corresponding
+            # action estimate is noise + velocity because the target velocity is
+            # action - noise. Physics losses are applied to this estimated action
+            # body, not to the velocity vector itself.
+            action_estimate = noise + pred_actions
+            physics_terms = g1_spatial_physics_losses(
+                action_estimate,
+                self.g1_spatial_action_groups,
+                action_mask,
+                quat_group=str(getattr(self.config, "g1_spatial_quat_group", "future_local_key_rot")),
+                quat_width=int(getattr(self.config, "g1_spatial_quat_width", 4)),
+            )
+            physics_loss = torch.zeros((), device=loss.device, dtype=loss.dtype)
+            physics_loss = physics_loss + float(
+                getattr(self.config, "g1_spatial_quat_unit_loss_weight", 1.0)
+            ) * physics_terms.get("quat_unit", torch.zeros_like(physics_loss))
+            physics_loss = physics_loss + float(
+                getattr(self.config, "g1_spatial_quat_smooth_loss_weight", 0.25)
+            ) * physics_terms.get("quat_geodesic_smooth", torch.zeros_like(physics_loss))
+            physics_loss = physics_loss + float(
+                getattr(self.config, "g1_spatial_temporal_accel_loss_weight", 0.01)
+            ) * physics_terms.get("temporal_accel", torch.zeros_like(physics_loss))
+            for name, term in physics_terms.items():
+                _require_finite_g1_tensor(f"physics_{name}", term)
+            _require_finite_g1_tensor("physics_loss", physics_loss)
+            loss = loss + float(getattr(self.config, "g1_spatial_physics_loss_weight", 0.05)) * physics_loss
+            _require_finite_g1_tensor("total_loss", loss)
 
         return {
             "loss": loss,
@@ -353,6 +423,8 @@ class Gr00tN1d7ActionHead(nn.Module):
             "action_mask": action_mask,
             "backbone_features": vl_embeds,
             "state_features": state_features,
+            "physics_loss": physics_loss,
+            "physics_terms": physics_terms,
         }
 
     def _encode_features(
@@ -384,13 +456,14 @@ class Gr00tN1d7ActionHead(nn.Module):
         state = action_input.state
         current_T = state.shape[1]
         assert current_T == self.config.state_history_length, "current_T != state_history_length"
-        # Reshape state from [B, state_history_length, max_state_dim] to [B, 1, state_history_length * max_state_dim]
         state_history = state
-        state = state.view(state.shape[0], 1, -1)
 
         # Embed state.
-        state_features = self.state_encoder(state, embodiment_id)
-        state_features = self._apply_g1_spatial_conditioning(state_features, state_history)
+        if self.g1_spatial_conditioner is not None:
+            state_features = self._apply_g1_spatial_conditioning(state_history)
+        else:
+            state = state.view(state.shape[0], 1, -1)
+            state_features = self.state_encoder(state, embodiment_id)
 
         return BatchFeature(data={"backbone_features": vl_embeds, "state_features": state_features})
 
@@ -505,6 +578,18 @@ class Gr00tN1d7ActionHead(nn.Module):
 
             # Update actions using euler integration.
             actions = actions + dt * pred_velocity * vel_strength
+            if (
+                self.g1_spatial_action_groups is not None
+                and bool(getattr(self.config, "g1_spatial_project_quat_actions", True))
+            ):
+                actions = project_quat_group_in_action(
+                    actions,
+                    self.g1_spatial_action_groups,
+                    quat_group=str(
+                        getattr(self.config, "g1_spatial_quat_group", "future_local_key_rot")
+                    ),
+                    quat_width=int(getattr(self.config, "g1_spatial_quat_width", 4)),
+                )
 
         return BatchFeature(
             data={

@@ -20,7 +20,7 @@ action shape: [15, 80]
 per future ref step:
   future_dif_local_key_pos: 18
   future_local_key_pos:     18
-  future_local_key_rot:     24
+  future_local_key_rot:     24  # 6 xyzw unit quaternions
   extra_control_target_q:   20
 ```
 
@@ -29,6 +29,96 @@ The action modality keeps `delta_indices=[0]` and sets
 decision row and predict the 15-step low-level reference chunk stored inside
 that row. It should not consume 15 adjacent VLA decision rows as one action
 chunk.
+
+## State History Contract
+
+The G1 state modality now samples a lightweight history by default:
+
+```text
+state.delta_indices: [-4, -3, -2, -1, 0]
+state shape before padding per frame:
+  proprio:        78
+  local_key_rot:  24
+  extra_control:  20
+  total:         122
+
+model state tensor: [5, 132]
+G1 conditioner slice: state[..., 0:122] -> [5, 122]
+```
+
+The last 10 state dimensions are still padding/reserved capacity. The G1
+conditioner receives only the meaningful `[5, 122]` slice and projects each
+history frame into one DiT state token:
+
+```text
+[B, 5, 122] -> frame projector -> [B, 5, E]
+
+main DiT sequence:
+  G1 state history tokens: [B, 5,  E]
+  noised action tokens:    [B, 15, E]
+  ------------------------------------
+  sa_embs:                 [B, 20, E]
+```
+
+There is no separate pre-DiT state self-attention block. The main DiT performs
+the mixing between state-history tokens and future-ref action tokens.
+
+The history is intentionally not a strict reconstruction of the low-level actor
+obs history; it gives the VLA action head recent G1 state trend without
+changing the rollout-ref action label contract.
+
+## SO(3) and Temporal Physical Constraints
+
+`future_local_key_rot` is manifold-valued, not a generic Euclidean vector. In
+the G1 rollout collector it is produced from `quat_mul(..., w_last=True)`, so
+the 24-D slot is interpreted as 6 local-key rotations in xyzw quaternion order.
+
+The G1 spatial path now handles that slot specially:
+
+- `local_key_rot` and `future_local_key_rot` use `identity_embedding_keys`, so
+  quaternion values are not destroyed by per-dimension mean/std or min/max
+  normalization.
+- During inference, after every flow-matching Euler update, the
+  `future_local_key_rot` slice is projected back to unit quaternions on
+  `S^3`, and adjacent timesteps are sign-canonicalized into the same
+  hemisphere. This guarantees legal quaternion output before deployment.
+- During training, the action head adds a conservative physics regularizer on
+  the estimated final action `noise + pred_velocity`: unit-quaternion loss,
+  quaternion geodesic smoothness, and second-difference temporal acceleration
+  smoothness for the non-rotation ref groups.
+- The base imitation objective is still GR00T's flow-matching velocity loss; the
+  physical terms are auxiliary constraints, not a replacement for rollout-ref
+  supervision.
+
+This is a practical SO(3)-aware projection/regularization layer. It is inspired
+by manifold-aware rotation/action literature, but it keeps compatibility with
+GR00T N1.7's existing Euclidean flow-matching implementation.
+
+## Spatial-Temporal Action Head
+
+The G1 spatial action head is no longer a set of independent per-group MLPs.
+It now follows a lightweight version of the recent SE(3)/Riemannian policy
+designs:
+
+1. The DiT output for every future action step is converted to a global action
+   token.
+2. Six learned key-body tokens are attached to every timestep, matching the G1
+   spatial refs used by the bottom policy.
+3. A spatial transformer layer mixes the 6 key-body tokens inside each future
+   timestep. This models the robot-body/keypoint structure used by KADP/KStar
+   style policies.
+4. A temporal transformer layer mixes each key body across the 15-step action
+   chunk. This is the trajectory-level component inspired by ET-SEED/SDP/E3Flow.
+5. Physical heads decode:
+   - per-key `future_dif_local_key_pos` velocities `[15,6,3]`
+   - per-key `future_local_key_pos` velocities `[15,6,3]`
+   - per-key quaternion velocity coordinates `[15,6,4]`
+   - global `extra_control_target_q` velocities `[15,20]`
+6. After flow integration, the quaternion action slice is projected onto the
+   unit-quaternion manifold and sign-canonicalized along time.
+
+So the MLPs are only small local readout heads after spatial-temporal mixing.
+They are no longer the whole action head.
 
 ## Important Files
 
@@ -75,6 +165,9 @@ Defaults set by the wrapper:
 G1_SPATIAL_MAX_STATE_DIM=132
 G1_SPATIAL_MAX_ACTION_DIM=80
 G1_SPATIAL_ACTION_HORIZON=15
+G1_SPATIAL_STATE_DELTA_INDICES=-4,-3,-2,-1,0
+G1_SPATIAL_STATE_HISTORY_LENGTH=5
+G1_SPATIAL_ALLOW_HISTORY_PADDING=1
 G1_SPATIAL_CONDITION_DIM=122
 G1_SPATIAL_ACTION_GROUPS_JSON={
   "future_dif_local_key_pos": 18,
@@ -82,6 +175,12 @@ G1_SPATIAL_ACTION_GROUPS_JSON={
   "future_local_key_rot": 24,
   "extra_control_target_q": 20
 }
+G1_SPATIAL_QUAT_GROUP=future_local_key_rot
+G1_SPATIAL_PROJECT_QUAT_ACTIONS=1
+G1_SPATIAL_PHYSICS_LOSS_WEIGHT=0.05
+G1_SPATIAL_QUAT_UNIT_LOSS_WEIGHT=1.0
+G1_SPATIAL_QUAT_SMOOTH_LOSS_WEIGHT=0.25
+G1_SPATIAL_TEMPORAL_ACCEL_LOSS_WEIGHT=0.01
 ```
 
 The wrapper runs stats through module mode:
@@ -108,6 +207,8 @@ Expected output includes:
 
 ```text
 "action_shape": [2, 15, 80]
+"projected_action_shape": [2, 15, 80]
+"quat_norm_max_error": near 0
 "loss_weight_shape": [80]
 ```
 
@@ -153,3 +254,45 @@ over all exported VLA decisions and all 15 future-reference steps.
   smoke tests can run in environments where `torchcodec` is not installed.
 - For real training, use a GR00T environment with the official video and GPU
   dependencies installed.
+
+## References
+
+- Ding et al., "Fast and Robust Visuomotor Riemannian Flow Matching Policy",
+  arXiv 2024 / IEEE T-RO 2025. This is the closest reference for our choice to
+  keep GR00T's flow-style action generation while adding explicit Riemannian
+  constraints for robot action spaces.
+  https://arxiv.org/abs/2412.10855
+- Tie et al., "ET-SEED: Efficient Trajectory-Level SE(3) Equivariant Diffusion
+  Policy", ICLR 2025. This supports trajectory-level SE(3)-aware action
+  generation instead of independent per-step scalar regression.
+  https://arxiv.org/abs/2411.03990
+- Zhu et al., "SE(3)-Equivariant Diffusion Policy in Spherical Fourier Space",
+  2025. This is a recent reference for embedding states, actions, and denoising
+  in an SE(3)-aware space with spatiotemporal equivariance.
+  https://arxiv.org/abs/2507.01723
+- Zhang et al., "Efficient Hybrid SE(3)-Equivariant Visuomotor Flow Policy via
+  Spherical Harmonics for Robot Manipulation", CVPR 2026. This further supports
+  efficient rectified/flow-style policies with rigorous SO(3) equivariance.
+  https://arxiv.org/abs/2603.23227
+- Lv et al., "Kinematics-Aware Diffusion Policy with Consistent 3D Observation
+  and Action Space for Whole-Arm Robotic Manipulation", 2025. This aligns with
+  our use of body/key-point spatial refs rather than only end-effector commands.
+  https://arxiv.org/abs/2512.17568
+- Lv et al., "Spatial-Temporal Graph Diffusion Policy with Kinematic Modeling
+  for Bimanual Robotic Manipulation", 2025. This supports using physical robot
+  structure and temporal graph/trajectory constraints in the action head.
+  https://arxiv.org/abs/2503.10743
+- Zhang et al., "From Spatial to Actions: Grounding Vision-Language-Action
+  Model in Spatial Foundation Priors", 2025. This supports injecting spatial
+  tokens into the action head rather than contaminating the VLM backbone.
+  https://arxiv.org/abs/2510.17439
+
+Older background only:
+
+- Zhou et al., "On the Continuity of Rotation Representations in Neural
+  Networks", CVPR 2019. This is still the standard background for why rotation
+  outputs should be handled as SO(3)-valued quantities.
+  https://zhouyisjtu.github.io/project_rotation/rotation.html
+- Chi et al., "Diffusion Policy", RSS 2023 / IJRR 2024, and ACT, RSS 2023,
+  remain useful background for action chunks and diffusion-policy training, but
+  they are not the main references for the SO(3)/spatial head design.

@@ -97,6 +97,8 @@ class ModalityConfig:
     """Optional list of keys to apply sin/cos encoding. If None or empty, use min/max normalization for all keys."""
     mean_std_embedding_keys: list[str] | None = None
     """Optional list of keys to apply mean/std normalization. If None or empty, use min/max normalization for all keys."""
+    identity_embedding_keys: list[str] | None = None
+    """Optional list of keys to pass through without normalization. Use for manifold-valued slots whose raw values carry physical constraints."""
     action_configs: list[ActionConfig] | None = None
     action_chunk_horizon: int | None = None
     """Optional horizon stored inside each sampled action row. If set, action.delta_indices can remain [0]."""

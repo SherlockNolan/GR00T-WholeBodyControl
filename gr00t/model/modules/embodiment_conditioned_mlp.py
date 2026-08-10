@@ -63,8 +63,13 @@ class CategorySpecificLinear(nn.Module):
         super().__init__()
         self.num_categories = num_categories
         # For each category, we have separate weights and biases.
-        self.W = nn.Parameter(0.02 * torch.randn(num_categories, input_dim, hidden_dim))
-        self.b = nn.Parameter(torch.zeros(num_categories, hidden_dim))
+        self.W = nn.Parameter(torch.empty(num_categories, input_dim, hidden_dim))
+        self.b = nn.Parameter(torch.empty(num_categories, hidden_dim))
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        nn.init.normal_(self.W, mean=0.0, std=0.02)
+        nn.init.zeros_(self.b)
 
     def forward(self, x, cat_ids):
         """

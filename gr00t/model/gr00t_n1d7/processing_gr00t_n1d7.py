@@ -880,10 +880,19 @@ class Gr00tN1d7Processor(BaseProcessor):
 
         # Directly override other processor kwargs
         if kwargs:
-            # Override modality configs while keeping pretrained embodiment configs
+            replace_modality_configs = kwargs.pop("replace_modality_configs", False)
             modality_configs = kwargs.pop("modality_configs", {})
-            for embodiment_tag, modality_config in modality_configs.items():
-                processor_kwargs["modality_configs"][embodiment_tag] = modality_config
+            if replace_modality_configs:
+                processor_kwargs["modality_configs"] = modality_configs
+                processor_kwargs["statistics"] = {
+                    tag: stats
+                    for tag, stats in processor_kwargs["statistics"].items()
+                    if tag in modality_configs
+                }
+            else:
+                # Preserve pretrained embodiments for inference and multi-task use.
+                for embodiment_tag, modality_config in modality_configs.items():
+                    processor_kwargs["modality_configs"][embodiment_tag] = modality_config
             override_keys = [
                 "random_rotation_angle",
                 "color_jitter_params",

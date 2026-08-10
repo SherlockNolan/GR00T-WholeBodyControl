@@ -128,9 +128,16 @@ class Gr00tN1d7Config(PretrainedConfig):
     g1_spatial_condition_dim: int = 0
     g1_spatial_condition_state_start: int = 0
     g1_spatial_condition_state_end: int = 0
-    g1_spatial_zero_init_conditioner: bool = True
+    g1_spatial_zero_init_conditioner: bool = False
     g1_spatial_action_groups: dict[str, int] = field(default_factory=dict)
     g1_spatial_action_loss_weights: dict[str, float] = field(default_factory=dict)
+    g1_spatial_quat_group: str = "future_local_key_rot"
+    g1_spatial_quat_width: int = 4
+    g1_spatial_project_quat_actions: bool = True
+    g1_spatial_physics_loss_weight: float = 0.05
+    g1_spatial_quat_unit_loss_weight: float = 1.0
+    g1_spatial_quat_smooth_loss_weight: float = 0.25
+    g1_spatial_temporal_accel_loss_weight: float = 0.01
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)

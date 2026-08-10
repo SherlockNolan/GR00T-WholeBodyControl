@@ -230,6 +230,8 @@ class StateActionProcessor:
             state_config = self.modality_configs[embodiment_tag].get("state")
             if state_config and hasattr(state_config, "sin_cos_embedding_keys"):
                 sin_cos_keys = state_config.sin_cos_embedding_keys
+        state_config = self.modality_configs[embodiment_tag]["state"]
+        identity_keys = set(getattr(state_config, "identity_embedding_keys", None) or [])
 
         for joint_group in self.modality_configs[embodiment_tag]["state"].modality_keys:
             if joint_group not in state:
@@ -237,11 +239,15 @@ class StateActionProcessor:
                     f"Joint group '{joint_group}' not found in state dict for embodiment '{embodiment_tag}'"
                 )
 
-            # Strategy 1: Sin/cos encoding (doubles dimension)
-            if sin_cos_keys and joint_group in sin_cos_keys:
+            # Strategy 1: Identity pass-through for manifold-valued slots.
+            if joint_group in identity_keys:
+                normalized_values[joint_group] = state[joint_group]
+
+            # Strategy 2: Sin/cos encoding (doubles dimension)
+            elif sin_cos_keys and joint_group in sin_cos_keys:
                 normalized_values[joint_group] = apply_sin_cos_encoding(state[joint_group])
 
-            # Strategy 2: Mean/std normalization
+            # Strategy 3: Mean/std normalization
             elif (
                 hasattr(
                     self.modality_configs[embodiment_tag]["state"],
@@ -255,7 +261,7 @@ class StateActionProcessor:
                 normalized = normalize_values_meanstd(state[joint_group], params)
                 normalized_values[joint_group] = normalized
 
-            # Strategy 3: Min/max normalization to [-1, 1]
+            # Strategy 4: Min/max normalization to [-1, 1]
             else:
                 params = self.norm_params[embodiment_tag]["state"][joint_group]
                 normalized = normalize_values_minmax(state[joint_group], params)
@@ -293,6 +299,8 @@ class StateActionProcessor:
             state_config = self.modality_configs[embodiment_tag].get("state")
             if state_config and hasattr(state_config, "sin_cos_embedding_keys"):
                 sin_cos_keys = state_config.sin_cos_embedding_keys
+        state_config = self.modality_configs[embodiment_tag]["state"]
+        identity_keys = set(getattr(state_config, "identity_embedding_keys", None) or [])
 
         for joint_group in self.modality_configs[embodiment_tag]["state"].modality_keys:
             if joint_group not in state:
@@ -300,8 +308,11 @@ class StateActionProcessor:
                     f"Joint group '{joint_group}' not found in state dict for embodiment '{embodiment_tag}'"
                 )
 
+            if joint_group in identity_keys:
+                unnormalized_values[joint_group] = state[joint_group]
+
             # Sin/cos encoding is not reversible
-            if sin_cos_keys and joint_group in sin_cos_keys:
+            elif sin_cos_keys and joint_group in sin_cos_keys:
                 raise ValueError(
                     f"Cannot unapply sin/cos encoding for joint group '{joint_group}' "
                     f"in embodiment '{embodiment_tag}'. This transformation is not reversible."
@@ -395,24 +406,29 @@ class StateActionProcessor:
 
         # Step 2: Normalize actions
         normalized_values = {}
+        action_config = self.modality_configs[embodiment_tag]["action"]
+        identity_keys = set(getattr(action_config, "identity_embedding_keys", None) or [])
         for joint_group in modality_keys:
             if joint_group not in action:
                 raise KeyError(
                     f"Joint group '{joint_group}' not found in action dict for embodiment '{embodiment_tag}'"
                 )
 
-            params = self.norm_params[embodiment_tag]["action"][joint_group]
-            if (
+            if joint_group in identity_keys:
+                normalized = action[joint_group]
+            else:
+                params = self.norm_params[embodiment_tag]["action"][joint_group]
+                if (
                 self.modality_configs[embodiment_tag]["action"].mean_std_embedding_keys is not None
                 and joint_group
                 in self.modality_configs[embodiment_tag]["action"].mean_std_embedding_keys
-            ):
-                normalized = normalize_values_meanstd(action[joint_group], params)
-            else:
-                normalized = normalize_values_minmax(action[joint_group], params)
+                ):
+                    normalized = normalize_values_meanstd(action[joint_group], params)
+                else:
+                    normalized = normalize_values_minmax(action[joint_group], params)
 
-            if self.clip_outliers:
-                normalized = np.clip(normalized, -1.0, 1.0)
+                if self.clip_outliers:
+                    normalized = np.clip(normalized, -1.0, 1.0)
 
             normalized_values[joint_group] = normalized
 
@@ -449,6 +465,8 @@ class StateActionProcessor:
         # Step 1: Unnormalize actions
         unnormalized_values = {}
         modality_keys = self.modality_configs[embodiment_tag]["action"].modality_keys
+        action_config = self.modality_configs[embodiment_tag]["action"]
+        identity_keys = set(getattr(action_config, "identity_embedding_keys", None) or [])
 
         for joint_group in modality_keys:
             if joint_group not in action:
@@ -456,17 +474,21 @@ class StateActionProcessor:
                     f"Joint group '{joint_group}' not found in action dict for embodiment '{embodiment_tag}'"
                 )
 
-            params = self.norm_params[embodiment_tag]["action"][joint_group]
             group_values = action[joint_group]
 
-            if (
-                self.modality_configs[embodiment_tag]["action"].mean_std_embedding_keys is not None
-                and joint_group
-                in self.modality_configs[embodiment_tag]["action"].mean_std_embedding_keys
-            ):
-                unnormalized = unnormalize_values_meanstd(group_values, params)
+            if joint_group in identity_keys:
+                unnormalized = group_values
             else:
-                unnormalized = unnormalize_values_minmax(group_values, params)
+                params = self.norm_params[embodiment_tag]["action"][joint_group]
+                if (
+                    self.modality_configs[embodiment_tag]["action"].mean_std_embedding_keys
+                    is not None
+                    and joint_group
+                    in self.modality_configs[embodiment_tag]["action"].mean_std_embedding_keys
+                ):
+                    unnormalized = unnormalize_values_meanstd(group_values, params)
+                else:
+                    unnormalized = unnormalize_values_minmax(group_values, params)
 
             unnormalized_values[joint_group] = unnormalized
 

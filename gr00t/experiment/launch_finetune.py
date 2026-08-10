@@ -24,6 +24,7 @@ import tyro
 
 from gr00t.configs.base_config import get_default_config
 from gr00t.configs.finetune_config import FinetuneConfig
+from gr00t.configs.model.gr00t_n1d7 import Gr00tN1d7Config
 from gr00t.experiment.experiment import run
 
 
@@ -55,6 +56,20 @@ def env_int(name: str, default: int) -> int:
     return int(value)
 
 
+def env_float(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return default
+    return float(value)
+
+
+def env_int_list_len(name: str, default: int) -> int:
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return default
+    return len([item for item in value.split(",") if item.strip()])
+
+
 def parse_slice(value: str | None, default_end: int) -> tuple[int, int]:
     if not value:
         return 0, int(default_end)
@@ -82,7 +97,13 @@ if __name__ == "__main__":
 
     dataset_paths = [path for path in ft_config.dataset_path.split(os.pathsep) if path]
 
-    config = get_default_config().load_dict(
+    config = get_default_config()
+    if ft_config.base_model_path is not None:
+        # Preserve the checkpoint's architecture (for example, selected backbone
+        # and action-DiT depth) before applying task-specific shape overrides.
+        config.model = Gr00tN1d7Config.from_pretrained(ft_config.base_model_path)
+
+    config.load_dict(
         {
             "data": {
                 "download_cache": False,
@@ -114,6 +135,11 @@ if __name__ == "__main__":
         config.model.crop_fraction = ft_config.crop_fraction
         config.model.image_crop_size = None
         config.model.image_target_size = None
+    elif config.model.shortest_image_edge is not None:
+        # Some released checkpoints retain both the current preprocessing
+        # fields and their deprecated equivalents. Prefer the current pair.
+        config.model.image_crop_size = None
+        config.model.image_target_size = None
     if ft_config.extra_augmentation_config:
         config.model.extra_augmentation_config = json.loads(ft_config.extra_augmentation_config)
     else:
@@ -130,6 +156,12 @@ if __name__ == "__main__":
         config.model.max_state_dim = env_int("G1_SPATIAL_MAX_STATE_DIM", config.model.max_state_dim)
         config.model.max_action_dim = env_int("G1_SPATIAL_MAX_ACTION_DIM", 80)
         config.model.action_horizon = env_int("G1_SPATIAL_ACTION_HORIZON", 15)
+        default_state_history_length = env_int_list_len("G1_SPATIAL_STATE_DELTA_INDICES", 5)
+        config.model.state_history_length = env_int(
+            "G1_SPATIAL_STATE_HISTORY_LENGTH",
+            default_state_history_length,
+        )
+        config.data.allow_padding = env_bool("G1_SPATIAL_ALLOW_HISTORY_PADDING", True)
         config.model.g1_spatial_condition_dim = env_int(
             "G1_SPATIAL_CONDITION_DIM",
             config.model.max_state_dim,
@@ -166,6 +198,31 @@ if __name__ == "__main__":
                 ),
             )
         )
+        config.model.g1_spatial_quat_group = os.environ.get(
+            "G1_SPATIAL_QUAT_GROUP",
+            "future_local_key_rot",
+        )
+        config.model.g1_spatial_quat_width = env_int("G1_SPATIAL_QUAT_WIDTH", 4)
+        config.model.g1_spatial_project_quat_actions = env_bool(
+            "G1_SPATIAL_PROJECT_QUAT_ACTIONS",
+            True,
+        )
+        config.model.g1_spatial_physics_loss_weight = env_float(
+            "G1_SPATIAL_PHYSICS_LOSS_WEIGHT",
+            0.05,
+        )
+        config.model.g1_spatial_quat_unit_loss_weight = env_float(
+            "G1_SPATIAL_QUAT_UNIT_LOSS_WEIGHT",
+            1.0,
+        )
+        config.model.g1_spatial_quat_smooth_loss_weight = env_float(
+            "G1_SPATIAL_QUAT_SMOOTH_LOSS_WEIGHT",
+            0.25,
+        )
+        config.model.g1_spatial_temporal_accel_loss_weight = env_float(
+            "G1_SPATIAL_TEMPORAL_ACCEL_LOSS_WEIGHT",
+            0.01,
+        )
         config.model.use_relative_action = env_bool("G1_SPATIAL_USE_RELATIVE_ACTION", False)
 
     config.training.experiment_name = ft_config.experiment_name
@@ -176,6 +233,10 @@ if __name__ == "__main__":
     config.training.learning_rate = ft_config.learning_rate
     config.training.gradient_accumulation_steps = ft_config.gradient_accumulation_steps
     config.training.output_dir = ft_config.output_dir
+    config.training.logging_steps = env_int(
+        "LOGGING_STEPS",
+        config.training.logging_steps,
+    )
     config.training.save_steps = ft_config.save_steps
     config.training.save_total_limit = ft_config.save_total_limit
     config.training.num_gpus = ft_config.num_gpus

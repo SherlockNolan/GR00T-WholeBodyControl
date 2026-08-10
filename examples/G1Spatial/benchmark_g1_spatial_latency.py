@@ -54,6 +54,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--safety-margin-s", type=float, default=0.02)
     parser.add_argument("--output-json", default=None, help="Write latency profile JSON.")
     parser.add_argument(
+        "--include-samples",
+        action="store_true",
+        help="Include individual measured latencies in the JSON output.",
+    )
+    parser.add_argument(
+        "--stage-breakdown",
+        action="store_true",
+        help="Also benchmark policy preprocessing, backbone, action head, and decoding stages.",
+    )
+    parser.add_argument(
         "--allow-download",
         action="store_true",
         help="Allow --mode policy to resolve a Hugging Face repo id with snapshot_download.",
@@ -78,6 +88,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-vl-tokens", type=int, default=128)
     parser.add_argument("--num-inference-timesteps", type=int, default=4)
     parser.add_argument("--action-horizon", type=int, default=15)
+    parser.add_argument("--state-history-length", type=int, default=5)
     parser.add_argument("--state-dim", type=int, default=132)
     parser.add_argument("--action-dim", type=int, default=80)
     parser.add_argument("--condition-dim", type=int, default=122)
@@ -221,6 +232,32 @@ def summarize_latencies(
     summary["recommended_latency_s"] = float(summary["p95_s"] + args.safety_margin_s)
     summary["sample_latency_mean_s"] = summary["mean_s"]
     summary["sample_latency_jitter_s"] = summary["std_s"]
+    deadlines_s = {"4hz": 0.25, "3hz": 1.0 / 3.0}
+    summary["deadline_stats"] = {
+        name: {
+            "deadline_s": deadline,
+            "miss_count": int(np.count_nonzero(values > deadline)),
+            "miss_rate": float(np.mean(values > deadline)),
+        }
+        for name, deadline in deadlines_s.items()
+    }
+    histogram_edges_s = np.asarray(
+        [0.0, 0.095, 0.098, 0.100, 0.105, 0.120, 0.150, 0.200, 0.250, 1.0 / 3.0, np.inf]
+    )
+    histogram_counts, _ = np.histogram(values, bins=histogram_edges_s)
+    summary["histogram"] = [
+        {
+            "low_s": float(low),
+            "high_s": None if np.isinf(high) else float(high),
+            "count": int(count),
+            "fraction": float(count / values.size),
+        }
+        for low, high, count in zip(
+            histogram_edges_s[:-1], histogram_edges_s[1:], histogram_counts, strict=True
+        )
+    ]
+    if args.include_samples:
+        summary["latency_samples_s"] = [float(value) for value in values]
     if device.type == "cuda":
         summary["cuda_device_name"] = torch.cuda.get_device_name(device)
         summary["cuda_max_memory_mb"] = float(torch.cuda.max_memory_allocated(device) / 1024 / 1024)
@@ -347,6 +384,7 @@ def benchmark_action_head(args: argparse.Namespace) -> dict[str, Any]:
         max_state_dim=int(args.state_dim),
         max_action_dim=int(args.action_dim),
         action_horizon=int(args.action_horizon),
+        state_history_length=int(args.state_history_length),
         hidden_size=dims["hidden_size"],
         input_embedding_dim=dims["input_embedding_dim"],
         backbone_embedding_dim=dims["backbone_embedding_dim"],
@@ -401,7 +439,13 @@ def benchmark_action_head(args: argparse.Namespace) -> dict[str, Any]:
     )
     action_input = BatchFeature(
         data={
-            "state": torch.randn(batch_size, 1, args.state_dim, device=device, dtype=dtype),
+            "state": torch.randn(
+                batch_size,
+                int(args.state_history_length),
+                args.state_dim,
+                device=device,
+                dtype=dtype,
+            ),
             "embodiment_id": torch.zeros(batch_size, device=device, dtype=torch.long),
         }
     )
@@ -438,6 +482,7 @@ def benchmark_action_head(args: argparse.Namespace) -> dict[str, Any]:
             "num_inference_timesteps": int(args.num_inference_timesteps),
             "action_horizon": int(args.action_horizon),
             "state_dim": int(args.state_dim),
+            "state_history_length": int(args.state_history_length),
             "action_dim": int(args.action_dim),
             "condition_dim": int(args.condition_dim),
             "use_alternate_vl_dit": bool(args.use_alternate_vl_dit),
@@ -520,6 +565,112 @@ def make_policy_observation(policy: Any, args: argparse.Namespace) -> dict[str, 
     return {"video": video, "state": state, "language": language}
 
 
+def benchmark_policy_stages(
+    policy: Any,
+    observation: dict[str, Any],
+    args: argparse.Namespace,
+    device: torch.device,
+) -> dict[str, Any]:
+    from gr00t.data.types import MessageType
+    from gr00t.policy.gr00t_policy import _rec_to_dtype
+
+    stage_names = (
+        "input_validation",
+        "processor_and_collate",
+        "model_prepare_and_h2d",
+        "vlm_backbone",
+        "action_head_4step",
+        "decode_and_output_validation",
+    )
+    samples = {name: [] for name in stage_names}
+
+    for idx in range(args.warmup + args.iters):
+        reset_policy_rng(args)
+
+        start = time.perf_counter()
+        if policy.strict:
+            policy.check_observation(observation)
+        input_validation_s = time.perf_counter() - start
+
+        start = time.perf_counter()
+        unbatched_observations = policy._unbatch_observation(observation)
+        processed_inputs = []
+        states = []
+        for obs in unbatched_observations:
+            vla_step_data = policy._to_vla_step_data(obs)
+            states.append(vla_step_data.states)
+            messages = [{"type": MessageType.EPISODE_STEP.value, "content": vla_step_data}]
+            processed_inputs.append(policy.processor(messages))
+        collated_inputs = policy.collate_fn(processed_inputs)
+        collated_inputs = _rec_to_dtype(collated_inputs, dtype=torch.bfloat16)
+        processor_and_collate_s = time.perf_counter() - start
+
+        synchronize(device)
+        start = time.perf_counter()
+        backbone_inputs, action_inputs = policy.model.prepare_input(collated_inputs["inputs"])
+        synchronize(device)
+        model_prepare_and_h2d_s = time.perf_counter() - start
+
+        start = time.perf_counter()
+        with torch.inference_mode():
+            backbone_outputs = policy.model.backbone(backbone_inputs)
+        synchronize(device)
+        vlm_backbone_s = time.perf_counter() - start
+
+        start = time.perf_counter()
+        with torch.inference_mode():
+            model_pred = policy.model.action_head.get_action(
+                backbone_outputs, action_inputs, None
+            )
+        synchronize(device)
+        action_head_s = time.perf_counter() - start
+
+        start = time.perf_counter()
+        normalized_action = model_pred["action_pred"].float().cpu().numpy()
+        batched_states = {
+            key: np.stack([state[key] for state in states], axis=0)
+            for key in policy.modality_configs["state"].modality_keys
+        }
+        unnormalized_action = policy.processor.decode_action(
+            normalized_action, policy.embodiment_tag, batched_states
+        )
+        action = {
+            key: value.astype(np.float32) for key, value in unnormalized_action.items()
+        }
+        if policy.strict:
+            policy.check_action(action)
+        decode_s = time.perf_counter() - start
+
+        if idx >= args.warmup:
+            measured = (
+                input_validation_s,
+                processor_and_collate_s,
+                model_prepare_and_h2d_s,
+                vlm_backbone_s,
+                action_head_s,
+                decode_s,
+            )
+            for name, elapsed in zip(stage_names, measured, strict=True):
+                samples[name].append(elapsed)
+
+    mean_total = sum(float(np.mean(values)) for values in samples.values())
+    return {
+        "scope": "manual_decomposition_of_Gr00tPolicy.get_action",
+        "mean_total_s": mean_total,
+        "stages": {
+            name: {
+                "mean_s": float(np.mean(values)),
+                "p50_s": float(np.quantile(values, 0.50)),
+                "p95_s": float(np.quantile(values, 0.95)),
+                "p99_s": float(np.quantile(values, 0.99)),
+                "max_s": float(np.max(values)),
+                "mean_share": float(np.mean(values) / mean_total),
+            }
+            for name, values in samples.items()
+        },
+    }
+
+
 def benchmark_policy(args: argparse.Namespace) -> dict[str, Any]:
     if not args.model_path:
         raise ValueError("--model-path is required for --mode policy")
@@ -578,6 +729,10 @@ def benchmark_policy(args: argparse.Namespace) -> dict[str, Any]:
             "reset_policy_seed_each_iter": bool(args.reset_policy_seed_each_iter),
         }
     )
+    if args.stage_breakdown:
+        summary["stage_breakdown"] = benchmark_policy_stages(
+            policy, observation, args, device
+        )
     return summary
 
 

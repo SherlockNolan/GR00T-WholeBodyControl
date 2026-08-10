@@ -121,6 +121,7 @@ class Gr00tN1d7Pipeline(ModelPipeline):
             other_missing = [k for k in missing_keys if "mask_token" not in k]
             if allow_g1_spatial_mismatch:
                 expected_missing_prefixes = (
+                    "action_head.action_decoder.",
                     "action_head.action_decoder.decoders.",
                     "action_head.g1_spatial_conditioner.",
                 )
@@ -129,6 +130,7 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                     "action_head.action_decoder.layer2.",
                 )
                 expected_mismatched_prefixes = (
+                    "action_head.state_encoder.",
                     "action_head.action_encoder.W1.",
                     "action_head.action_decoder.",
                 )
@@ -175,6 +177,40 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                     f"{self.config.training.start_from_checkpoint}:\n" + "\n".join(errors)
                 )
 
+            if allow_g1_spatial_mismatch:
+                missing_names = [key_name(key) for key in missing_keys]
+                mismatched_names = [key_name(key) for key in loading_info.get("mismatched_keys", [])]
+                if any(
+                    name.startswith("action_head.g1_spatial_conditioner.")
+                    for name in missing_names
+                ):
+                    model.action_head.g1_spatial_conditioner.reset_parameters()
+                    logging.info("Initialized missing G1 spatial conditioner parameters")
+                if any(
+                    name.startswith("action_head.action_decoder.") for name in missing_names
+                ):
+                    model.action_head.action_decoder.reset_parameters()
+                    logging.info("Initialized missing G1 spatial decoder parameters")
+                if any(
+                    name.startswith("action_head.action_encoder.W1.")
+                    for name in mismatched_names
+                ):
+                    model.action_head.action_encoder.W1.reset_parameters()
+                    logging.info("Initialized mismatched G1 action encoder input parameters")
+
+            # from_pretrained materialization can reset requires_grad. Reapply
+            # the requested finetuning policy after all checkpoint weights exist.
+            model.backbone.set_trainable_parameters(
+                self.config.model.tune_llm,
+                self.config.model.tune_visual,
+                self.config.model.tune_top_llm_layers,
+            )
+            model.action_head.set_trainable_parameters(
+                self.config.model.tune_projector,
+                self.config.model.tune_diffusion_model,
+                self.config.model.tune_vlln,
+            )
+
         else:
             model = self.model_class(
                 self.config.model,
@@ -214,6 +250,7 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 self.config.training.start_from_checkpoint,
                 # Overrides
                 modality_configs=self.config.data.modality_configs,
+                replace_modality_configs=True,
                 use_percentiles=self.model_config.use_percentiles,
                 image_crop_size=self.model_config.image_crop_size,
                 image_target_size=self.model_config.image_target_size,
