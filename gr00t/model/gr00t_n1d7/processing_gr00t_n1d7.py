@@ -177,6 +177,14 @@ class Gr00tN1d7DataCollator:
     ):
         ### We need to use the same processor for padding input ids and concat
         self.processor = build_processor(model_name, transformers_loading_kwargs)
+        # Offline config-only bundles may keep the Qwen chat template only in
+        # tokenizer_config.json. AutoProcessor does not consistently promote it
+        # to the multimodal processor, which otherwise fails while caching the
+        # first training shard. Use the already-loaded tokenizer copy.
+        if not getattr(self.processor, "chat_template", None):
+            tokenizer_template = getattr(self.processor.tokenizer, "chat_template", None)
+            if tokenizer_template:
+                self.processor.chat_template = tokenizer_template
         # Set padding side to 'left' for Flash Attention compatibility
         self.processor.tokenizer.padding_side = "left"
         self.model_type = model_type
@@ -582,6 +590,13 @@ class Gr00tN1d7Processor(BaseProcessor):
             }
         ]
 
+        # Offline checkpoint reloads can drop the processor-level template even
+        # though the already-loaded tokenizer still carries it.
+        if not getattr(self.processor, "chat_template", None):
+            tokenizer_template = getattr(self.processor.tokenizer, "chat_template", None)
+            if tokenizer_template:
+                self.processor.chat_template = tokenizer_template
+
         # Apply chat template but don't process yet - let collator handle it
         text = self.processor.apply_chat_template(
             conversation, tokenize=False, add_generation_prompt=False
@@ -613,14 +628,39 @@ class Gr00tN1d7Processor(BaseProcessor):
             embodiment_tag=embodiment_tag.value,
         )
 
+        action_keys = self.modality_configs[embodiment_tag.value]["action"].modality_keys
+        is_g1_spatial_action = tuple(action_keys) == (
+            "future_local_key_pos",
+            "future_local_key_rot",
+            "extra_control_target",
+        )
+        if normalized_actions and is_g1_spatial_action:
+            # Pure physical endpoint losses supervise the original meter/radian
+            # targets. Clipping mean/std-normalized labels to [-1, 1] would put
+            # the noised training trajectory at a different endpoint (16% of
+            # position values and 41% of wrists in the audited 200 rollouts).
+            # Recompute only the action without clipping; state processing keeps
+            # the repository-wide behavior above.
+            normalized_actions = self.state_action_processor.apply_action(
+                action_data,
+                embodiment_tag.value,
+                state=state_data,
+                clip_outliers=False,
+            )
+
         if normalized_actions:
             # Concatenate actions
-            action_keys = self.modality_configs[embodiment_tag.value]["action"].modality_keys
             normalized_actions = torch.cat(
                 [torch.from_numpy(normalized_actions[key]) for key in action_keys],
                 dim=-1,
             )  # (t, d)
             action_dim = normalized_actions.shape[1]
+            if action_dim > self.max_action_dim:
+                raise ValueError(
+                    f"Action width {action_dim} exceeds max_action_dim {self.max_action_dim} "
+                    f"for embodiment {embodiment_tag.value!r}. Check the modality action keys "
+                    "and the model action ABI."
+                )
             # Pad action to max_action_dim
             normalized_actions = torch.cat(
                 [
@@ -712,6 +752,63 @@ class Gr00tN1d7Processor(BaseProcessor):
         }
         if normalized_actions is not None:
             transformed_inputs["action"] = normalized_actions.to(torch.get_default_dtype())
+            # G1 geometry losses are evaluated in physical request-root
+            # coordinates. Keep this auxiliary target out of the diffusion ABI.
+            if embodiment_tag.value == "new_embodiment":
+                raw_actions = torch.cat(
+                    [torch.from_numpy(action_data[key]) for key in action_keys], dim=-1
+                )
+                raw_actions = torch.cat(
+                    [
+                        raw_actions,
+                        torch.zeros(raw_actions.shape[0], self.max_action_dim - raw_actions.shape[1]),
+                    ],
+                    dim=-1,
+                )
+                if raw_actions.shape[0] > self.max_action_horizon:
+                    raise ValueError(
+                        f"Action sequence length {raw_actions.shape[0]} exceeds "
+                        f"max_action_horizon {self.max_action_horizon}"
+                    )
+                raw_actions = torch.cat(
+                    [
+                        raw_actions,
+                        torch.zeros(self.max_action_horizon - raw_actions.shape[0], self.max_action_dim),
+                    ],
+                    dim=0,
+                )
+                transformed_inputs["g1_spatial_action_target"] = raw_actions.to(torch.get_default_dtype())
+                action_params = self.state_action_processor.norm_params[embodiment_tag.value]["action"]
+                action_config = self.modality_configs[embodiment_tag.value]["action"]
+                identity_keys = set(getattr(action_config, "identity_embedding_keys", None) or [])
+                mean_std_keys = set(
+                    getattr(action_config, "mean_std_embedding_keys", None) or []
+                )
+                offsets = []
+                scales = []
+                for key in action_keys:
+                    params = action_params[key]
+                    if key in identity_keys:
+                        offset = torch.zeros_like(torch.from_numpy(params["mean"]))
+                        scale = torch.ones_like(offset)
+                    elif key in mean_std_keys:
+                        offset = torch.from_numpy(params["mean"])
+                        scale = torch.from_numpy(params["std"]).clamp_min(1e-8)
+                    else:
+                        minimum = torch.from_numpy(params["min"])
+                        maximum = torch.from_numpy(params["max"])
+                        offset = 0.5 * (minimum + maximum)
+                        scale = (0.5 * (maximum - minimum)).clamp_min(1e-8)
+                    offsets.append(offset)
+                    scales.append(scale)
+                offsets = torch.cat(offsets)
+                scales = torch.cat(scales)
+                transformed_inputs["g1_spatial_action_offset"] = torch.cat(
+                    [offsets, torch.zeros(self.max_action_dim - offsets.numel())]
+                ).to(torch.get_default_dtype())
+                transformed_inputs["g1_spatial_action_scale"] = torch.cat(
+                    [scales, torch.ones(self.max_action_dim - scales.numel())]
+                ).to(torch.get_default_dtype())
         # Add VLM inputs
         transformed_inputs.update(vlm_inputs)
         if action_mask is not None:

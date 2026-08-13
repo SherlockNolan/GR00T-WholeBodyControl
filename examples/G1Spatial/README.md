@@ -15,13 +15,12 @@ Each dataset row is one low-frequency VLA decision, sampled at the deployed
 chunk:
 
 ```text
-action shape: [15, 80]
+action shape: [15, 50]
 
 per future ref step:
-  future_dif_local_key_pos: 18
   future_local_key_pos:     18
   future_local_key_rot:     24  # 6 xyzw unit quaternions
-  extra_control_target_q:   20
+  extra_control_target:      8  # 6 wrist joints + 2 gripper triggers
 ```
 
 The action modality keeps `delta_indices=[0]` and sets
@@ -86,9 +85,9 @@ The G1 spatial path now handles that slot specially:
   the estimated final action `noise + pred_velocity`: unit-quaternion loss,
   quaternion geodesic smoothness, and second-difference temporal acceleration
   smoothness for the non-rotation ref groups.
-- The base imitation objective is still GR00T's flow-matching velocity loss; the
-  physical terms are auxiliary constraints, not a replacement for rollout-ref
-  supervision.
+- The flow-matching velocity loss keeps the vector field sampleable, while the
+  physical position, rotation, wrist, and gripper objectives provide the main
+  G1 supervision. Their weights are independently configurable.
 
 This is a practical SO(3)-aware projection/regularization layer. It is inspired
 by manifold-aware rotation/action literature, but it keeps compatibility with
@@ -110,10 +109,9 @@ designs:
 4. A temporal transformer layer mixes each key body across the 15-step action
    chunk. This is the trajectory-level component inspired by ET-SEED/SDP/E3Flow.
 5. Physical heads decode:
-   - per-key `future_dif_local_key_pos` velocities `[15,6,3]`
    - per-key `future_local_key_pos` velocities `[15,6,3]`
    - per-key quaternion velocity coordinates `[15,6,4]`
-   - global `extra_control_target_q` velocities `[15,20]`
+   - global `extra_control_target` velocities `[15,8]`
 6. After flow integration, the quaternion action slice is projected onto the
    unit-quaternion manifold and sign-canonicalized along time.
 
@@ -137,9 +135,20 @@ The companion data exporter lives in the sibling `vla-humanoid` repository:
 ```
 
 It exports LeRobot/GR00T style episodes with `observation.state` shape `[132]`
-and `action` shape `[15, 80]`.
+and `action` shape `[15, 50]`.
 
 ## Fine-tuning
+
+The prepared 200-episode, 50D physical-loss run can be launched from the local
+workspace onto the four-GPU offline server with one command:
+
+```bash
+bash /home/fangzhen/workspace/scripts/start_g1_spatial_50k.sh
+```
+
+It defaults to 50,000 steps, global batch size 640 (with an OOM fallback to
+512), and `/mnt/workspace/vla_work/data/g1_collect200_groot_50d`. Set the
+corresponding environment variable before the command to override a default.
 
 Example:
 
@@ -163,24 +172,33 @@ Defaults set by the wrapper:
 
 ```text
 G1_SPATIAL_MAX_STATE_DIM=132
-G1_SPATIAL_MAX_ACTION_DIM=80
+G1_SPATIAL_MAX_ACTION_DIM=50
 G1_SPATIAL_ACTION_HORIZON=15
 G1_SPATIAL_STATE_DELTA_INDICES=-4,-3,-2,-1,0
 G1_SPATIAL_STATE_HISTORY_LENGTH=5
 G1_SPATIAL_ALLOW_HISTORY_PADDING=1
 G1_SPATIAL_CONDITION_DIM=122
 G1_SPATIAL_ACTION_GROUPS_JSON={
-  "future_dif_local_key_pos": 18,
   "future_local_key_pos": 18,
   "future_local_key_rot": 24,
-  "extra_control_target_q": 20
+  "extra_control_target": 8
 }
+G1_SPATIAL_FLOW_LOSS_WEIGHT=0.0
 G1_SPATIAL_QUAT_GROUP=future_local_key_rot
 G1_SPATIAL_PROJECT_QUAT_ACTIONS=1
 G1_SPATIAL_PHYSICS_LOSS_WEIGHT=0.05
-G1_SPATIAL_QUAT_UNIT_LOSS_WEIGHT=1.0
-G1_SPATIAL_QUAT_SMOOTH_LOSS_WEIGHT=0.25
+G1_SPATIAL_QUAT_UNIT_LOSS_WEIGHT=0.0
+G1_SPATIAL_QUAT_SMOOTH_LOSS_WEIGHT=0.0
 G1_SPATIAL_TEMPORAL_ACCEL_LOSS_WEIGHT=0.01
+G1_SPATIAL_GLOBAL_KEYPOINT_LOSS_WEIGHT=8.5
+G1_SPATIAL_GLOBAL_KEYPOINT_PAIR_LOSS_WEIGHT=0.25
+G1_SPATIAL_ROTATION_GEODESIC_LOSS_WEIGHT=0.25
+G1_SPATIAL_ROTATION_RELATIVE_LOSS_WEIGHT=0.10
+G1_SPATIAL_ROTATION_QUAT_NORM_LOSS_WEIGHT=0.01
+G1_SPATIAL_EXTRA_CONTROL_LOSS_WEIGHT=1.0
+G1_SPATIAL_EXTRA_CONTROL_WRIST_DIM=6
+G1_SPATIAL_EXTRA_CONTROL_WRIST_LOSS_WEIGHT=1.0
+G1_SPATIAL_GRIPPER_TRIGGER_LOSS_WEIGHT=1.0
 ```
 
 The wrapper runs stats through module mode:
@@ -206,10 +224,10 @@ Structured decoder smoke test:
 Expected output includes:
 
 ```text
-"action_shape": [2, 15, 80]
-"projected_action_shape": [2, 15, 80]
+"action_shape": [2, 15, 50]
+"projected_action_shape": [2, 15, 50]
 "quat_norm_max_error": near 0
-"loss_weight_shape": [80]
+"loss_weight_shape": [50]
 ```
 
 Tiny CPU action-head benchmark:
@@ -233,18 +251,17 @@ After exporting a dataset, these metadata fields should match:
 
 ```text
 meta/info.json:
-  features.action.shape = [15, 80]
+  features.action.shape = [15, 50]
   g1_spatial_export.action_chunk_horizon = 15
-  g1_spatial_export.action_step_dim = 80
+  g1_spatial_export.action_step_dim = 50
 
 meta/modality.json action slices:
-  future_dif_local_key_pos: 0:18
-  future_local_key_pos:     18:36
-  future_local_key_rot:     36:60
-  extra_control_target_q:   60:80
+  future_local_key_pos:     0:18
+  future_local_key_rot:     18:42
+  extra_control_target:     42:50
 ```
 
-`meta/stats.json` stores per-step 80-dimensional action statistics, aggregated
+`meta/stats.json` stores per-step 50-dimensional action statistics, aggregated
 over all exported VLA decisions and all 15 future-reference steps.
 
 ## Runtime Notes

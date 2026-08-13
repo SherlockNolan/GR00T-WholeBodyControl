@@ -33,14 +33,13 @@ g1_head = load_module(
 
 
 def main() -> None:
-    action_dim = 80
+    action_dim = 50
     action_horizon = 15
     groups = g1_head.parse_action_groups(
         {
-            "future_dif_local_key_pos": 18,
             "future_local_key_pos": 18,
             "future_local_key_rot": 24,
-            "extra_control_target_q": 20,
+            "extra_control_target": 8,
         },
         action_dim,
     )
@@ -63,14 +62,14 @@ def main() -> None:
     condition_tokens = conditioner(condition)
     action = decoder(x + condition_tokens[:, -1:, :], cat_ids)
     projected = g1_head.project_quat_group_in_action(action, groups)
-    quat = projected[..., 36:60].reshape(2, action_horizon, 6, 4)
+    quat_slice = g1_head.action_group_slices(groups)["future_local_key_rot"]
+    quat = projected[..., quat_slice].reshape(2, action_horizon, 6, 4)
     weights = g1_head.build_group_loss_weight(
         groups,
         {
-            "future_dif_local_key_pos": 1.0,
             "future_local_key_pos": 1.0,
             "future_local_key_rot": 0.5,
-            "extra_control_target_q": 1.0,
+            "extra_control_target": 1.0,
         },
     )
     summary = {

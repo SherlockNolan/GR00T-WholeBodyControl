@@ -47,6 +47,29 @@ class ActionFormat(Enum):
     XYZ_ROTVEC = "xyz+rotvec"
 
 
+def _parse_enum(value: Any, enum_cls: type[Enum], field_name: str) -> Enum:
+    """Accept both enum names and serialized enum values.
+
+    ``Config.save`` intentionally writes values such as ``"absolute"`` for
+    portable YAML.  Older modality parsing accepted only member names such as
+    ``"ABSOLUTE"``, which made a saved training config impossible to reload.
+    """
+    if isinstance(value, enum_cls):
+        return value
+    if isinstance(value, str):
+        try:
+            return enum_cls[value]
+        except KeyError:
+            pass
+    try:
+        return enum_cls(value)
+    except (TypeError, ValueError) as exc:
+        choices = ", ".join(member.name for member in enum_cls)
+        raise ValueError(
+            f"Invalid {field_name}={value!r}; expected one of enum names or values for {choices}"
+        ) from exc
+
+
 @dataclass
 class VLAStepData:
     """
@@ -125,9 +148,15 @@ class ModalityConfig:
             for action_config in self.action_configs:
                 if isinstance(action_config, dict):
                     action_config = ActionConfig(
-                        rep=ActionRepresentation[action_config["rep"]],
-                        type=ActionType[action_config["type"]],
-                        format=ActionFormat[action_config["format"]],
+                        rep=_parse_enum(
+                            action_config["rep"], ActionRepresentation, "action_configs.rep"
+                        ),
+                        type=_parse_enum(
+                            action_config["type"], ActionType, "action_configs.type"
+                        ),
+                        format=_parse_enum(
+                            action_config["format"], ActionFormat, "action_configs.format"
+                        ),
                         state_key=action_config.get("state_key", None),
                     )
                 parsed_action_configs.append(action_config)

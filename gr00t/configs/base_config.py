@@ -87,21 +87,33 @@ class Config:
     data: DataConfig = field(default_factory=DataConfig)
     training: TrainingConfig = field(default_factory=TrainingConfig)
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the full run contract as plain Python values.
+
+        ``Gr00tN1d7Config`` is a dataclass layered on top of
+        ``PretrainedConfig``.  Released checkpoints may therefore carry
+        architecture attributes that are not dataclass fields (for example
+        ``vl_self_attention_cfg``).  ``dataclasses.asdict`` alone silently
+        discards them, yielding a run config that cannot faithfully rebuild
+        the model which actually produced a checkpoint.
+        """
+        config = asdict(self)
+        if hasattr(self.model, "to_dict"):
+            config["model"] = self.model.to_dict()
+        return _build_safe_tree(config)
+
     def save(self, path: Path):
         """Save the config as plain key/value YAML (no Python-object tags).
 
-        Writes ``asdict(self)`` with ``yaml.safe_dump``, so the file is human
-        readable, diffable, and — crucially — builds no Python objects when
-        read back. ``_build_safe_tree`` first lowers any ``Enum`` fields to
-        plain strings, which ``yaml.safe_dump`` would otherwise refuse to
-        write. Replaces the old ``yaml.dump(self)``, which embedded
-        ``!!python/object`` tags that made loading a config able to run code.
+        Writes the full model config plus plain dataclass settings with
+        ``yaml.safe_dump``, so the file is human readable, diffable, and —
+        crucially — builds no Python objects when read back.
         """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
 
         with open(path, "w") as f:
-            yaml.safe_dump(_build_safe_tree(asdict(self)), f, sort_keys=False)
+            yaml.safe_dump(self.to_dict(), f, sort_keys=False)
 
     def load(self, path: Path):
         """Load config from a plain key/value YAML file into ``self``.

@@ -64,6 +64,9 @@ class ServerConfig:
     device: str = "cuda"
     """Device to run the model on"""
 
+    denoising_steps: int | None = None
+    """Override action diffusion steps; lower values reduce single-GPU latency."""
+
     # Replay policy configs
     dataset_path: str | None = None
     """Path to the dataset for replay trajectory"""
@@ -108,6 +111,11 @@ def main(config: ServerConfig):
             device=config.device,
             strict=config.strict,
         )
+        if config.denoising_steps is not None:
+            if config.denoising_steps < 1:
+                raise ValueError("--denoising-steps must be positive")
+            policy.model.action_head.num_inference_timesteps = int(config.denoising_steps)
+            print(f"  Denoising steps: {config.denoising_steps}")
     elif config.dataset_path is not None:
         if config.execution_horizon is None:
             raise ValueError(

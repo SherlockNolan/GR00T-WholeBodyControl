@@ -284,6 +284,30 @@ class Gr00tTrainer(Trainer):
         self.loss = loss
 
         # --------------------------------------------------------------
+        # Component loss logging
+        # --------------------------------------------------------------
+        if (
+            self.state.global_step % self.args.logging_steps == 0
+            and model.training
+            and isinstance(outputs, dict)
+            and "loss_metrics" in outputs
+        ):
+            component_logs: dict[str, float] = {}
+            for name, value in outputs["loss_metrics"].items():
+                if value is None:
+                    continue
+                if not torch.is_tensor(value):
+                    value = torch.tensor(float(value), device=loss.device)
+                if value.numel() != 1:
+                    continue
+                scalar = value.detach().to(device=loss.device, dtype=torch.float32)
+                scalar_mean = self._nested_gather(scalar).mean().item()
+                component_logs[f"component/{name}"] = scalar_mean
+
+            if component_logs and self.args.local_rank in (-1, 0):
+                self.log(component_logs)
+
+        # --------------------------------------------------------------
         # Accuracy calculation
         # --------------------------------------------------------------
         if (
@@ -325,3 +349,19 @@ class Gr00tTrainer(Trainer):
                 )
 
         return (loss, outputs) if return_outputs else loss
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        loss = super().training_step(model, inputs, num_items_in_batch)
+        check_steps = int(os.environ.get("G1_SPATIAL_GRAD_FINITE_CHECK_STEPS", "0"))
+        if check_steps > 0 and self.state.global_step < check_steps:
+            for name, parameter in model.named_parameters():
+                gradient = parameter.grad
+                if gradient is None or torch.isfinite(gradient).all():
+                    continue
+                invalid = int((~torch.isfinite(gradient)).sum().item())
+                raise FloatingPointError(
+                    "Non-finite G1 gradient before optimizer step: "
+                    f"parameter={name}, invalid={invalid}/{gradient.numel()}, "
+                    f"shape={tuple(gradient.shape)}, dtype={gradient.dtype}"
+                )
+        return loss

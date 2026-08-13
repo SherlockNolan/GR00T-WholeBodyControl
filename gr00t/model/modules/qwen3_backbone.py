@@ -246,12 +246,8 @@ class Qwen3Backbone(torch.nn.Module):
 
         self.select_layer = select_layer
         self.set_trainable_parameters(tune_llm, tune_visual, tune_top_llm_layers)
-        if load_bf16 and trainable_params_fp32:
-            # cast trainable parameters to fp32
-            for n, p in self.named_parameters():
-                if p.requires_grad:
-                    p.data = p.data.to(torch.float32)
-                    logger.debug(f"Casting trainable parameter {n} to fp32")
+        if trainable_params_fp32:
+            self.cast_trainable_parameters_to_fp32()
 
         # Repair Qwen3-VL's non-persistent RoPE buffers once, after weights are
         # loaded and trainable dtypes are finalized. See _reset_rotary_inv_freq.
@@ -338,6 +334,19 @@ class Qwen3Backbone(torch.nn.Module):
                 logger.debug(f"Backbone trainable parameter: {name}")
         if not any(p.requires_grad for p in self.parameters()):
             logger.warning("No backbone trainable parameters found.")
+
+    def cast_trainable_parameters_to_fp32(self) -> None:
+        """Keep optimizer-facing full-finetune parameters in FP32.
+
+        ``from_pretrained`` can rematerialize the module from BF16 checkpoint
+        tensors after ``__init__`` has run, so setup calls this again after
+        restoring the requested ``requires_grad`` policy.
+        """
+
+        for name, parameter in self.named_parameters():
+            if parameter.requires_grad and parameter.dtype != torch.float32:
+                parameter.data = parameter.data.to(torch.float32)
+                logger.debug("Casting trainable parameter %s to fp32", name)
 
     def set_frozen_modules_to_eval_mode(self):
         """

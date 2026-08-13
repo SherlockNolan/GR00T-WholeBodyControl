@@ -130,14 +130,36 @@ class Gr00tN1d7Config(PretrainedConfig):
     g1_spatial_condition_state_end: int = 0
     g1_spatial_zero_init_conditioner: bool = False
     g1_spatial_action_groups: dict[str, int] = field(default_factory=dict)
+    # This list is the ABI for concatenated G1 spatial action tensors. JSON
+    # object key order is not stable across HF save/load, so never infer the
+    # action layout from ``g1_spatial_action_groups`` alone.
+    g1_spatial_action_group_order: list[str] = field(
+        default_factory=lambda: [
+            "future_local_key_pos",
+            "future_local_key_rot",
+            "extra_control_target",
+        ]
+    )
     g1_spatial_action_loss_weights: dict[str, float] = field(default_factory=dict)
+    # G1 is supervised only through decoded physical endpoint objectives. The
+    # raw flow-velocity MSE remains observable as a metric but is not optimized.
+    g1_spatial_flow_loss_weight: float = 0.0
     g1_spatial_quat_group: str = "future_local_key_rot"
     g1_spatial_quat_width: int = 4
     g1_spatial_project_quat_actions: bool = True
     g1_spatial_physics_loss_weight: float = 0.05
-    g1_spatial_quat_unit_loss_weight: float = 1.0
-    g1_spatial_quat_smooth_loss_weight: float = 0.25
+    g1_spatial_quat_unit_loss_weight: float = 0.0
+    g1_spatial_quat_smooth_loss_weight: float = 0.0
     g1_spatial_temporal_accel_loss_weight: float = 0.01
+    g1_spatial_global_keypoint_loss_weight: float = 8.5
+    g1_spatial_global_keypoint_pair_loss_weight: float = 0.25
+    g1_spatial_rotation_geodesic_loss_weight: float = 0.25
+    g1_spatial_rotation_relative_loss_weight: float = 0.10
+    g1_spatial_rotation_quat_norm_loss_weight: float = 0.01
+    g1_spatial_extra_control_loss_weight: float = 1.0
+    g1_spatial_extra_control_wrist_dim: int = 6
+    g1_spatial_extra_control_wrist_loss_weight: float = 1.0
+    g1_spatial_gripper_trigger_loss_weight: float = 1.0
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -156,10 +178,17 @@ class Gr00tN1d7Config(PretrainedConfig):
 
     def to_filtered_dict(self, exclude_augment: bool = True) -> dict:
         """Return a dictionary representation of this config, optionally excluding augmentation keys."""
+        # ``Gr00tN1d7Config`` is both a dataclass and a Hugging Face
+        # ``PretrainedConfig``.  A checkpoint can contain valid architecture
+        # keys that were not declared as dataclass fields by this checkout.
+        # Start from HF's full serialization so those keys remain part of the
+        # saved architecture contract, then overwrite with dataclass defaults
+        # where applicable.
+        cfg = super().to_dict()
         if is_dataclass(self):
-            cfg = asdict(self)
+            cfg.update(asdict(self))
         else:
-            cfg = dict(self.__dict__)
+            cfg.update(self.__dict__)
 
         if exclude_augment:
             exclude_keys = {

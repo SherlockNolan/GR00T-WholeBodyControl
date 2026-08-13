@@ -205,6 +205,11 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 self.config.model.tune_visual,
                 self.config.model.tune_top_llm_layers,
             )
+            if self.config.model.backbone_trainable_params_fp32:
+                model.backbone.cast_trainable_parameters_to_fp32()
+            # Non-persistent RoPE buffers are not restored by the checkpoint;
+            # rebuild them after the outer HF materialization completes.
+            model.backbone._reset_rotary_inv_freq()
             model.action_head.set_trainable_parameters(
                 self.config.model.tune_projector,
                 self.config.model.tune_diffusion_model,

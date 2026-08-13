@@ -18,10 +18,9 @@ import torch
 
 
 G1_ACTION_GROUPS = {
-    "future_dif_local_key_pos": 18,
     "future_local_key_pos": 18,
     "future_local_key_rot": 24,
-    "extra_control_target_q": 20,
+    "extra_control_target": 8,
 }
 G1_STATE_DIMS = {
     "proprio": 78,
@@ -90,7 +89,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--action-horizon", type=int, default=15)
     parser.add_argument("--state-history-length", type=int, default=5)
     parser.add_argument("--state-dim", type=int, default=132)
-    parser.add_argument("--action-dim", type=int, default=80)
+    parser.add_argument("--action-dim", type=int, default=68)
     parser.add_argument("--condition-dim", type=int, default=122)
     parser.add_argument("--use-alternate-vl-dit", action=argparse.BooleanOptionalAction, default=True)
 
@@ -394,10 +393,9 @@ def benchmark_action_head(args: argparse.Namespace) -> dict[str, Any]:
         g1_spatial_condition_state_end=int(args.condition_dim),
         g1_spatial_action_groups=action_groups,
         g1_spatial_action_loss_weights={
-            "future_dif_local_key_pos": 1.0,
             "future_local_key_pos": 1.0,
             "future_local_key_rot": 0.5,
-            "extra_control_target_q": 1.0,
+            "extra_control_target": 1.0,
         },
         g1_spatial_zero_init_conditioner=True,
         num_inference_timesteps=int(args.num_inference_timesteps),
@@ -688,6 +686,10 @@ def benchmark_policy(args: argparse.Namespace) -> dict[str, Any]:
         device=str(device),
         strict=bool(args.strict),
     )
+    # Keep policy-mode timings aligned with the requested diffusion setting.
+    # Previously this argument only affected the synthetic action-head mode,
+    # while a loaded checkpoint silently kept its serialized timestep count.
+    policy.model.action_head.num_inference_timesteps = int(args.num_inference_timesteps)
     observation = make_policy_observation(policy, args)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)

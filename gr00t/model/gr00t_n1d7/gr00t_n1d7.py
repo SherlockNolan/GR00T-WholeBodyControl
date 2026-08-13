@@ -33,8 +33,12 @@ from gr00t.model.modules.embodiment_conditioned_mlp import (
 from gr00t.model.modules.g1_spatial_ref_head import (
     G1SpatialActionDecoder,
     G1SpatialConditioner,
+    action_group_slices,
     build_group_loss_weight,
+    g1_spatial_extra_control_losses,
+    g1_spatial_global_keypoint_losses,
     g1_spatial_physics_losses,
+    g1_spatial_rotation_losses,
     parse_action_groups,
     project_quat_group_in_action,
 )
@@ -103,6 +107,7 @@ class Gr00tN1d7ActionHead(nn.Module):
             self.g1_spatial_action_groups = parse_action_groups(
                 config.g1_spatial_action_groups,
                 self.action_dim,
+                order=getattr(config, "g1_spatial_action_group_order", None),
             )
             self.action_decoder = G1SpatialActionDecoder(
                 num_categories=config.max_num_embodiments,
@@ -372,19 +377,54 @@ class Gr00tN1d7ActionHead(nn.Module):
         # Slice out only the action portion of pred and target.
         action_mask = action_input.action_mask
         loss_weight = getattr(self, "g1_spatial_action_loss_weight", None)
+        raw_action_loss = F.mse_loss(pred_actions, velocity, reduction="none")
         if loss_weight is not None:
             loss_weight = loss_weight.to(device=action_mask.device, dtype=action_mask.dtype)
-            action_loss = F.mse_loss(pred_actions, velocity, reduction="none") * action_mask * loss_weight
-            loss = action_loss.sum() / ((action_mask * loss_weight).sum() + 1e-6)
+            action_weight_mask = action_mask * loss_weight
+            action_loss = raw_action_loss * action_weight_mask
+            action_reduced_loss = action_loss.sum() / (action_weight_mask.sum() + 1e-6)
         else:
-            action_loss = F.mse_loss(pred_actions, velocity, reduction="none") * action_mask
-            loss = action_loss.sum() / (action_mask.sum() + 1e-6)
+            action_weight_mask = action_mask
+            action_loss = raw_action_loss * action_weight_mask
+            action_reduced_loss = action_loss.sum() / (action_weight_mask.sum() + 1e-6)
+        # Old checkpoints do not persist this G1-only option. Default them to
+        # the current physical-loss-only contract instead of silently restoring
+        # the legacy flow MSE.
+        flow_loss_weight = float(getattr(self.config, "g1_spatial_flow_loss_weight", 0.0))
+        loss = flow_loss_weight * action_reduced_loss
         if self.g1_spatial_action_groups is not None:
             _require_finite_g1_tensor("action_loss", action_loss)
             _require_finite_g1_tensor("reduced_action_loss", loss)
 
+        loss_metrics = {
+            "loss/action": action_reduced_loss.detach(),
+            "loss/action_weighted": (flow_loss_weight * action_reduced_loss).detach(),
+            "loss/action_mse": ((raw_action_loss * action_mask).sum() / (action_mask.sum() + 1e-6)).detach(),
+            "mask/action_count": action_mask.sum().detach(),
+            "mask/action_fraction": action_mask.to(dtype=torch.float32).mean().detach(),
+        }
+        if self.g1_spatial_action_groups is not None:
+            slices = action_group_slices(self.g1_spatial_action_groups)
+            for name, group_slice in slices.items():
+                group_mask = action_mask[..., group_slice]
+                group_raw_loss = raw_action_loss[..., group_slice]
+                group_weighted_loss = action_loss[..., group_slice]
+                if loss_weight is not None:
+                    group_weight_mask = action_weight_mask[..., group_slice]
+                else:
+                    group_weight_mask = group_mask
+                safe_name = name.replace("/", "_")
+                loss_metrics[f"loss/action_mse/{safe_name}"] = (
+                    (group_raw_loss * group_mask).sum() / (group_mask.sum() + 1e-6)
+                ).detach()
+                loss_metrics[f"loss/action_weighted/{safe_name}"] = (
+                    group_weighted_loss.sum() / (group_weight_mask.sum() + 1e-6)
+                ).detach()
+                loss_metrics[f"mask/action_count/{safe_name}"] = group_mask.sum().detach()
+
         physics_loss = None
         physics_terms = {}
+        action_estimate = None
         if (
             self.g1_spatial_action_groups is not None
             and float(getattr(self.config, "g1_spatial_physics_loss_weight", 0.0)) > 0.0
@@ -413,9 +453,155 @@ class Gr00tN1d7ActionHead(nn.Module):
             ) * physics_terms.get("temporal_accel", torch.zeros_like(physics_loss))
             for name, term in physics_terms.items():
                 _require_finite_g1_tensor(f"physics_{name}", term)
+                loss_metrics[f"loss/physics/{name}"] = term.detach()
             _require_finite_g1_tensor("physics_loss", physics_loss)
+            physics_weight = float(getattr(self.config, "g1_spatial_physics_loss_weight", 0.05))
+            loss_metrics["loss/physics"] = physics_loss.detach()
+            loss_metrics["loss/physics_weighted"] = (physics_weight * physics_loss).detach()
             loss = loss + float(getattr(self.config, "g1_spatial_physics_loss_weight", 0.05)) * physics_loss
             _require_finite_g1_tensor("total_loss", loss)
+
+        global_keypoint_loss = None
+        global_keypoint_terms = {}
+        rotation_geodesic_loss = None
+        extra_control_loss = None
+        extra_control_terms = {}
+        global_keypoint_weight = float(
+            getattr(self.config, "g1_spatial_global_keypoint_loss_weight", 0.0)
+        )
+        if (
+            self.g1_spatial_action_groups is not None
+            and global_keypoint_weight > 0.0
+            and "g1_spatial_action_target" in action_input
+            and "g1_spatial_action_offset" in action_input
+            and "g1_spatial_action_scale" in action_input
+        ):
+            if action_estimate is None:
+                action_estimate = noise + pred_actions
+            global_keypoint_terms = g1_spatial_global_keypoint_losses(
+                action_estimate,
+                action_input.g1_spatial_action_target,
+                action_input.g1_spatial_action_offset,
+                action_input.g1_spatial_action_scale,
+                self.g1_spatial_action_groups,
+                action_mask,
+            )
+            pair_weight = float(
+                getattr(self.config, "g1_spatial_global_keypoint_pair_loss_weight", 0.25)
+            )
+            global_keypoint_loss = torch.zeros_like(loss)
+            if "global_keypoint_mse" in global_keypoint_terms:
+                global_keypoint_loss = global_keypoint_loss + global_keypoint_terms["global_keypoint_mse"]
+            if "global_keypoint_pair_mse" in global_keypoint_terms:
+                global_keypoint_loss = global_keypoint_loss + pair_weight * global_keypoint_terms[
+                    "global_keypoint_pair_mse"
+                ]
+            for name, term in global_keypoint_terms.items():
+                _require_finite_g1_tensor(name, term)
+                loss_metrics[f"loss/global/{name}"] = term.detach()
+            loss_metrics["loss/global/keypoint_weighted"] = (
+                global_keypoint_weight * global_keypoint_loss
+            ).detach()
+            loss = loss + global_keypoint_weight * global_keypoint_loss
+            _require_finite_g1_tensor("total_loss_with_global_keypoints", loss)
+        rotation_geodesic_weight = float(
+            getattr(self.config, "g1_spatial_rotation_geodesic_loss_weight", 0.0)
+        )
+        if (
+            self.g1_spatial_action_groups is not None
+            and rotation_geodesic_weight > 0.0
+            and "g1_spatial_action_target" in action_input
+            and "g1_spatial_action_offset" in action_input
+            and "g1_spatial_action_scale" in action_input
+        ):
+            if action_estimate is None:
+                action_estimate = noise + pred_actions
+            rotation_terms = g1_spatial_rotation_losses(
+                action_estimate,
+                action_input.g1_spatial_action_target,
+                action_input.g1_spatial_action_offset,
+                action_input.g1_spatial_action_scale,
+                self.g1_spatial_action_groups,
+                action_mask,
+                quat_group=str(getattr(self.config, "g1_spatial_quat_group", "future_local_key_rot")),
+                quat_width=int(getattr(self.config, "g1_spatial_quat_width", 4)),
+            )
+            rotation_geodesic_loss = rotation_terms["absolute_geodesic_rad2"]
+            relative_weight = float(
+                getattr(self.config, "g1_spatial_rotation_relative_loss_weight", 0.25)
+            )
+            norm_weight = float(
+                getattr(self.config, "g1_spatial_rotation_quat_norm_loss_weight", 0.01)
+            )
+            rotation_loss = (
+                rotation_geodesic_loss
+                + relative_weight * rotation_terms["relative_geodesic_rad2"]
+                + norm_weight * rotation_terms["quat_norm"]
+            )
+            for name, term in rotation_terms.items():
+                _require_finite_g1_tensor(f"rotation_{name}", term)
+                loss_metrics[f"loss/rotation/{name}"] = term.detach()
+            loss_metrics["loss/rotation/geodesic_weighted"] = (
+                rotation_geodesic_weight * rotation_loss
+            ).detach()
+            loss = loss + rotation_geodesic_weight * rotation_loss
+            _require_finite_g1_tensor("total_loss_with_rotation", loss)
+        extra_control_weight = float(
+            getattr(self.config, "g1_spatial_extra_control_loss_weight", 0.0)
+        )
+        if (
+            self.g1_spatial_action_groups is not None
+            and extra_control_weight > 0.0
+            and "g1_spatial_action_target" in action_input
+            and "g1_spatial_action_offset" in action_input
+            and "g1_spatial_action_scale" in action_input
+        ):
+            if action_estimate is None:
+                action_estimate = noise + pred_actions
+            extra_control_terms = g1_spatial_extra_control_losses(
+                action_estimate,
+                action_input.g1_spatial_action_target,
+                action_input.g1_spatial_action_offset,
+                action_input.g1_spatial_action_scale,
+                self.g1_spatial_action_groups,
+                action_mask,
+                wrist_dim=int(getattr(self.config, "g1_spatial_extra_control_wrist_dim", 6)),
+            )
+            if extra_control_terms:
+                wrist_control_weight = float(
+                    getattr(self.config, "g1_spatial_extra_control_wrist_loss_weight", 1.0)
+                )
+                gripper_trigger_weight = float(
+                    getattr(self.config, "g1_spatial_gripper_trigger_loss_weight", 1.0)
+                )
+                extra_control_loss = torch.zeros((), device=loss.device, dtype=loss.dtype)
+                if "wrist_mse_rad2" in extra_control_terms:
+                    extra_control_loss = extra_control_loss + wrist_control_weight * extra_control_terms[
+                        "wrist_mse_rad2"
+                    ]
+                if "gripper_trigger_mse" in extra_control_terms:
+                    extra_control_loss = extra_control_loss + gripper_trigger_weight * extra_control_terms[
+                        "gripper_trigger_mse"
+                    ]
+                if "wrist_mse_rad2" not in extra_control_terms and "gripper_trigger_mse" not in extra_control_terms:
+                    extra_control_loss = extra_control_terms["target_mse_rad2"]
+                for name, term in extra_control_terms.items():
+                    _require_finite_g1_tensor(f"extra_control_{name}", term)
+                    loss_metrics[f"loss/control/{name}"] = term.detach()
+                loss_metrics["loss/control/wrist_weighted"] = (
+                    wrist_control_weight
+                    * extra_control_terms.get("wrist_mse_rad2", torch.zeros_like(extra_control_loss))
+                ).detach()
+                loss_metrics["loss/control/gripper_trigger_weighted"] = (
+                    gripper_trigger_weight
+                    * extra_control_terms.get("gripper_trigger_mse", torch.zeros_like(extra_control_loss))
+                ).detach()
+                loss_metrics["loss/control/weighted"] = (
+                    extra_control_weight * extra_control_loss
+                ).detach()
+                loss = loss + extra_control_weight * extra_control_loss
+                _require_finite_g1_tensor("total_loss_with_extra_control", loss)
+        loss_metrics["loss/total"] = loss.detach()
 
         return {
             "loss": loss,
@@ -425,6 +611,12 @@ class Gr00tN1d7ActionHead(nn.Module):
             "state_features": state_features,
             "physics_loss": physics_loss,
             "physics_terms": physics_terms,
+            "global_keypoint_loss": global_keypoint_loss,
+            "global_keypoint_terms": global_keypoint_terms,
+            "rotation_geodesic_loss": rotation_geodesic_loss,
+            "extra_control_loss": extra_control_loss,
+            "extra_control_terms": extra_control_terms,
+            "loss_metrics": loss_metrics,
         }
 
     def _encode_features(
@@ -578,18 +770,25 @@ class Gr00tN1d7ActionHead(nn.Module):
 
             # Update actions using euler integration.
             actions = actions + dt * pred_velocity * vel_strength
-            if (
-                self.g1_spatial_action_groups is not None
-                and bool(getattr(self.config, "g1_spatial_project_quat_actions", True))
-            ):
-                actions = project_quat_group_in_action(
-                    actions,
-                    self.g1_spatial_action_groups,
-                    quat_group=str(
-                        getattr(self.config, "g1_spatial_quat_group", "future_local_key_rot")
-                    ),
-                    quat_width=int(getattr(self.config, "g1_spatial_quat_width", 4)),
-                )
+
+        # Training uses an unconstrained Euclidean noisy trajectory and applies
+        # SO(3) losses to its endpoint. Projecting after every Euler update would
+        # feed unit quaternions into later denoising steps even though the model
+        # never sees projected intermediate states during training. Keep all
+        # integration steps in the trained space and legalize/canonicalize only
+        # the final action returned to deployment.
+        if (
+            self.g1_spatial_action_groups is not None
+            and bool(getattr(self.config, "g1_spatial_project_quat_actions", True))
+        ):
+            actions = project_quat_group_in_action(
+                actions,
+                self.g1_spatial_action_groups,
+                quat_group=str(
+                    getattr(self.config, "g1_spatial_quat_group", "future_local_key_rot")
+                ),
+                quat_width=int(getattr(self.config, "g1_spatial_quat_width", 4)),
+            )
 
         return BatchFeature(
             data={

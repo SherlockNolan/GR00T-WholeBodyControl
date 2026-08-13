@@ -154,7 +154,7 @@ if __name__ == "__main__":
     if env_bool("G1_SPATIAL_REF_HEAD", False):
         config.model.use_g1_spatial_ref_head = True
         config.model.max_state_dim = env_int("G1_SPATIAL_MAX_STATE_DIM", config.model.max_state_dim)
-        config.model.max_action_dim = env_int("G1_SPATIAL_MAX_ACTION_DIM", 80)
+        config.model.max_action_dim = env_int("G1_SPATIAL_MAX_ACTION_DIM", 50)
         config.model.action_horizon = env_int("G1_SPATIAL_ACTION_HORIZON", 15)
         default_state_history_length = env_int_list_len("G1_SPATIAL_STATE_DELTA_INDICES", 5)
         config.model.state_history_length = env_int(
@@ -177,26 +177,32 @@ if __name__ == "__main__":
             True,
         )
         default_groups = {
-            "future_dif_local_key_pos": 18,
             "future_local_key_pos": 18,
             "future_local_key_rot": 24,
-            "extra_control_target_q": 20,
+            "extra_control_target": 8,
         }
         config.model.g1_spatial_action_groups = json.loads(
             os.environ.get("G1_SPATIAL_ACTION_GROUPS_JSON", json.dumps(default_groups))
         )
+        # The group mapping describes contiguous action slices. Keep its
+        # intended insertion order as a separate list because HF config JSON
+        # serialization sorts mapping keys before a checkpoint is reloaded.
+        config.model.g1_spatial_action_group_order = list(config.model.g1_spatial_action_groups)
         config.model.g1_spatial_action_loss_weights = json.loads(
             os.environ.get(
                 "G1_SPATIAL_ACTION_LOSS_WEIGHTS_JSON",
                 json.dumps(
                     {
-                        "future_dif_local_key_pos": 1.0,
                         "future_local_key_pos": 1.0,
                         "future_local_key_rot": 0.5,
-                        "extra_control_target_q": 1.0,
+                        "extra_control_target": 1.0,
                     }
                 ),
             )
+        )
+        config.model.g1_spatial_flow_loss_weight = env_float(
+            "G1_SPATIAL_FLOW_LOSS_WEIGHT",
+            0.0,
         )
         config.model.g1_spatial_quat_group = os.environ.get(
             "G1_SPATIAL_QUAT_GROUP",
@@ -213,15 +219,51 @@ if __name__ == "__main__":
         )
         config.model.g1_spatial_quat_unit_loss_weight = env_float(
             "G1_SPATIAL_QUAT_UNIT_LOSS_WEIGHT",
-            1.0,
+            0.0,
         )
         config.model.g1_spatial_quat_smooth_loss_weight = env_float(
             "G1_SPATIAL_QUAT_SMOOTH_LOSS_WEIGHT",
-            0.25,
+            0.0,
         )
         config.model.g1_spatial_temporal_accel_loss_weight = env_float(
             "G1_SPATIAL_TEMPORAL_ACCEL_LOSS_WEIGHT",
             0.01,
+        )
+        config.model.g1_spatial_global_keypoint_loss_weight = env_float(
+            "G1_SPATIAL_GLOBAL_KEYPOINT_LOSS_WEIGHT",
+            8.5,
+        )
+        config.model.g1_spatial_global_keypoint_pair_loss_weight = env_float(
+            "G1_SPATIAL_GLOBAL_KEYPOINT_PAIR_LOSS_WEIGHT",
+            0.25,
+        )
+        config.model.g1_spatial_rotation_geodesic_loss_weight = env_float(
+            "G1_SPATIAL_ROTATION_GEODESIC_LOSS_WEIGHT",
+            1.0,
+        )
+        config.model.g1_spatial_rotation_relative_loss_weight = env_float(
+            "G1_SPATIAL_ROTATION_RELATIVE_LOSS_WEIGHT",
+            0.25,
+        )
+        config.model.g1_spatial_rotation_quat_norm_loss_weight = env_float(
+            "G1_SPATIAL_ROTATION_QUAT_NORM_LOSS_WEIGHT",
+            0.01,
+        )
+        config.model.g1_spatial_extra_control_loss_weight = env_float(
+            "G1_SPATIAL_EXTRA_CONTROL_LOSS_WEIGHT",
+            1.0,
+        )
+        config.model.g1_spatial_extra_control_wrist_dim = env_int(
+            "G1_SPATIAL_EXTRA_CONTROL_WRIST_DIM",
+            6,
+        )
+        config.model.g1_spatial_extra_control_wrist_loss_weight = env_float(
+            "G1_SPATIAL_EXTRA_CONTROL_WRIST_LOSS_WEIGHT",
+            1.0,
+        )
+        config.model.g1_spatial_gripper_trigger_loss_weight = env_float(
+            "G1_SPATIAL_GRIPPER_TRIGGER_LOSS_WEIGHT",
+            1.0,
         )
         config.model.use_relative_action = env_bool("G1_SPATIAL_USE_RELATIVE_ACTION", False)
 

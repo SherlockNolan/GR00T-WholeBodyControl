@@ -45,30 +45,24 @@ g1_spatial_config = {
         ],
     ),
     # Each dataset row is one 3-4Hz VLA decision. Its action cell stores the
-    # complete 15-step low-level spatial-ref chunk as [15, 80].
+    # complete 15-step low-level spatial-ref chunk as [15, 50]. The
+    # current-body-relative keypoint position is derived at deployment.
     "action": ModalityConfig(
         delta_indices=[0],
         action_chunk_horizon=15,
         modality_keys=[
-            "future_dif_local_key_pos",
             "future_local_key_pos",
             "future_local_key_rot",
-            "extra_control_target_q",
+            "extra_control_target",
         ],
         mean_std_embedding_keys=[
-            "future_dif_local_key_pos",
             "future_local_key_pos",
-            "extra_control_target_q",
+            "extra_control_target",
         ],
         identity_embedding_keys=[
             "future_local_key_rot",
         ],
         action_configs=[
-            ActionConfig(
-                rep=ActionRepresentation.ABSOLUTE,
-                type=ActionType.NON_EEF,
-                format=ActionFormat.DEFAULT,
-            ),
             ActionConfig(
                 rep=ActionRepresentation.ABSOLUTE,
                 type=ActionType.NON_EEF,
