@@ -33,6 +33,7 @@ from gr00t.model.modules.embodiment_conditioned_mlp import (
 from gr00t.model.modules.g1_spatial_ref_head import (
     G1SpatialActionDecoder,
     G1SpatialConditioner,
+    G1SpatialTriggerClassifier,
     action_group_slices,
     build_group_loss_weight,
     g1_spatial_extra_control_losses,
@@ -41,6 +42,9 @@ from gr00t.model.modules.g1_spatial_ref_head import (
     g1_spatial_rotation_losses,
     parse_action_groups,
     project_quat_group_in_action,
+    normalize_quat_xyzw,
+    so3_integrate_quat_xyzw,
+    so3_relative_log_xyzw,
 )
 
 
@@ -115,6 +119,11 @@ class Gr00tN1d7ActionHead(nn.Module):
                 hidden_dim=self.hidden_size,
                 action_groups=self.g1_spatial_action_groups,
             )
+            self.g1_spatial_trigger_classifier = G1SpatialTriggerClassifier(
+                vl_dim=config.backbone_embedding_dim,
+                state_dim=int(getattr(config, "g1_spatial_trigger_state_dim", 79)),
+                hidden_dim=self.hidden_size,
+            )
             loss_weight = build_group_loss_weight(
                 self.g1_spatial_action_groups,
                 config.g1_spatial_action_loss_weights,
@@ -134,6 +143,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                 )
         else:
             self.g1_spatial_action_groups = None
+            self.g1_spatial_trigger_classifier = None
             self.action_decoder = CategorySpecificMLP(
                 num_categories=config.max_num_embodiments,
                 input_dim=self.hidden_size,
@@ -190,6 +200,8 @@ class Gr00tN1d7ActionHead(nn.Module):
             self.state_encoder.requires_grad_(False)
             self.action_encoder.requires_grad_(False)
             self.action_decoder.requires_grad_(False)
+            if self.g1_spatial_trigger_classifier is not None:
+                self.g1_spatial_trigger_classifier.requires_grad_(False)
             if self.g1_spatial_conditioner is not None:
                 self.g1_spatial_conditioner.requires_grad_(False)
             if self.config.add_pos_embed:
@@ -221,6 +233,8 @@ class Gr00tN1d7ActionHead(nn.Module):
                 self.state_encoder.eval()
                 self.action_encoder.eval()
                 self.action_decoder.eval()
+                if self.g1_spatial_trigger_classifier is not None:
+                    self.g1_spatial_trigger_classifier.eval()
                 if self.g1_spatial_conditioner is not None:
                     self.g1_spatial_conditioner.eval()
                 if self.config.add_pos_embed:
@@ -263,6 +277,19 @@ class Gr00tN1d7ActionHead(nn.Module):
         condition_param = next(self.g1_spatial_conditioner.parameters())
         condition = condition.to(dtype=condition_param.dtype, device=condition_param.device)
         return self.g1_spatial_conditioner(condition)
+
+    def _g1_current_local_key_rotations(self, state_history: torch.Tensor) -> torch.Tensor:
+        """Return current-frame G1 local-key xyzw rotations as [B,K,4]."""
+
+        start = int(getattr(self.config, "g1_spatial_state_rotation_start", 47))
+        end = int(getattr(self.config, "g1_spatial_state_rotation_end", 71))
+        values = state_history[:, -1, start:end]
+        if values.shape[-1] <= 0 or values.shape[-1] % 4 != 0:
+            raise ValueError(
+                f"Invalid G1 current-rotation state slice {start}:{end}; "
+                f"received width {values.shape[-1]}"
+            )
+        return normalize_quat_xyzw(values.reshape(values.shape[0], -1, 4))
 
     def forward(self, backbone_output: BatchFeature, action_input: BatchFeature) -> BatchFeature:
         """
@@ -330,6 +357,57 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         noisy_trajectory = (1 - t) * noise + t * actions
         velocity = actions - noise
+        g1_slices = None
+        rotation_source = None
+        rotation_target = None
+        rotation_velocity = None
+        if self.g1_spatial_action_groups is not None:
+            g1_slices = action_group_slices(self.g1_spatial_action_groups)
+            rotation_slice = g1_slices["future_local_key_rot"]
+            rotation_width = int(self.g1_spatial_action_groups["future_local_key_rot"])
+            rotation_target = normalize_quat_xyzw(
+                actions[..., rotation_slice].reshape(
+                    *actions.shape[:-1], rotation_width // 4, 4
+                )
+            )
+            current_rotations = self._g1_current_local_key_rotations(state_history)
+            if current_rotations.shape[-2] != rotation_width // 4:
+                raise ValueError(
+                    "G1 current/target keypoint count mismatch: "
+                    f"state={current_rotations.shape[-2]}, action={rotation_width // 4}"
+                )
+            current_rotations = current_rotations.unsqueeze(1).expand(
+                -1, actions.shape[1], -1, -1
+            )
+            base_noise_std = float(
+                getattr(self.config, "g1_spatial_rotation_base_noise_std_rad", 0.5)
+            )
+            # One latent rotation perturbation per keypoint is shared across
+            # the whole chunk. Independent horizon noise injects artificial
+            # frame-to-frame jitter and makes relative-rotation supervision
+            # fight the absolute endpoint objective.
+            shared_rotation_noise = base_noise_std * torch.randn(
+                current_rotations.shape[0],
+                1,
+                current_rotations.shape[-2],
+                3,
+                device=actions.device,
+                dtype=actions.dtype,
+            )
+            rotation_source = so3_integrate_quat_xyzw(
+                current_rotations,
+                shared_rotation_noise,
+            )
+            rotation_velocity = so3_relative_log_xyzw(rotation_source, rotation_target)
+            rotation_t = so3_integrate_quat_xyzw(rotation_source, t.unsqueeze(-1) * rotation_velocity)
+            noisy_trajectory = noisy_trajectory.clone()
+            noisy_trajectory[..., rotation_slice] = rotation_t.reshape(
+                *actions.shape[:-1], rotation_width
+            )
+            # Binary triggers are predicted directly from V/L/state. Keeping
+            # their action-token inputs at zero prevents target leakage.
+            extra_slice = g1_slices["extra_control_target"]
+            noisy_trajectory[..., slice(extra_slice.stop - 2, extra_slice.stop)] = 0.0
 
         # Convert (continuous) t -> discrete if needed
         t_discretized = (t[:, 0, 0] * self.num_timestep_buckets).long()
@@ -369,7 +447,27 @@ class Gr00tN1d7ActionHead(nn.Module):
             )
 
         pred = self.action_decoder(model_output, embodiment_id)
-        pred_actions = pred[:, -actions.shape[1] :]
+        if self.g1_spatial_action_groups is not None:
+            pred = {name: value[:, -actions.shape[1] :] for name, value in pred.items()}
+            pred["future_local_key_rot"] = pred["future_local_key_rot"].reshape(
+                actions.shape[0], actions.shape[1], -1, 3
+            )
+            pred_actions = torch.zeros_like(actions)
+            pred_actions[..., g1_slices["future_local_key_pos"]] = pred["future_local_key_pos"]
+            extra_slice = g1_slices["extra_control_target"]
+            pred_actions[..., slice(extra_slice.start, extra_slice.start + 6)] = pred[
+                "extra_control_target"
+            ]
+            trigger_logits = self.g1_spatial_trigger_classifier(
+                vl_embeds,
+                state_history[
+                    :, :, : int(getattr(self.config, "g1_spatial_trigger_state_dim", 79))
+                ],
+                vl_attn_mask,
+            )
+        else:
+            pred_actions = pred[:, -actions.shape[1] :]
+            trigger_logits = None
         if self.g1_spatial_action_groups is not None:
             _require_finite_g1_tensor("dit_output", model_output)
             _require_finite_g1_tensor("pred_actions", pred_actions)
@@ -378,13 +476,23 @@ class Gr00tN1d7ActionHead(nn.Module):
         action_mask = action_input.action_mask
         loss_weight = getattr(self, "g1_spatial_action_loss_weight", None)
         raw_action_loss = F.mse_loss(pred_actions, velocity, reduction="none")
+        if self.g1_spatial_action_groups is not None:
+            # This diagnostic covers only the Euclidean flow variables. SO(3)
+            # tangent flow and trigger classification are logged separately.
+            euclidean_mask = action_mask.clone()
+            euclidean_mask[..., g1_slices["future_local_key_rot"]] = 0
+            extra_slice = g1_slices["extra_control_target"]
+            euclidean_mask[..., slice(extra_slice.stop - 2, extra_slice.stop)] = 0
+            action_mask_for_flow = euclidean_mask
+        else:
+            action_mask_for_flow = action_mask
         if loss_weight is not None:
             loss_weight = loss_weight.to(device=action_mask.device, dtype=action_mask.dtype)
-            action_weight_mask = action_mask * loss_weight
+            action_weight_mask = action_mask_for_flow * loss_weight
             action_loss = raw_action_loss * action_weight_mask
             action_reduced_loss = action_loss.sum() / (action_weight_mask.sum() + 1e-6)
         else:
-            action_weight_mask = action_mask
+            action_weight_mask = action_mask_for_flow
             action_loss = raw_action_loss * action_weight_mask
             action_reduced_loss = action_loss.sum() / (action_weight_mask.sum() + 1e-6)
         # Old checkpoints do not persist this G1-only option. Default them to
@@ -425,6 +533,32 @@ class Gr00tN1d7ActionHead(nn.Module):
         physics_loss = None
         physics_terms = {}
         action_estimate = None
+        if self.g1_spatial_action_groups is not None:
+            action_estimate = noise + pred_actions
+            rotation_slice = g1_slices["future_local_key_rot"]
+            # The decoder predicts the vector field at rotation_t. Estimate
+            # the endpoint by integrating only the remaining interval.
+            rotation_endpoint = so3_integrate_quat_xyzw(
+                rotation_t,
+                (1.0 - t).unsqueeze(-1) * pred["future_local_key_rot"],
+            )
+            action_estimate[..., rotation_slice] = rotation_endpoint.reshape(
+                *actions.shape[:-1], rotation_slice.stop - rotation_slice.start
+            ).to(dtype=action_estimate.dtype)
+            extra_slice = g1_slices["extra_control_target"]
+            trigger_slice = slice(extra_slice.stop - 2, extra_slice.stop)
+            trigger_probability = torch.sigmoid(trigger_logits).to(
+                dtype=action_estimate.dtype
+            ).unsqueeze(1)
+            action_offset = action_input.g1_spatial_action_offset.to(
+                device=action_estimate.device, dtype=action_estimate.dtype
+            ).view(-1, 1, action_estimate.shape[-1])
+            action_scale = action_input.g1_spatial_action_scale.to(
+                device=action_estimate.device, dtype=action_estimate.dtype
+            ).view(-1, 1, action_estimate.shape[-1])
+            action_estimate[..., trigger_slice] = (
+                trigger_probability - action_offset[..., trigger_slice]
+            ) / action_scale[..., trigger_slice].clamp_min(1e-6)
         if (
             self.g1_spatial_action_groups is not None
             and float(getattr(self.config, "g1_spatial_physics_loss_weight", 0.0)) > 0.0
@@ -433,7 +567,6 @@ class Gr00tN1d7ActionHead(nn.Module):
             # action estimate is noise + velocity because the target velocity is
             # action - noise. Physics losses are applied to this estimated action
             # body, not to the velocity vector itself.
-            action_estimate = noise + pred_actions
             physics_terms = g1_spatial_physics_losses(
                 action_estimate,
                 self.g1_spatial_action_groups,
@@ -507,9 +640,12 @@ class Gr00tN1d7ActionHead(nn.Module):
         rotation_geodesic_weight = float(
             getattr(self.config, "g1_spatial_rotation_geodesic_loss_weight", 0.0)
         )
+        rotation_flow_weight = float(
+            getattr(self.config, "g1_spatial_rotation_flow_loss_weight", 1.0)
+        )
         if (
             self.g1_spatial_action_groups is not None
-            and rotation_geodesic_weight > 0.0
+            and (rotation_geodesic_weight > 0.0 or rotation_flow_weight > 0.0)
             and "g1_spatial_action_target" in action_input
             and "g1_spatial_action_offset" in action_input
             and "g1_spatial_action_scale" in action_input
@@ -533,18 +669,36 @@ class Gr00tN1d7ActionHead(nn.Module):
             norm_weight = float(
                 getattr(self.config, "g1_spatial_rotation_quat_norm_loss_weight", 0.01)
             )
-            rotation_loss = (
+            rotation_aux_loss = (
                 rotation_geodesic_loss
                 + relative_weight * rotation_terms["relative_geodesic_rad2"]
                 + norm_weight * rotation_terms["quat_norm"]
             )
+            rotation_slice = g1_slices["future_local_key_rot"]
+            rotation_mask = action_mask[..., rotation_slice].reshape(
+                *action_mask.shape[:-1], -1, 4
+            ).to(dtype=torch.float32).mean(dim=-1)
+            rotation_flow_error = (
+                pred["future_local_key_rot"].float() - rotation_velocity.float()
+            ).square().sum(dim=-1)
+            rotation_flow_loss = (
+                rotation_flow_error * rotation_mask
+            ).sum() / (rotation_mask.sum() * 3.0 + 1e-6)
+            rotation_loss = (
+                rotation_flow_weight * rotation_flow_loss
+                + rotation_geodesic_weight * rotation_aux_loss
+            )
             for name, term in rotation_terms.items():
                 _require_finite_g1_tensor(f"rotation_{name}", term)
                 loss_metrics[f"loss/rotation/{name}"] = term.detach()
-            loss_metrics["loss/rotation/geodesic_weighted"] = (
-                rotation_geodesic_weight * rotation_loss
+            loss_metrics["loss/rotation/so3_flow_mse"] = rotation_flow_loss.detach()
+            loss_metrics["loss/rotation/so3_flow_weighted"] = (
+                rotation_flow_weight * rotation_flow_loss
             ).detach()
-            loss = loss + rotation_geodesic_weight * rotation_loss
+            loss_metrics["loss/rotation/geodesic_weighted"] = (
+                rotation_geodesic_weight * rotation_aux_loss
+            ).detach()
+            loss = loss + rotation_loss
             _require_finite_g1_tensor("total_loss_with_rotation", loss)
         extra_control_weight = float(
             getattr(self.config, "g1_spatial_extra_control_loss_weight", 0.0)
@@ -579,12 +733,22 @@ class Gr00tN1d7ActionHead(nn.Module):
                     extra_control_loss = extra_control_loss + wrist_control_weight * extra_control_terms[
                         "wrist_mse_rad2"
                     ]
-                if "gripper_trigger_mse" in extra_control_terms:
-                    extra_control_loss = extra_control_loss + gripper_trigger_weight * extra_control_terms[
-                        "gripper_trigger_mse"
-                    ]
-                if "wrist_mse_rad2" not in extra_control_terms and "gripper_trigger_mse" not in extra_control_terms:
-                    extra_control_loss = extra_control_terms["target_mse_rad2"]
+                extra_slice = g1_slices["extra_control_target"]
+                trigger_slice = slice(extra_slice.stop - 2, extra_slice.stop)
+                # The dataset repeats the request-frame gripper command over
+                # the action horizon for ABI compatibility. It is one command
+                # held until the next VLA request, so supervise only row zero.
+                trigger_target = action_input.g1_spatial_action_target.to(
+                    device=trigger_logits.device, dtype=torch.float32
+                )[:, 0, trigger_slice]
+                trigger_mask = action_mask[:, 0, trigger_slice].to(dtype=torch.float32)
+                trigger_bce_raw = F.binary_cross_entropy_with_logits(
+                    trigger_logits.float(), trigger_target, reduction="none"
+                )
+                trigger_bce = (trigger_bce_raw * trigger_mask).sum() / (
+                    trigger_mask.sum() + 1e-6
+                )
+                extra_control_loss = extra_control_loss + gripper_trigger_weight * trigger_bce
                 for name, term in extra_control_terms.items():
                     _require_finite_g1_tensor(f"extra_control_{name}", term)
                     loss_metrics[f"loss/control/{name}"] = term.detach()
@@ -593,8 +757,15 @@ class Gr00tN1d7ActionHead(nn.Module):
                     * extra_control_terms.get("wrist_mse_rad2", torch.zeros_like(extra_control_loss))
                 ).detach()
                 loss_metrics["loss/control/gripper_trigger_weighted"] = (
-                    gripper_trigger_weight
-                    * extra_control_terms.get("gripper_trigger_mse", torch.zeros_like(extra_control_loss))
+                    gripper_trigger_weight * trigger_bce
+                ).detach()
+                loss_metrics["loss/control/gripper_trigger_bce"] = trigger_bce.detach()
+                trigger_correct = (
+                    (torch.sigmoid(trigger_logits.float()) >= 0.5)
+                    == (trigger_target >= 0.5)
+                ).to(dtype=torch.float32)
+                loss_metrics["metric/control/gripper_trigger_accuracy"] = (
+                    (trigger_correct * trigger_mask).sum() / (trigger_mask.sum() + 1e-6)
                 ).detach()
                 loss_metrics["loss/control/weighted"] = (
                     extra_control_weight * extra_control_loss
@@ -688,6 +859,49 @@ class Gr00tN1d7ActionHead(nn.Module):
             dtype=vl_embeds.dtype,
             device=device,
         )
+        g1_slices = None
+        if self.g1_spatial_action_groups is not None:
+            g1_slices = action_group_slices(self.g1_spatial_action_groups)
+            rotation_slice = g1_slices["future_local_key_rot"]
+            rotation_width = rotation_slice.stop - rotation_slice.start
+            current_rotations = self._g1_current_local_key_rotations(action_input.state)
+            if current_rotations.shape[-2] != rotation_width // 4:
+                raise ValueError(
+                    "G1 current/target keypoint count mismatch: "
+                    f"state={current_rotations.shape[-2]}, action={rotation_width // 4}"
+                )
+            current_rotations = current_rotations.unsqueeze(1).expand(
+                -1, self.config.action_horizon, -1, -1
+            )
+            base_noise_std = float(
+                getattr(self.config, "g1_spatial_rotation_base_noise_std_rad", 0.5)
+            )
+            shared_rotation_noise = base_noise_std * torch.randn(
+                current_rotations.shape[0],
+                1,
+                current_rotations.shape[-2],
+                3,
+                device=device,
+                dtype=actions.dtype,
+            )
+            initial_rotations = so3_integrate_quat_xyzw(
+                current_rotations,
+                shared_rotation_noise,
+            )
+            actions[..., rotation_slice] = initial_rotations.reshape(
+                batch_size, self.config.action_horizon, rotation_width
+            )
+            extra_slice = g1_slices["extra_control_target"]
+            actions[..., slice(extra_slice.stop - 2, extra_slice.stop)] = 0.0
+            trigger_logits = self.g1_spatial_trigger_classifier(
+                vl_embeds,
+                action_input.state[
+                    :, :, : int(getattr(self.config, "g1_spatial_trigger_state_dim", 79))
+                ],
+                backbone_output.backbone_attention_mask,
+            )
+        else:
+            trigger_logits = None
 
         dt = 1.0 / self.num_inference_timesteps
         vel_strength = torch.ones_like(actions)
@@ -766,17 +980,50 @@ class Gr00tN1d7ActionHead(nn.Module):
                 )
             pred = self.action_decoder(model_output, embodiment_id)
 
-            pred_velocity = pred[:, -self.action_horizon :]
+            if self.g1_spatial_action_groups is None:
+                pred_velocity = pred[:, -self.action_horizon :]
+                actions = actions + dt * pred_velocity * vel_strength
+                continue
 
-            # Update actions using euler integration.
-            actions = actions + dt * pred_velocity * vel_strength
+            pred = {name: value[:, -self.action_horizon :] for name, value in pred.items()}
+            pred["future_local_key_rot"] = pred["future_local_key_rot"].reshape(
+                batch_size, self.action_horizon, -1, 3
+            )
+            pos_slice = g1_slices["future_local_key_pos"]
+            actions[..., pos_slice] = actions[..., pos_slice] + (
+                dt * pred["future_local_key_pos"] * vel_strength[..., pos_slice]
+            )
+            extra_slice = g1_slices["extra_control_target"]
+            wrist_slice = slice(extra_slice.start, extra_slice.start + 6)
+            actions[..., wrist_slice] = actions[..., wrist_slice] + (
+                dt * pred["extra_control_target"] * vel_strength[..., wrist_slice]
+            )
+            rotation_slice = g1_slices["future_local_key_rot"]
+            rotation_width = rotation_slice.stop - rotation_slice.start
+            rotations = actions[..., rotation_slice].reshape(
+                batch_size, self.action_horizon, rotation_width // 4, 4
+            )
+            rotation_strength = vel_strength[..., rotation_slice].reshape(
+                batch_size, self.action_horizon, rotation_width // 4, 4
+            ).mean(dim=-1, keepdim=True)
+            rotations = so3_integrate_quat_xyzw(
+                rotations,
+                dt * pred["future_local_key_rot"] * rotation_strength,
+            )
+            actions[..., rotation_slice] = rotations.reshape(
+                batch_size, self.action_horizon, rotation_width
+            )
 
-        # Training uses an unconstrained Euclidean noisy trajectory and applies
-        # SO(3) losses to its endpoint. Projecting after every Euler update would
-        # feed unit quaternions into later denoising steps even though the model
-        # never sees projected intermediate states during training. Keep all
-        # integration steps in the trained space and legalize/canonicalize only
-        # the final action returned to deployment.
+        if self.g1_spatial_action_groups is not None:
+            extra_slice = g1_slices["extra_control_target"]
+            # Preserve the existing [B,H,50] policy ABI. This broadcasts one
+            # request-level command; it is not a horizon prediction.
+            actions[..., slice(extra_slice.stop - 2, extra_slice.stop)] = torch.sigmoid(
+                trigger_logits
+            ).to(dtype=actions.dtype).unsqueeze(1)
+
+        # Canonicalize quaternion signs across the returned horizon. The SO(3)
+        # group integrator already guarantees unit norm at every step.
         if (
             self.g1_spatial_action_groups is not None
             and bool(getattr(self.config, "g1_spatial_project_quat_actions", True))

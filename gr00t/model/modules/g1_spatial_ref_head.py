@@ -370,6 +370,62 @@ def _quat_multiply_xyzw(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.cat((vector, scalar), dim=-1)
 
 
+def so3_sample_uniform_quat_xyzw(shape: tuple[int, ...], *, device, dtype) -> torch.Tensor:
+    """Sample Haar-uniform SO(3) rotations through normalized S^3 samples."""
+
+    sample = torch.randn(*shape, 4, device=device, dtype=torch.float32)
+    return normalize_quat_xyzw(sample).to(dtype=dtype)
+
+
+def so3_exp_quat_xyzw(rotvec: torch.Tensor) -> torch.Tensor:
+    """SO(3) exponential map, returning an xyzw unit quaternion."""
+
+    work = rotvec.float()
+    theta = work.norm(dim=-1, keepdim=True)
+    half = 0.5 * theta
+    # sin(theta/2)/theta has the stable limit 1/2 at the origin.
+    scale = torch.where(
+        theta > 1e-6,
+        torch.sin(half) / theta.clamp_min(1e-6),
+        0.5 - theta.square() / 48.0,
+    )
+    quat = torch.cat((work * scale, torch.cos(half)), dim=-1)
+    return normalize_quat_xyzw(quat).to(dtype=rotvec.dtype)
+
+
+def so3_log_quat_xyzw(quat: torch.Tensor) -> torch.Tensor:
+    """Shortest-path SO(3) logarithm from an xyzw quaternion."""
+
+    work = normalize_quat_xyzw(quat.float())
+    # q and -q are the same rotation. Select w >= 0 so the returned tangent
+    # vector is the principal rotation with norm in [0, pi].
+    work = torch.where(work[..., 3:4] < 0.0, -work, work)
+    vector, scalar = work[..., :3], work[..., 3:4]
+    sin_half = vector.norm(dim=-1, keepdim=True)
+    theta = 2.0 * torch.atan2(sin_half, scalar.clamp_min(0.0))
+    scale = torch.where(
+        sin_half > 1e-6,
+        theta / sin_half.clamp_min(1e-6),
+        2.0 + sin_half.square() / 3.0,
+    )
+    return (vector * scale).to(dtype=quat.dtype)
+
+
+def so3_relative_log_xyzw(source: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Body-frame tangent taking ``source`` to ``target`` on SO(3)."""
+
+    source = normalize_quat_xyzw(source)
+    target = normalize_quat_xyzw(target)
+    relative = _quat_multiply_xyzw(_quat_conjugate_xyzw(source), target)
+    return so3_log_quat_xyzw(relative)
+
+
+def so3_integrate_quat_xyzw(quat: torch.Tensor, omega: torch.Tensor) -> torch.Tensor:
+    """Right-trivialized group update ``R <- R Exp(omega)``."""
+
+    return normalize_quat_xyzw(_quat_multiply_xyzw(quat, so3_exp_quat_xyzw(omega)))
+
+
 def g1_spatial_rotation_losses(
     normalized_action_estimate: torch.Tensor,
     physical_action_target: torch.Tensor,
@@ -635,13 +691,15 @@ class G1SpatialActionDecoder(nn.Module):
             num_categories=num_categories,
             input_dim=self.hidden_dim,
             hidden_dim=self.hidden_dim,
-            output_dim=4,
+            output_dim=3,
         )
         self.extra_head = CategorySpecificMLP(
             num_categories=num_categories,
             input_dim=self.hidden_dim,
             hidden_dim=self.hidden_dim,
-            output_dim=self.action_groups.get("extra_control_target", 0),
+            # The two binary gripper triggers are predicted by the independent
+            # vision-language-state classifier, not transported through flow.
+            output_dim=min(6, self.action_groups.get("extra_control_target", 0)),
         )
         self.fallback_decoders = nn.ModuleDict(
             {
@@ -682,7 +740,7 @@ class G1SpatialActionDecoder(nn.Module):
     def action_dim(self) -> int:
         return sum(self.action_groups.values())
 
-    def forward(self, x: torch.Tensor, cat_ids: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cat_ids: torch.Tensor) -> dict[str, torch.Tensor]:
         B, T, _ = x.shape
         global_tokens = self.global_norm(self.input_projection(x))
         keypoint_tokens = global_tokens.unsqueeze(2) + self.keypoint_embedding.to(
@@ -711,7 +769,7 @@ class G1SpatialActionDecoder(nn.Module):
         global_context = global_tokens + self.fused_state_projection(pooled_keypoints)
         flat_keypoints = keypoint_tokens.reshape(B, T * self.keypoint_count, self.hidden_dim)
 
-        outputs: list[torch.Tensor] = []
+        outputs: dict[str, torch.Tensor] = {}
         for name, width in self.action_groups.items():
             if name == "future_local_key_pos":
                 value = self.pos_head(flat_keypoints, cat_ids).reshape(
@@ -723,16 +781,70 @@ class G1SpatialActionDecoder(nn.Module):
                 value = self.rot_head(flat_keypoints, cat_ids).reshape(
                     B,
                     T,
-                    self.keypoint_count * 4,
+                    self.keypoint_count * 3,
                 )
             elif name == "extra_control_target":
                 value = self.extra_head(global_context, cat_ids)
             else:
                 value = self.fallback_decoders[name](global_context, cat_ids)
-            if value.shape[-1] != width:
+            expected_width = width
+            if name == "future_local_key_rot":
+                expected_width = self.keypoint_count * 3
+            elif name == "extra_control_target":
+                expected_width = min(6, width)
+            if value.shape[-1] != expected_width:
                 raise ValueError(
-                    f"Decoded group {name} has width {value.shape[-1]}, expected {width}"
+                    f"Decoded group {name} has width {value.shape[-1]}, expected {expected_width}"
                 )
-            outputs.append(value)
+            outputs[name] = value
 
-        return torch.cat(outputs, dim=-1)
+        return outputs
+
+
+class G1SpatialTriggerClassifier(nn.Module):
+    """Predict one left/right close command for the current VLA request."""
+
+    def __init__(
+        self,
+        *,
+        vl_dim: int,
+        state_dim: int,
+        hidden_dim: int,
+    ) -> None:
+        super().__init__()
+        self.vl_projection = nn.Sequential(
+            nn.LayerNorm(int(vl_dim)),
+            nn.Linear(int(vl_dim), int(hidden_dim)),
+            nn.SiLU(),
+        )
+        self.state_projection = nn.Sequential(
+            nn.LayerNorm(int(state_dim)),
+            nn.Linear(int(state_dim), int(hidden_dim)),
+            nn.SiLU(),
+        )
+        self.classifier = nn.Sequential(
+            nn.LayerNorm(2 * int(hidden_dim)),
+            nn.Linear(2 * int(hidden_dim), int(hidden_dim)),
+            nn.SiLU(),
+            nn.Linear(int(hidden_dim), 2),
+        )
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        _reset_module_tree(self)
+
+    def forward(
+        self,
+        vl_tokens: torch.Tensor,
+        state_tokens: torch.Tensor,
+        vl_attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        vl = self.vl_projection(vl_tokens)
+        if vl_attention_mask is None:
+            vl_pooled = vl.mean(dim=1)
+        else:
+            mask = vl_attention_mask.to(device=vl.device, dtype=vl.dtype).unsqueeze(-1)
+            vl_pooled = (vl * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
+        state_pooled = self.state_projection(state_tokens).mean(dim=1)
+        fused = torch.cat((vl_pooled, state_pooled), dim=-1)
+        return self.classifier(fused)

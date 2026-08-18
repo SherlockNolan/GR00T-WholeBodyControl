@@ -124,6 +124,7 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                     "action_head.action_decoder.",
                     "action_head.action_decoder.decoders.",
                     "action_head.g1_spatial_conditioner.",
+                    "action_head.g1_spatial_trigger_classifier.",
                 )
                 expected_unexpected_prefixes = (
                     "action_head.action_decoder.layer1.",
@@ -133,6 +134,8 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                     "action_head.state_encoder.",
                     "action_head.action_encoder.W1.",
                     "action_head.action_decoder.",
+                    "action_head.g1_spatial_conditioner.",
+                    "action_head.g1_spatial_trigger_classifier.",
                 )
 
                 def key_name(key):
@@ -182,7 +185,7 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 mismatched_names = [key_name(key) for key in loading_info.get("mismatched_keys", [])]
                 if any(
                     name.startswith("action_head.g1_spatial_conditioner.")
-                    for name in missing_names
+                    for name in missing_names + mismatched_names
                 ):
                     model.action_head.g1_spatial_conditioner.reset_parameters()
                     logging.info("Initialized missing G1 spatial conditioner parameters")
@@ -191,6 +194,12 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 ):
                     model.action_head.action_decoder.reset_parameters()
                     logging.info("Initialized missing G1 spatial decoder parameters")
+                if any(
+                    name.startswith("action_head.g1_spatial_trigger_classifier.")
+                    for name in missing_names + mismatched_names
+                ):
+                    model.action_head.g1_spatial_trigger_classifier.reset_parameters()
+                    logging.info("Initialized missing G1 spatial trigger classifier parameters")
                 if any(
                     name.startswith("action_head.action_encoder.W1.")
                     for name in mismatched_names

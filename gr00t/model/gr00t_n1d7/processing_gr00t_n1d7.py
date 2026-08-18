@@ -467,6 +467,18 @@ class Gr00tN1d7Processor(BaseProcessor):
         result = self.state_action_processor.unapply_action(
             out_dict, embodiment_tag.value, state=stripped_state
         )
+        # The G1 trigger classifier emits physical close probabilities directly
+        # rather than normalized flow coordinates. Preserve those two slots
+        # across the generic mean/std action postprocessor.
+        if (
+            "future_local_key_rot" in joint_groups
+            and "extra_control_target" in out_dict
+            and out_dict["extra_control_target"].shape[-1] >= 2
+        ):
+            extra = np.asarray(result["extra_control_target"]).copy()
+            classifier_probability = np.asarray(out_dict["extra_control_target"])[..., -2:]
+            extra[..., -2:] = classifier_probability
+            result["extra_control_target"] = extra
         return {f"action.{key}": value for key, value in result.items()}
 
     def process_observation(self, observation: dict[str, Any], embodiment_tag: EmbodimentTag):

@@ -50,7 +50,7 @@ def main() -> None:
         action_groups=groups,
     )
     conditioner = g1_head.G1SpatialConditioner(
-        condition_dim=122,
+        condition_dim=77,
         hidden_dim=64,
         output_dim=32,
         max_history_length=5,
@@ -58,10 +58,11 @@ def main() -> None:
     )
     x = torch.randn(2, action_horizon, 32)
     cat_ids = torch.tensor([10, 10], dtype=torch.long)
-    condition = torch.randn(2, 5, 122)
+    condition = torch.randn(2, 5, 77)
     condition_tokens = conditioner(condition)
-    action = decoder(x + condition_tokens[:, -1:, :], cat_ids)
-    projected = g1_head.project_quat_group_in_action(action, groups)
+    decoded = decoder(x + condition_tokens[:, -1:, :], cat_ids)
+    physical_action = torch.randn(2, action_horizon, action_dim)
+    projected = g1_head.project_quat_group_in_action(physical_action, groups)
     quat_slice = g1_head.action_group_slices(groups)["future_local_key_rot"]
     quat = projected[..., quat_slice].reshape(2, action_horizon, 6, 4)
     weights = g1_head.build_group_loss_weight(
@@ -73,7 +74,7 @@ def main() -> None:
         },
     )
     summary = {
-        "action_shape": list(action.shape),
+        "decoded_shapes": {key: list(value.shape) for key, value in decoded.items()},
         "projected_action_shape": list(projected.shape),
         "quat_norm_max_error": float((quat.norm(dim=-1) - 1.0).abs().max().item()),
         "loss_weight_shape": list(weights.shape),
@@ -81,8 +82,10 @@ def main() -> None:
         "condition_token_shape": list(condition_tokens.shape),
         "groups": groups,
     }
-    assert action.shape == (2, action_horizon, action_dim)
-    assert projected.shape == action.shape
+    assert decoded["future_local_key_pos"].shape == (2, action_horizon, 18)
+    assert decoded["future_local_key_rot"].shape == (2, action_horizon, 18)
+    assert decoded["extra_control_target"].shape == (2, action_horizon, 6)
+    assert projected.shape == physical_action.shape
     assert torch.allclose(quat.norm(dim=-1), torch.ones_like(quat[..., 0]), atol=1e-5)
     assert condition_tokens.shape == (2, 5, 32)
     assert weights.shape == (action_dim,)

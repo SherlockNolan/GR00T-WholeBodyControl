@@ -33,12 +33,16 @@ g1_spatial_config = {
         delta_indices=G1_STATE_DELTA_INDICES,
         modality_keys=[
             "proprio",
+            "local_key_pos",
             "local_key_rot",
-            "extra_control",
+            "wrist_pos",
+            "gripper_state",
         ],
         mean_std_embedding_keys=[
             "proprio",
-            "extra_control",
+            "local_key_pos",
+            "wrist_pos",
+            "gripper_state",
         ],
         identity_embedding_keys=[
             "local_key_rot",

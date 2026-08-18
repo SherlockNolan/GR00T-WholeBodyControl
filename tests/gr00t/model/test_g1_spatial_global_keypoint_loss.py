@@ -3,10 +3,15 @@ from collections import OrderedDict
 import torch
 
 from gr00t.model.modules.g1_spatial_ref_head import (
+    G1SpatialTriggerClassifier,
     g1_spatial_global_keypoint_losses,
     g1_spatial_extra_control_losses,
     g1_spatial_rotation_geodesic_loss,
     g1_spatial_rotation_losses,
+    so3_exp_quat_xyzw,
+    so3_integrate_quat_xyzw,
+    so3_relative_log_xyzw,
+    so3_sample_uniform_quat_xyzw,
 )
 
 
@@ -17,6 +22,38 @@ GROUPS = OrderedDict(
         ("extra_control_target", 8),
     ]
 )
+
+
+def test_trigger_classifier_outputs_one_request_level_command():
+    classifier = G1SpatialTriggerClassifier(vl_dim=12, state_dim=8, hidden_dim=16)
+    logits = classifier(
+        torch.randn(3, 7, 12),
+        torch.randn(3, 4, 8),
+        torch.ones(3, 7),
+    )
+    assert logits.shape == (3, 2)
+
+
+def test_so3_exp_log_roundtrip_and_group_integration_are_finite():
+    rotvec = torch.tensor(
+        [[[0.0, 0.0, 0.0], [0.2, -0.3, 0.4], [2.8, 0.1, -0.2]]],
+        requires_grad=True,
+    )
+    identity = torch.zeros(1, 3, 4)
+    identity[..., 3] = 1.0
+    target = so3_exp_quat_xyzw(rotvec)
+    recovered = so3_relative_log_xyzw(identity, target)
+    assert torch.allclose(recovered, rotvec, atol=1e-5)
+    integrated = so3_integrate_quat_xyzw(identity, recovered)
+    assert torch.allclose(integrated, target, atol=1e-5)
+    integrated.square().sum().backward()
+    assert torch.isfinite(rotvec.grad).all()
+
+
+def test_so3_uniform_samples_are_unit_quaternions():
+    sample = so3_sample_uniform_quat_xyzw((128,), device="cpu", dtype=torch.float32)
+    assert sample.shape == (128, 4)
+    assert torch.allclose(sample.norm(dim=-1), torch.ones(128), atol=1e-5)
 
 
 def test_global_keypoint_loss_uses_physical_coordinates_after_unnormalization():

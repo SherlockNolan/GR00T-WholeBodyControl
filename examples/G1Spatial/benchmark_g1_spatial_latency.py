@@ -23,9 +23,11 @@ G1_ACTION_GROUPS = {
     "extra_control_target": 8,
 }
 G1_STATE_DIMS = {
-    "proprio": 78,
+    "proprio": 29,
+    "local_key_pos": 18,
     "local_key_rot": 24,
-    "extra_control": 20,
+    "wrist_pos": 6,
+    "gripper_state": 2,
 }
 
 
@@ -90,7 +92,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--state-history-length", type=int, default=5)
     parser.add_argument("--state-dim", type=int, default=132)
     parser.add_argument("--action-dim", type=int, default=68)
-    parser.add_argument("--condition-dim", type=int, default=122)
+    parser.add_argument("--condition-dim", type=int, default=77)
     parser.add_argument("--use-alternate-vl-dit", action=argparse.BooleanOptionalAction, default=True)
 
     parser.add_argument("--image-height", type=int, default=256)

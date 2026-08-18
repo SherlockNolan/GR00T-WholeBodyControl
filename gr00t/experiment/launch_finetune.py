@@ -209,6 +209,15 @@ if __name__ == "__main__":
             "future_local_key_rot",
         )
         config.model.g1_spatial_quat_width = env_int("G1_SPATIAL_QUAT_WIDTH", 4)
+        config.model.g1_spatial_state_rotation_start = env_int(
+            "G1_SPATIAL_STATE_ROTATION_START", 47
+        )
+        config.model.g1_spatial_state_rotation_end = env_int(
+            "G1_SPATIAL_STATE_ROTATION_END", 71
+        )
+        config.model.g1_spatial_rotation_base_noise_std_rad = env_float(
+            "G1_SPATIAL_ROTATION_BASE_NOISE_STD_RAD", 0.5
+        )
         config.model.g1_spatial_project_quat_actions = env_bool(
             "G1_SPATIAL_PROJECT_QUAT_ACTIONS",
             True,
@@ -239,15 +248,19 @@ if __name__ == "__main__":
         )
         config.model.g1_spatial_rotation_geodesic_loss_weight = env_float(
             "G1_SPATIAL_ROTATION_GEODESIC_LOSS_WEIGHT",
+            0.10,
+        )
+        config.model.g1_spatial_rotation_flow_loss_weight = env_float(
+            "G1_SPATIAL_ROTATION_FLOW_LOSS_WEIGHT",
             1.0,
         )
         config.model.g1_spatial_rotation_relative_loss_weight = env_float(
             "G1_SPATIAL_ROTATION_RELATIVE_LOSS_WEIGHT",
-            0.25,
+            0.05,
         )
         config.model.g1_spatial_rotation_quat_norm_loss_weight = env_float(
             "G1_SPATIAL_ROTATION_QUAT_NORM_LOSS_WEIGHT",
-            0.01,
+            0.0,
         )
         config.model.g1_spatial_extra_control_loss_weight = env_float(
             "G1_SPATIAL_EXTRA_CONTROL_LOSS_WEIGHT",

@@ -147,15 +147,26 @@ class Gr00tN1d7Config(PretrainedConfig):
     g1_spatial_quat_group: str = "future_local_key_rot"
     g1_spatial_quat_width: int = 4
     g1_spatial_project_quat_actions: bool = True
+    # Current-frame local-key rotations inside the 79-D semantic G1 state. Rotation
+    # flow starts from a wrapped Gaussian around these poses, not Haar SO(3).
+    g1_spatial_state_rotation_start: int = 47
+    g1_spatial_state_rotation_end: int = 71
+    # The trajectory conditioner reads the first 77 geometry dimensions. The
+    # separate Trigger head additionally reads the final two gripper states.
+    g1_spatial_trigger_state_dim: int = 79
+    g1_spatial_rotation_base_noise_std_rad: float = 0.5
+    # SO(3) flow stays on-manifold through exponential-map integration.
+    g1_spatial_project_quat_each_denoising_step: bool = False  # legacy no-op
     g1_spatial_physics_loss_weight: float = 0.05
     g1_spatial_quat_unit_loss_weight: float = 0.0
     g1_spatial_quat_smooth_loss_weight: float = 0.0
     g1_spatial_temporal_accel_loss_weight: float = 0.01
     g1_spatial_global_keypoint_loss_weight: float = 8.5
     g1_spatial_global_keypoint_pair_loss_weight: float = 0.25
-    g1_spatial_rotation_geodesic_loss_weight: float = 0.25
-    g1_spatial_rotation_relative_loss_weight: float = 0.10
-    g1_spatial_rotation_quat_norm_loss_weight: float = 0.01
+    g1_spatial_rotation_flow_loss_weight: float = 1.0
+    g1_spatial_rotation_geodesic_loss_weight: float = 0.10
+    g1_spatial_rotation_relative_loss_weight: float = 0.05
+    g1_spatial_rotation_quat_norm_loss_weight: float = 0.0
     g1_spatial_extra_control_loss_weight: float = 1.0
     g1_spatial_extra_control_wrist_dim: int = 6
     g1_spatial_extra_control_wrist_loss_weight: float = 1.0

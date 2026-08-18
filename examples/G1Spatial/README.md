@@ -36,21 +36,24 @@ The G1 state modality now samples a lightweight history by default:
 ```text
 state.delta_indices: [-4, -3, -2, -1, 0]
 state shape before padding per frame:
-  proprio:        78
-  local_key_rot:  24
-  extra_control:  20
-  total:         122
+  proprio:        29  # omega 3 + gravity 3 + body q 23
+  local_key_pos:  18  # six current heading-local xyz keypoints
+  local_key_rot:  24  # six current heading-local xyzw keypoints
+  wrist_pos:       6
+  gripper_state:   2  # Trigger-only; excluded from the trajectory conditioner
+  total:          79
 
 model state tensor: [5, 132]
-G1 conditioner slice: state[..., 0:122] -> [5, 122]
+G1 trajectory conditioner: state[..., 0:77] -> [5, 77]
+G1 Trigger state: state[..., 0:79] -> [5, 79]
 ```
 
-The last 10 state dimensions are still padding/reserved capacity. The G1
-conditioner receives only the meaningful `[5, 122]` slice and projects each
+The last 53 state dimensions are padding/reserved capacity. The G1 trajectory
+conditioner receives only the geometric `[5, 77]` slice and projects each
 history frame into one DiT state token:
 
 ```text
-[B, 5, 122] -> frame projector -> [B, 5, E]
+[B, 5, 77] -> frame projector -> [B, 5, E]
 
 main DiT sequence:
   G1 state history tokens: [B, 5,  E]
@@ -143,11 +146,11 @@ The prepared 200-episode, 50D physical-loss run can be launched from the local
 workspace onto the four-GPU offline server with one command:
 
 ```bash
-bash /home/fangzhen/workspace/scripts/start_g1_spatial_50k.sh
+bash /home/fangzhen/workspace/scripts/start_g1_spatial_30k.sh
 ```
 
-It defaults to 50,000 steps, global batch size 640 (with an OOM fallback to
-512), and `/mnt/workspace/vla_work/data/g1_collect200_groot_50d`. Set the
+It defaults to 30,000 steps, learning rate 2.5e-5, global batch size 640 (with
+an OOM fallback to 512), and `/mnt/workspace/vla_work/data/g1_collect200_groot_119d`. Set the
 corresponding environment variable before the command to override a default.
 
 Example:
@@ -177,7 +180,7 @@ G1_SPATIAL_ACTION_HORIZON=15
 G1_SPATIAL_STATE_DELTA_INDICES=-4,-3,-2,-1,0
 G1_SPATIAL_STATE_HISTORY_LENGTH=5
 G1_SPATIAL_ALLOW_HISTORY_PADDING=1
-G1_SPATIAL_CONDITION_DIM=122
+G1_SPATIAL_CONDITION_DIM=77
 G1_SPATIAL_ACTION_GROUPS_JSON={
   "future_local_key_pos": 18,
   "future_local_key_rot": 24,

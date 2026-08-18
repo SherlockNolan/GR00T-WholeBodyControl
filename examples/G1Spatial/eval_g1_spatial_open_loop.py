@@ -104,6 +104,9 @@ def main(args: Args) -> None:
     )
     policy.model.action_head.num_inference_timesteps = int(args.denoising_steps)
     policy.model.action_head.config.g1_spatial_project_quat_actions = bool(
+        True
+    )
+    policy.model.action_head.config.g1_spatial_project_quat_each_denoising_step = bool(
         args.project_quat_every_step
     )
     modality_configs = policy.modality_configs
@@ -114,6 +117,8 @@ def main(args: Args) -> None:
     errors: dict[str, list[np.ndarray]] = {key: [] for key in ACTION_GROUPS}
     rotation_pred: list[np.ndarray] = []
     rotation_target: list[np.ndarray] = []
+    trigger_pred: list[np.ndarray] = []
+    trigger_target: list[np.ndarray] = []
     per_trajectory: list[dict[str, Any]] = []
 
     for traj_id in args.traj_ids:
@@ -147,6 +152,9 @@ def main(args: Args) -> None:
                 if key == "future_local_key_rot":
                     rotation_pred.append(pred)
                     rotation_target.append(target)
+                elif key == "extra_control_target":
+                    trigger_pred.append(pred[..., 6:])
+                    trigger_target.append(target[..., 6:])
 
         record: dict[str, Any] = {
             "traj_id": int(traj_id),
@@ -184,6 +192,28 @@ def main(args: Args) -> None:
         group_metrics["extra_control_target"]["gripper_trigger_mae"] = float(
             np.mean(np.abs(extra_error[..., 6:]))
         )
+        trigger_prediction = np.concatenate(trigger_pred, axis=0)
+        trigger_label = np.concatenate(trigger_target, axis=0)
+        predicted_closed = trigger_prediction >= 0.5
+        labelled_closed = trigger_label >= 0.5
+        tp = int(np.sum(predicted_closed & labelled_closed))
+        fp = int(np.sum(predicted_closed & ~labelled_closed))
+        fn = int(np.sum(~predicted_closed & labelled_closed))
+        tn = int(np.sum(~predicted_closed & ~labelled_closed))
+        group_metrics["extra_control_target"]["gripper_trigger_classification"] = {
+            "accuracy": float((tp + tn) / max(tp + fp + fn + tn, 1)),
+            "precision": float(tp / max(tp + fp, 1)),
+            "recall": float(tp / max(tp + fn, 1)),
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "tn": tn,
+            "pred_min": float(trigger_prediction.min()),
+            "pred_max": float(trigger_prediction.max()),
+            "pred_mean": float(trigger_prediction.mean()),
+            "label_closed_fraction": float(labelled_closed.mean()),
+            "pred_closed_fraction": float(predicted_closed.mean()),
+        }
 
     result = {
         "model_path": str(Path(args.model_path).resolve()),
