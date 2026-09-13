@@ -397,6 +397,31 @@ class LeRobotEpisodeLoader:
             for joint_group in joint_groups_df.columns:
                 loaded_df[f"{modality_type}.{joint_group}"] = joint_groups_df[joint_group]
 
+        # Auxiliary numeric columns are explicitly opt-in and remain outside
+        # the state/action modality ABI. They are used only by paired losses
+        # such as G1 world-frame overlap consistency.
+        metadata_keys = {
+            key
+            for config in self.modality_configs.values()
+            for key in (getattr(config, "metadata_keys", None) or [])
+        }
+        # Pair-validity is consumed while constructing the sharded timestep
+        # index, before individual VLAStepData samples are built.  It is not
+        # loss metadata, but it still has to survive the raw-parquet loading
+        # boundary so ShardedSingleStepDataset can exclude invalid neighbors.
+        metadata_keys.update(
+            key
+            for config in self.modality_configs.values()
+            if (key := getattr(config, "paired_validity_key", None)) is not None
+        )
+        for key in sorted(metadata_keys):
+            if key not in original_df.columns:
+                raise KeyError(
+                    f"Loss metadata column {key!r} is missing from {parquet_path}; "
+                    "re-export the dataset with the matching exporter version"
+                )
+            loaded_df[key] = original_df[key]
+
         return loaded_df
 
     def _load_video_data(self, episode_index: int, indices: np.ndarray) -> dict[str, np.ndarray]:

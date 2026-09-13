@@ -33,13 +33,13 @@ g1_head = load_module(
 
 
 def main() -> None:
-    action_dim = 50
+    action_dim = 62
     action_horizon = 15
     groups = g1_head.parse_action_groups(
         {
-            "future_local_key_pos": 18,
-            "future_local_key_rot": 24,
-            "extra_control_target": 8,
+            "future_heading_xy_world_z_key_pos": 18,
+            "future_heading_key_rot": 24,
+            "extra_control_target": 20,
         },
         action_dim,
     )
@@ -50,7 +50,7 @@ def main() -> None:
         action_groups=groups,
     )
     conditioner = g1_head.G1SpatialConditioner(
-        condition_dim=77,
+        condition_dim=79,
         hidden_dim=64,
         output_dim=32,
         max_history_length=5,
@@ -58,18 +58,18 @@ def main() -> None:
     )
     x = torch.randn(2, action_horizon, 32)
     cat_ids = torch.tensor([10, 10], dtype=torch.long)
-    condition = torch.randn(2, 5, 77)
+    condition = torch.randn(2, 5, 79)
     condition_tokens = conditioner(condition)
     decoded = decoder(x + condition_tokens[:, -1:, :], cat_ids)
     physical_action = torch.randn(2, action_horizon, action_dim)
     projected = g1_head.project_quat_group_in_action(physical_action, groups)
-    quat_slice = g1_head.action_group_slices(groups)["future_local_key_rot"]
+    quat_slice = g1_head.action_group_slices(groups)["future_heading_key_rot"]
     quat = projected[..., quat_slice].reshape(2, action_horizon, 6, 4)
     weights = g1_head.build_group_loss_weight(
         groups,
         {
-            "future_local_key_pos": 1.0,
-            "future_local_key_rot": 0.5,
+            "future_heading_xy_world_z_key_pos": 1.0,
+            "future_heading_key_rot": 0.5,
             "extra_control_target": 1.0,
         },
     )
@@ -82,9 +82,9 @@ def main() -> None:
         "condition_token_shape": list(condition_tokens.shape),
         "groups": groups,
     }
-    assert decoded["future_local_key_pos"].shape == (2, action_horizon, 18)
-    assert decoded["future_local_key_rot"].shape == (2, action_horizon, 18)
-    assert decoded["extra_control_target"].shape == (2, action_horizon, 6)
+    assert decoded["future_heading_xy_world_z_key_pos"].shape == (2, action_horizon, 18)
+    assert decoded["future_heading_key_rot"].shape == (2, action_horizon, 18)
+    assert decoded["extra_control_target"].shape == (2, action_horizon, 20)
     assert projected.shape == physical_action.shape
     assert torch.allclose(quat.norm(dim=-1), torch.ones_like(quat[..., 0]), atol=1e-5)
     assert condition_tokens.shape == (2, 5, 32)

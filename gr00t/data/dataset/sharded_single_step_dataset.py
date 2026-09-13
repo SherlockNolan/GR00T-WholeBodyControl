@@ -77,6 +77,15 @@ def extract_step_data(
         text=text,
         embodiment=embodiment_tag,
     )
+    metadata_keys = {
+        key
+        for config in modality_configs.values()
+        for key in (getattr(config, "metadata_keys", None) or [])
+    }
+    for key in metadata_keys:
+        if key not in episode_data.columns:
+            raise KeyError(f"Configured loss metadata {key!r} is absent from episode data")
+        vla_step_data.metadata[key] = as_float32_array(episode_data[key].iloc[step_index])
     return vla_step_data
 
 
@@ -149,6 +158,39 @@ class ShardedSingleStepDataset(ShardedDataset):
         self.rng = np.random.default_rng(seed)
         action_delta_indices = modality_configs["action"].delta_indices
         self.action_horizon = max(action_delta_indices) - min(action_delta_indices) + 1
+        self.paired_step_offset = getattr(
+            modality_configs["action"], "paired_step_offset", None
+        )
+        if self.paired_step_offset is not None:
+            self.paired_step_offset = int(self.paired_step_offset)
+        self.paired_validity_key = getattr(
+            modality_configs["action"], "paired_validity_key", None
+        )
+        action_config = modality_configs["action"]
+        self.paired_focus_action_key = getattr(
+            action_config, "paired_focus_action_key", None
+        )
+        self.paired_focus_channel = int(
+            getattr(action_config, "paired_focus_channel", -1)
+        )
+        self.paired_focus_threshold = float(
+            getattr(action_config, "paired_focus_threshold", 0.5)
+        )
+        self.paired_focus_pre_steps = int(
+            getattr(action_config, "paired_focus_pre_steps", 0)
+        )
+        self.paired_focus_post_steps = int(
+            getattr(action_config, "paired_focus_post_steps", 0)
+        )
+        self.paired_focus_repeat = int(
+            getattr(action_config, "paired_focus_repeat", 1)
+        )
+        self.paired_focus_motion_width = int(
+            getattr(action_config, "paired_focus_motion_width", 0)
+        )
+        self.paired_focus_motion_threshold = float(
+            getattr(action_config, "paired_focus_motion_threshold", 0.0)
+        )
 
         self.episode_loader = LeRobotEpisodeLoader(
             dataset_path=dataset_path,
@@ -157,6 +199,100 @@ class ShardedSingleStepDataset(ShardedDataset):
 
         # Create balanced shards from episode timesteps
         self.shard_dataset()
+
+    def _focused_pair_step_indices(
+        self, episode_index: int, effective_length: int
+    ) -> np.ndarray:
+        """Return paired rows around close events and wrist-motion chunks."""
+
+        if (
+            self.paired_step_offset is None
+            or self.paired_focus_action_key is None
+            or self.paired_focus_repeat <= 1
+            or effective_length <= 0
+        ):
+            return np.empty((0,), dtype=np.int64)
+        episode = self.episode_loader[episode_index]
+        column = f"action.{self.paired_focus_action_key}"
+        if column not in episode.columns:
+            raise KeyError(
+                f"Paired focus action {column!r} is absent from episode {episode_index}"
+            )
+        focused_steps: set[int] = set()
+        transition = None
+        for step_index in range(effective_length):
+            action = np.asarray(episode[column].iloc[step_index], dtype=np.float32)
+            if action.ndim == 0:
+                raise ValueError(f"Paired focus action {column!r} must have a channel axis")
+            first_row = action[0] if action.ndim > 1 else action
+            if (
+                transition is None
+                and -first_row.size <= self.paired_focus_channel < first_row.size
+                and float(first_row[self.paired_focus_channel])
+                >= self.paired_focus_threshold
+            ):
+                transition = step_index
+            motion_width = int(getattr(self, "paired_focus_motion_width", 0))
+            motion_threshold = float(
+                getattr(self, "paired_focus_motion_threshold", 0.0)
+            )
+            if motion_width > 0:
+                if action.ndim < 2:
+                    raise ValueError(
+                        f"Motion-focused action {column!r} must be [horizon, channels], "
+                        f"got {action.shape} in episode {episode_index} step {step_index}"
+                    )
+                width = motion_width
+                if action.shape[-1] < width:
+                    raise ValueError(
+                        f"Motion-focused action {column!r} width {action.shape[-1]} "
+                        f"is smaller than requested {width}"
+                    )
+                motion = action[..., :width]
+                if not np.isfinite(motion).all():
+                    raise ValueError(
+                        f"Motion-focused action {column!r} contains non-finite values"
+                    )
+                channel_span = np.max(motion, axis=0) - np.min(motion, axis=0)
+                if float(np.max(np.abs(channel_span))) >= motion_threshold:
+                    focused_steps.add(step_index)
+
+        if transition is not None:
+            focused_steps.add(transition)
+        if not focused_steps:
+            return np.empty((0,), dtype=np.int64)
+
+        expanded: set[int] = set()
+        for focus_step in focused_steps:
+            start = max(0, focus_step - self.paired_focus_pre_steps)
+            stop = min(
+                effective_length,
+                focus_step + self.paired_focus_post_steps + 1,
+            )
+            expanded.update(range(start, stop))
+        return np.asarray(sorted(expanded), dtype=np.int64)
+
+    def _valid_pair_step_indices(
+        self, episode_index: int, effective_length: int
+    ) -> np.ndarray:
+        """Return rows whose adjacent pair shares one predictable motion segment."""
+
+        indices = np.arange(0, effective_length, dtype=np.int64)
+        if self.paired_step_offset is None or self.paired_validity_key is None:
+            return indices
+        episode = self.episode_loader[episode_index]
+        column = str(self.paired_validity_key)
+        if column not in episode.columns:
+            raise KeyError(
+                f"Paired validity column {column!r} is absent from episode {episode_index}"
+            )
+        validity = np.asarray(episode[column].iloc[:effective_length], dtype=bool)
+        if validity.shape != (effective_length,):
+            raise ValueError(
+                f"Paired validity column {column!r} has shape {validity.shape}, "
+                f"expected {(effective_length,)}"
+            )
+        return indices[validity]
 
     def shard_dataset(self):
         """
@@ -185,7 +321,18 @@ class ShardedSingleStepDataset(ShardedDataset):
         episode_splits = []
         total_steps = 0
         for ep_idx in shuffled_episode_indices:
-            step_indices = np.arange(0, self.get_effective_episode_length(ep_idx))
+            effective_length = self.get_effective_episode_length(ep_idx)
+            step_indices = self._valid_pair_step_indices(ep_idx, effective_length)
+            focused = self._focused_pair_step_indices(ep_idx, effective_length)
+            if focused.size:
+                # The base copy is already present. Append repeat-1 copies so
+                # final approach/contact receives extra optimization without
+                # discarding walking and lift supervision.
+                focused = np.intersect1d(focused, step_indices, assume_unique=False)
+                step_indices = np.concatenate(
+                    [step_indices]
+                    + [focused for _ in range(self.paired_focus_repeat - 1)]
+                )
             self.rng.shuffle(step_indices)
             total_steps += len(step_indices)
             for i in range(num_splits):
@@ -234,7 +381,8 @@ class ShardedSingleStepDataset(ShardedDataset):
     def get_effective_episode_length(self, episode_index: int) -> int:
         """Get the effective episode length accounting for action horizon."""
         original_length = self.episode_loader.get_episode_length(episode_index)
-        return max(0, original_length - self.action_horizon + 1)
+        paired_tail = self.paired_step_offset or 0
+        return max(0, original_length - self.action_horizon + 1 - paired_tail)
 
     def __len__(self):
         """Return the number of shards in the dataset."""
@@ -267,7 +415,28 @@ class ShardedSingleStepDataset(ShardedDataset):
         )
         # Apply processor to convert to model inputs
         messages = [{"type": MessageType.EPISODE_STEP.value, "content": vla_step_data}]
-        return self.processor(messages)
+        if self.paired_step_offset is None:
+            return self.processor(messages)
+
+        paired_vla_step_data = extract_step_data(
+            episode_data,
+            step_index + self.paired_step_offset,
+            self.modality_configs,
+            self.embodiment_tag,
+            self.allow_padding,
+        )
+        paired_messages = [
+            {"type": MessageType.EPISODE_STEP.value, "content": paired_vla_step_data}
+        ]
+        process_pair = getattr(self.processor, "process_paired_steps", None)
+        if not callable(process_pair):
+            raise TypeError(
+                f"Processor {type(self.processor).__name__} does not support paired-step data"
+            )
+        current, following = process_pair(messages, paired_messages)
+        return {
+            "g1_spatial_consistency_pair": (current, following),
+        }
 
     def get_shard_length(self, idx: int) -> int:
         """Get the number of timesteps in a specific shard."""

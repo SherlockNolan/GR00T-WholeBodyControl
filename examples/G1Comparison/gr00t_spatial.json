@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "stack": "gr00t_spatial",
+  "base_model_env": "GROOT_N17_MODEL_PATH",
+  "embodiment_tag": "G1",
+  "state_history_length": 5,
+  "state_dim": 79,
+  "action_horizon": 15,
+  "action_dim": 62,
+  "action_groups": {
+    "future_heading_xy_world_z_key_pos": 18,
+    "future_heading_key_rot": 24,
+    "extra_control_target": 20
+  },
+  "rotation": "SO(3)_tangent_flow",
+  "hand_control": "15_step_absolute_joint_diffusion",
+  "low_level_policy": "g1_spatial_tracker",
+  "dataset_status": "not_configured"
+}

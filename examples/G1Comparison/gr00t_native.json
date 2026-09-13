@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "stack": "gr00t_native",
+  "base_model_env": "GROOT_N17_MODEL_PATH",
+  "embodiment_tag": "UNITREE_G1_SONIC",
+  "state_history_length": 1,
+  "action_horizon": 40,
+  "action_groups": ["motion_token", "left_hand_joints", "right_hand_joints"],
+  "low_level_policy": "GEAR-SONIC",
+  "dataset_status": "not_configured"
+}

@@ -23,6 +23,7 @@ processor (no model download needed).
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from gr00t.data.embodiment_tags import EmbodimentTag
@@ -30,10 +31,61 @@ from gr00t.data.types import MessageType, VLAStepData
 import numpy as np
 from PIL import Image
 import pytest
+import torch
 
 
 FIXTURE_DIR = Path(__file__).parent.parent.parent / "fixtures" / "processor_config"
 EMBODIMENT = "libero_sim"
+
+
+def test_packed_action_chunk_horizon_overrides_single_row_delta_index():
+    from gr00t.model.gr00t_n1d7.processing_gr00t_n1d7 import Gr00tN1d7Processor
+
+    processor = object.__new__(Gr00tN1d7Processor)
+    processor.modality_configs = {
+        EmbodimentTag.NEW_EMBODIMENT.value: {
+            "action": SimpleNamespace(delta_indices=[0], action_chunk_horizon=15)
+        }
+    }
+    assert processor._action_horizon_for_embodiment(EmbodimentTag.NEW_EMBODIMENT) == 15
+
+
+def test_temporal_image_dropout_repeats_newer_frame_and_never_current():
+    from gr00t.model.gr00t_n1d7.processing_gr00t_n1d7 import Gr00tN1d7Processor
+
+    processor = object.__new__(Gr00tN1d7Processor)
+    processor.temporal_image_dropout_probs = [0.15, 0.10, 0.0]
+    processor.training = True
+    processor.use_albumentations = False
+    captured = {}
+
+    def image_transform(image):
+        return torch.from_numpy(np.asarray(image).copy()).permute(2, 0, 1)
+
+    def capture_vlm(images, language):
+        captured["images"] = images.clone()
+        captured["language"] = language
+        return {"ok": True}
+
+    processor._apply_vlm_processing = capture_vlm
+    images = {
+        "ego_view": [
+            Image.fromarray(np.full((4, 5, 3), 10, dtype=np.uint8)),
+            Image.fromarray(np.full((4, 5, 3), 20, dtype=np.uint8)),
+            Image.fromarray(np.full((4, 5, 3), 30, dtype=np.uint8)),
+        ]
+    }
+    # Drop only the oldest frame. It is replaced by the immediately newer
+    # source frame while the current query image remains untouched.
+    with patch(
+        "gr00t.model.gr00t_n1d7.processing_gr00t_n1d7.random.random",
+        side_effect=[0.0, 1.0],
+    ):
+        result = processor._get_vlm_inputs(
+            ["ego_view"], images, None, image_transform, "task"
+        )
+    assert result == {"ok": True}
+    assert captured["images"][:, 0, 0, 0].tolist() == [20, 20, 30]
 
 
 @pytest.fixture
@@ -216,6 +268,11 @@ class TestProcessorDecodeAction:
         dummy_action = np.random.randn(action_horizon, action_dim).astype(np.float32)
         result = processor.decode_action(dummy_action, EmbodimentTag(EMBODIMENT))
         assert set(result.keys()) == set(action_keys)
+
+    def test_g1_diffused_gripper_uses_standard_action_unnormalization(self):
+        from gr00t.model.gr00t_n1d7.processing_gr00t_n1d7 import Gr00tN1d7Processor
+
+        assert not hasattr(Gr00tN1d7Processor, "_restore_g1_physical_gripper_closure")
 
 
 class TestProcessorStatistics:

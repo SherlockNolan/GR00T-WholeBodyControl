@@ -2,7 +2,7 @@
 """Teacher-forced open-loop evaluation for G1 spatial-ref action chunks.
 
 Unlike the generic open-loop evaluator, this script compares each predicted
-``[15, 50]`` action chunk with the label stored on the same dataset row.
+``[15, 62]`` action chunk with the label stored on the same dataset row.
 """
 
 from __future__ import annotations
@@ -26,9 +26,9 @@ from gr00t.policy.gr00t_policy import Gr00tPolicy
 
 
 ACTION_GROUPS = {
-    "future_local_key_pos": 18,
-    "future_local_key_rot": 24,
-    "extra_control_target": 8,
+    "future_heading_xy_world_z_key_pos": 18,
+    "future_heading_key_rot": 24,
+    "extra_control_target": 20,
 }
 
 
@@ -42,6 +42,7 @@ class Args:
     denoising_steps: int = 4
     seed: int = 42
     project_quat_every_step: bool = True
+    gripper_reference_step_s: float = 0.1
 
 
 def _metric(values: np.ndarray) -> dict[str, float]:
@@ -89,6 +90,8 @@ def main(args: Args) -> None:
         raise ValueError("--samples-per-traj must be positive")
     if not args.traj_ids:
         raise ValueError("--traj-ids must be non-empty")
+    if args.gripper_reference_step_s <= 0:
+        raise ValueError("--gripper-reference-step-s must be positive")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -117,8 +120,8 @@ def main(args: Args) -> None:
     errors: dict[str, list[np.ndarray]] = {key: [] for key in ACTION_GROUPS}
     rotation_pred: list[np.ndarray] = []
     rotation_target: list[np.ndarray] = []
-    trigger_pred: list[np.ndarray] = []
-    trigger_target: list[np.ndarray] = []
+    hand_pred: list[np.ndarray] = []
+    hand_target: list[np.ndarray] = []
     per_trajectory: list[dict[str, Any]] = []
 
     for traj_id in args.traj_ids:
@@ -149,12 +152,12 @@ def main(args: Args) -> None:
                 error = pred - target
                 errors[key].append(error)
                 traj_errors[key].append(error)
-                if key == "future_local_key_rot":
+                if key == "future_heading_key_rot":
                     rotation_pred.append(pred)
                     rotation_target.append(target)
                 elif key == "extra_control_target":
-                    trigger_pred.append(pred[..., 6:])
-                    trigger_target.append(target[..., 6:])
+                    hand_pred.append(pred[..., 6:])
+                    hand_target.append(target[..., 6:])
 
         record: dict[str, Any] = {
             "traj_id": int(traj_id),
@@ -172,7 +175,7 @@ def main(args: Args) -> None:
     for key, values in errors.items():
         error = np.concatenate(values, axis=0)
         metrics = _metric(error)
-        if key == "future_local_key_pos":
+        if key == "future_heading_xy_world_z_key_pos":
             vector_error_m = np.linalg.norm(error.reshape(-1, 3), axis=-1)
             metrics["mean_3d_error_cm"] = float(vector_error_m.mean() * 100.0)
             metrics["p95_3d_error_cm"] = float(np.quantile(vector_error_m, 0.95) * 100.0)
@@ -180,8 +183,10 @@ def main(args: Args) -> None:
 
     # Sign-invariant SO(3) metric for the matching prediction/label pairs.
     angles = _quaternion_angle_deg(np.concatenate(rotation_pred), np.concatenate(rotation_target))
-    group_metrics["future_local_key_rot"]["mean_geodesic_deg"] = float(angles.mean())
-    group_metrics["future_local_key_rot"]["p95_geodesic_deg"] = float(np.quantile(angles, 0.95))
+    group_metrics["future_heading_key_rot"]["mean_geodesic_deg"] = float(angles.mean())
+    group_metrics["future_heading_key_rot"]["p95_geodesic_deg"] = float(
+        np.quantile(angles, 0.95)
+    )
 
     extra = errors["extra_control_target"]
     if extra:
@@ -189,31 +194,18 @@ def main(args: Args) -> None:
         group_metrics["extra_control_target"]["wrist_mae_deg"] = float(
             np.degrees(np.mean(np.abs(extra_error[..., :6])))
         )
-        group_metrics["extra_control_target"]["gripper_trigger_mae"] = float(
-            np.mean(np.abs(extra_error[..., 6:]))
+        hand_prediction = np.concatenate(hand_pred, axis=0)
+        hand_label = np.concatenate(hand_target, axis=0)
+        hand_error = hand_prediction - hand_label
+        group_metrics["extra_control_target"]["hand_joint_mae_rad"] = float(
+            np.mean(np.abs(hand_error))
         )
-        trigger_prediction = np.concatenate(trigger_pred, axis=0)
-        trigger_label = np.concatenate(trigger_target, axis=0)
-        predicted_closed = trigger_prediction >= 0.5
-        labelled_closed = trigger_label >= 0.5
-        tp = int(np.sum(predicted_closed & labelled_closed))
-        fp = int(np.sum(predicted_closed & ~labelled_closed))
-        fn = int(np.sum(~predicted_closed & labelled_closed))
-        tn = int(np.sum(~predicted_closed & ~labelled_closed))
-        group_metrics["extra_control_target"]["gripper_trigger_classification"] = {
-            "accuracy": float((tp + tn) / max(tp + fp + fn + tn, 1)),
-            "precision": float(tp / max(tp + fp, 1)),
-            "recall": float(tp / max(tp + fn, 1)),
-            "tp": tp,
-            "fp": fp,
-            "fn": fn,
-            "tn": tn,
-            "pred_min": float(trigger_prediction.min()),
-            "pred_max": float(trigger_prediction.max()),
-            "pred_mean": float(trigger_prediction.mean()),
-            "label_closed_fraction": float(labelled_closed.mean()),
-            "pred_closed_fraction": float(predicted_closed.mean()),
-        }
+        group_metrics["extra_control_target"]["hand_joint_rmse_rad"] = float(
+            np.sqrt(np.mean(np.square(hand_error)))
+        )
+        group_metrics["extra_control_target"]["hand_joint_mae_deg"] = float(
+            np.degrees(np.mean(np.abs(hand_error)))
+        )
 
     result = {
         "model_path": str(Path(args.model_path).resolve()),
@@ -221,7 +213,8 @@ def main(args: Args) -> None:
         "denoising_steps": int(args.denoising_steps),
         "project_quat_every_step": bool(args.project_quat_every_step),
         "seed": int(args.seed),
-        "action_contract": "[15, 50] chunk per dataset row",
+        "gripper_reference_step_s": float(args.gripper_reference_step_s),
+        "action_contract": "[15, 62] chunk per dataset row",
         "groups": group_metrics,
         "per_trajectory": per_trajectory,
     }

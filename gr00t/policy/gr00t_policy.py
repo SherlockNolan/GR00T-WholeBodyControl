@@ -170,6 +170,21 @@ class Gr00tPolicy(BasePolicy):
             for k, v in all_modality_configs[self.embodiment_tag.value].items()
             if k != "rl_info"
         }
+        if bool(getattr(self.model.config, "use_g1_spatial_receding_v2_head", False)):
+            configured_visual_history = int(
+                getattr(self.model.config, "g1_spatial_visual_history_frames", 1)
+            )
+            actual_visual_history = len(self.modality_configs["video"].delta_indices)
+            if configured_visual_history not in (1, 3):
+                raise ValueError(
+                    "Spatial v2 checkpoint declares unsupported visual history "
+                    f"{configured_visual_history}; expected 1 or 3"
+                )
+            if actual_visual_history != configured_visual_history:
+                raise ValueError(
+                    "Spatial v2 checkpoint/processor visual-history ABI mismatch: "
+                    f"model={configured_visual_history}, processor={actual_visual_history}"
+                )
         self.collate_fn = self.processor.collator
 
         # Extract and validate language configuration
@@ -201,6 +216,10 @@ class Gr00tPolicy(BasePolicy):
                 "state": {k: v[i] for k, v in value["state"].items()},
                 "language": {k: v[i] for k, v in value["language"].items()},
             }
+            if "metadata" in value:
+                unbatched_value["metadata"] = {
+                    key: item[i] for key, item in value["metadata"].items()
+                }
             unbatched_obs.append(unbatched_value)
         return unbatched_obs
 
@@ -219,6 +238,7 @@ class Gr00tPolicy(BasePolicy):
             actions={},  # No ground truth actions during inference
             text=observation["language"][self.language_key][0],
             embodiment=self.embodiment_tag,
+            metadata=observation.get("metadata", {}),
         )
 
     def check_observation(self, observation: dict[str, Any]) -> None:
@@ -383,6 +403,33 @@ class Gr00tPolicy(BasePolicy):
                 assert isinstance(batch_item[0], str), (
                     f"Language batch item must be a string. Got {type(batch_item[0])}"
                 )
+
+        previous_key = "g1_spatial_previous_chunk_aligned_action"
+        metadata_keys = set(
+            getattr(self.modality_configs["action"], "metadata_keys", None) or []
+        )
+        if previous_key in metadata_keys:
+            assert isinstance(observation.get("metadata"), dict), (
+                "Previous-chunk conditioned Spatial v2 requires observation.metadata"
+            )
+            action_horizon = int(
+                getattr(self.modality_configs["action"], "action_chunk_horizon", 0)
+            )
+            if action_horizon <= 0:
+                raise ValueError("Spatial v2 action_chunk_horizon must be positive")
+            expected_shapes = {
+                previous_key: (bs, action_horizon, 62),
+                "g1_spatial_previous_chunk_valid_mask": (bs, action_horizon),
+                "g1_spatial_previous_chunk_available": (bs, 1),
+            }
+            for key, expected_shape in expected_shapes.items():
+                assert key in observation["metadata"], f"Missing conditioned metadata {key!r}"
+                value = observation["metadata"][key]
+                assert isinstance(value, np.ndarray) and value.shape == expected_shape, (
+                    f"Conditioned metadata {key!r} has shape/type "
+                    f"{getattr(value, 'shape', None)}/{type(value)}; expected {expected_shape}"
+                )
+                assert np.isfinite(value).all(), f"Conditioned metadata {key!r} is non-finite"
 
     def _get_action(
         self, observation: dict[str, Any], options: dict[str, Any] | None = None

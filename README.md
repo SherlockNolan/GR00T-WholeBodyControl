@@ -26,23 +26,23 @@ complete low-level reference chunk in that row:
 
 ```text
 state:  [132]
-action: [15, 50]
+action: [15, 62]
 
 per action step:
-  future_local_key_pos:     18
-  future_local_key_rot:     24
-  extra_control_target:      8  (6 wrist joints + 2 gripper triggers)
+  future_heading_xy_world_z_key_pos: 18
+  future_heading_key_rot:             24
+  extra_control_target:                20  (wrist6 + left hand7 + right hand7)
 ```
 
-The VLA predicts future root-frame references only. Position and wrist targets
+The VLA predicts future references with request-root-relative heading XY,
+unchanged absolute world Z, and request-yaw-relative SO(3). Position and wrist targets
 use Euclidean flow, while rotations use tangent velocities integrated directly
 on SO(3), starting from a wrapped Gaussian around the current robot keypoint
 rotations. Each keypoint's base perturbation is shared across the 15-step chunk
-to preserve temporal coherence. The two gripper triggers are not denoised action channels: a separate
-classifier fuses pooled vision-language tokens with robot-state tokens and
-returns one left/right command per VLA request. That command is only broadcast
-over the action horizon to preserve the policy ABI and is held until the next
-VLA request.
+to preserve temporal coherence. The fourteen absolute hand-joint targets are
+Euclidean diffusion channels in the same `[15,62]` trajectory and use physical
+endpoint MSE. Deployment samples them on the same real-time reference clock as
+the wrists and sends them directly to the hand actuators without thresholding.
 
 Start with [`examples/G1Spatial/README.md`](examples/G1Spatial/README.md) for
 the G1 dataset contract, fine-tuning command, latency benchmark, and smoke

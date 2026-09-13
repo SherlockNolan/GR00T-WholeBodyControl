@@ -18,14 +18,14 @@ import torch
 
 
 G1_ACTION_GROUPS = {
-    "future_local_key_pos": 18,
-    "future_local_key_rot": 24,
-    "extra_control_target": 8,
+    "future_heading_xy_world_z_key_pos": 18,
+    "future_heading_key_rot": 24,
+    "extra_control_target": 20,
 }
 G1_STATE_DIMS = {
     "proprio": 29,
-    "local_key_pos": 18,
-    "local_key_rot": 24,
+    "heading_xy_world_z_key_pos": 18,
+    "heading_key_rot": 24,
     "wrist_pos": 6,
     "gripper_state": 2,
 }
@@ -92,7 +92,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--state-history-length", type=int, default=5)
     parser.add_argument("--state-dim", type=int, default=132)
     parser.add_argument("--action-dim", type=int, default=68)
-    parser.add_argument("--condition-dim", type=int, default=77)
+    parser.add_argument("--condition-dim", type=int, default=79)
+    parser.add_argument(
+        "--receding-v2",
+        action="store_true",
+        help="Require and benchmark the independent 60x62/2.5 Hz Spatial v2 ABI.",
+    )
     parser.add_argument("--use-alternate-vl-dit", action=argparse.BooleanOptionalAction, default=True)
 
     parser.add_argument("--image-height", type=int, default=256)
@@ -299,6 +304,31 @@ def attach_policy_e2e_cadence(summary: dict[str, Any]) -> None:
     )
 
 
+def attach_receding_v2_cadence(summary: dict[str, Any]) -> None:
+    """Record integer-control-time latency for the 60/10 scheduler contract."""
+
+    for percentile in ("p50", "p95", "p99"):
+        latency_s = float(summary[f"{percentile}_s"])
+        summary[f"{percentile}_latency_steps"] = int(np.ceil(latency_s / 0.02))
+    summary.update(
+        {
+            "profile_type": "g1_spatial_receding_v2_policy_end_to_end",
+            "profile_version": 2,
+            "reference_dt_s": 0.02,
+            "query_interval_steps": 20,
+            "query_period_s": 0.4,
+            "complete_first_window_max_latency_steps": 50,
+            "old_chunk_no_padding_latency_budget_steps": 31,
+            "p99_within_0p62s_budget": bool(summary["p99_s"] <= 0.62),
+            "cadence_note": (
+                "End-to-end get_action latency is quantized upward to 20 ms control steps. "
+                "Runtime consumes measured simulation-step latency; this profile is diagnostic "
+                "and is never injected as VLA state or motion-advance augmentation."
+            ),
+        }
+    )
+
+
 def resolve_policy_model_path(args: argparse.Namespace) -> tuple[str, str | None]:
     raw_model_path = str(args.model_path)
     local_path = Path(raw_model_path).expanduser()
@@ -390,13 +420,14 @@ def benchmark_action_head(args: argparse.Namespace) -> dict[str, Any]:
         input_embedding_dim=dims["input_embedding_dim"],
         backbone_embedding_dim=dims["backbone_embedding_dim"],
         use_g1_spatial_ref_head=True,
+        use_g1_spatial_receding_v2_head=bool(args.receding_v2),
         g1_spatial_condition_dim=int(args.condition_dim),
         g1_spatial_condition_state_start=0,
         g1_spatial_condition_state_end=int(args.condition_dim),
         g1_spatial_action_groups=action_groups,
         g1_spatial_action_loss_weights={
-            "future_local_key_pos": 1.0,
-            "future_local_key_rot": 0.5,
+            "future_heading_xy_world_z_key_pos": 1.0,
+            "future_heading_key_rot": 0.5,
             "extra_control_target": 1.0,
         },
         g1_spatial_zero_init_conditioner=True,
@@ -562,7 +593,34 @@ def make_policy_observation(policy: Any, args: argparse.Namespace) -> dict[str, 
     for key in policy.modality_configs["language"].modality_keys:
         horizon = len(policy.modality_configs["language"].delta_indices)
         language[key] = [[args.language for _ in range(horizon)] for _ in range(batch_size)]
-    return {"video": video, "state": state, "language": language}
+    observation = {"video": video, "state": state, "language": language}
+
+    # Previous-chunk-conditioned Spatial v2 checkpoints declare these arrays as
+    # action metadata.  The benchmark must exercise the same strict input ABI as
+    # deployment instead of silently timing an unconditioned/synthetic shortcut.
+    action_config = policy.modality_configs["action"]
+    metadata_keys = set(getattr(action_config, "metadata_keys", None) or [])
+    previous_key = "g1_spatial_previous_chunk_aligned_action"
+    if previous_key in metadata_keys:
+        action_horizon = int(getattr(policy.model.config, "action_horizon", 0))
+        action_dim = int(getattr(policy.model.config, "max_action_dim", 0))
+        if action_horizon != 60 or action_dim <= 0:
+            raise RuntimeError(
+                "Previous-chunk benchmark expects a 60-row action contract with a "
+                f"positive action width; got horizon={action_horizon}, dim={action_dim}"
+            )
+        valid_mask = np.zeros((batch_size, action_horizon), dtype=np.float32)
+        valid_mask[:, :40] = 1.0
+        observation["metadata"] = {
+            previous_key: np.zeros(
+                (batch_size, action_horizon, action_dim), dtype=np.float32
+            ),
+            "g1_spatial_previous_chunk_valid_mask": valid_mask,
+            "g1_spatial_previous_chunk_available": np.ones(
+                (batch_size, 1), dtype=np.float32
+            ),
+        }
+    return observation
 
 
 def benchmark_policy_stages(
@@ -718,7 +776,22 @@ def benchmark_policy(args: argparse.Namespace) -> dict[str, Any]:
         device=device,
         dtype=dtype,
     )
-    attach_policy_e2e_cadence(summary)
+    if args.receding_v2:
+        attach_receding_v2_cadence(summary)
+    else:
+        attach_policy_e2e_cadence(summary)
+    if args.receding_v2:
+        model_config = getattr(policy.model, "config", None)
+        if not bool(getattr(model_config, "use_g1_spatial_receding_v2_head", False)):
+            raise ValueError("--receding-v2 loaded a non-v2 checkpoint")
+        expected = {
+            "future_heading_xy_world_z_key_pos": (int(args.batch_size), 60, 18),
+            "future_heading_key_rot": (int(args.batch_size), 60, 24),
+            "extra_control_target": (int(args.batch_size), 60, 20),
+        }
+        actual = {key: tuple(np.asarray(value).shape) for key, value in action.items()}
+        if actual != expected:
+            raise ValueError(f"Spatial v2 policy output is {actual}; expected {expected}")
     summary.update(
         {
             "model_path": str(args.model_path),

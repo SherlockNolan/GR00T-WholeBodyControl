@@ -164,6 +164,17 @@ class Gr00tTrainer(Trainer):
         """
         self.action_offset = kwargs.pop("action_offset", None)
         self.multiprocessing_context = kwargs.pop("multiprocessing_context", "fork")
+        if os.environ.get("GROOT_DISABLE_UNUSED_DEEPSPEED") == "1":
+            # Single-GPU runs pass deepspeed=None, but Accelerate still imports
+            # an installed DeepSpeed package merely to extend its unwrap type
+            # tuple.  Runtime-only compute images may intentionally omit nvcc,
+            # which makes that optional import fail before the first step.
+            import accelerate.accelerator as accelerate_accelerator
+            import accelerate.utils.other as accelerate_other
+
+            accelerate_accelerator.is_deepspeed_available = lambda: False
+            accelerate_other.is_deepspeed_available = lambda: False
+            logging.info("Disabled unused DeepSpeed detection for this Trainer")
         super().__init__(*args, **kwargs)
 
     def log(self, logs: dict[str, float], start_time: Optional[float] = None) -> None:
@@ -265,6 +276,26 @@ class Gr00tTrainer(Trainer):
         by calling it with ``return_outputs=True``.  After obtaining the loss
         *and* model outputs, we calculate accuracy and push it to the logger.
         """
+
+        # The overlap objective has an optimizer-step schedule.  Keep the
+        # current step out of observations/checkpoints and attach it only to
+        # the Spatial action head immediately before forward.  Traverse the
+        # small set of wrappers used by DDP/Accelerate without assuming one
+        # particular distributed layout.
+        pending = [model]
+        visited: set[int] = set()
+        while pending:
+            candidate = pending.pop()
+            if id(candidate) in visited:
+                continue
+            visited.add(id(candidate))
+            action_head = getattr(candidate, "action_head", None)
+            if action_head is not None:
+                action_head._g1_spatial_trainer_global_step = int(self.state.global_step)
+            for attribute in ("module", "model", "base_model", "_orig_mod"):
+                wrapped = getattr(candidate, attribute, None)
+                if wrapped is not None and wrapped is not candidate:
+                    pending.append(wrapped)
 
         # Use parent implementation to preserve built-in functionality.
         loss, outputs = super().compute_loss(

@@ -60,6 +60,11 @@ logger = logging.getLogger(__name__)
 # per-entry stat dicts; in-tree consumers always look up entries by name, so
 # the reserved key does not collide.
 STATS_FINGERPRINTS_KEY = "__fingerprints__"
+# Spatial-v2 stores an audit record proving that its action normalization was
+# computed from valid trajectory rows only.  This is metadata, not another
+# low-dimensional feature, and must survive the generic cache refresh that
+# fills statistics for timestamps and loss-only alignment fields.
+PRESERVED_STATS_METADATA_KEYS = {"g1_spatial_v2_action_mask_statistics"}
 
 
 def _load_stats_cache(path: Path) -> dict[str, Any]:
@@ -253,7 +258,12 @@ def generate_stats(dataset_path: Path | str):
     print(f"Generating stats for {str(dataset_path)}")
     with open(dataset_path / LE_ROBOT_INFO_FILENAME, "r") as f:
         le_features = json.load(f)["features"]
-    lowdim_features = [f for f in le_features if "float" in le_features[f]["dtype"]]
+    lowdim_features = [
+        feature
+        for feature in le_features
+        if "float" in le_features[feature]["dtype"]
+        and not bool(le_features[feature].get("normalization_exempt", False))
+    ]
 
     stats_path = dataset_path / LE_ROBOT_STATS_FILENAME
     existing = _load_stats_cache(stats_path)
@@ -271,7 +281,13 @@ def generate_stats(dataset_path: Path | str):
         fingerprints = {}
     lowdim_set = set(lowdim_features)
     dropped = False
-    for f in [k for k in list(existing) if k not in lowdim_set and isinstance(existing[k], dict)]:
+    for f in [
+        k
+        for k in list(existing)
+        if k not in lowdim_set
+        and k not in PRESERVED_STATS_METADATA_KEYS
+        and isinstance(existing[k], dict)
+    ]:
         del existing[f]
         dropped = True
     for f in [k for k in list(fingerprints) if k not in lowdim_set]:

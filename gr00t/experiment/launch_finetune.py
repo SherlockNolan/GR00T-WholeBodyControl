@@ -17,6 +17,7 @@
 # This script tries to provide a similar user experience as current OSS.
 
 import json
+import math
 import os
 from pathlib import Path
 
@@ -151,11 +152,82 @@ if __name__ == "__main__":
     config.model.backbone_trainable_params_fp32 = True
     config.model.use_relative_action = True
 
-    if env_bool("G1_SPATIAL_REF_HEAD", False):
+    use_g1_spatial_receding_v2 = env_bool(
+        "G1_SPATIAL_RECEDING_V2_HEAD", False
+    )
+    g1_spatial_tracker_window_horizon = env_int(
+        "G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON", 10
+    )
+    if g1_spatial_tracker_window_horizon not in (10, 20, 30):
+        raise ValueError(
+            "G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON must be 10, 20 or 30"
+        )
+    g1_spatial_expected_action_horizon = (
+        60 + g1_spatial_tracker_window_horizon - 10
+    )
+    use_g1_spatial_previous_chunk = env_bool(
+        "G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING", False
+    )
+    g1_spatial_visual_history_frames = env_int(
+        "G1_SPATIAL_VISUAL_HISTORY_FRAMES", 1
+    )
+    if g1_spatial_visual_history_frames not in (1, 3):
+        raise ValueError(
+            "G1_SPATIAL_VISUAL_HISTORY_FRAMES must be 1 or 3; "
+            f"got {g1_spatial_visual_history_frames}"
+        )
+    if g1_spatial_visual_history_frames > 1 and not use_g1_spatial_previous_chunk:
+        raise ValueError(
+            "Temporal Spatial v2 requires previous-chunk conditioning"
+        )
+    if use_g1_spatial_previous_chunk and not use_g1_spatial_receding_v2:
+        raise ValueError(
+            "G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING requires the receding-v2 head"
+        )
+    if env_bool("G1_SPATIAL_REF_HEAD", False) or use_g1_spatial_receding_v2:
         config.model.use_g1_spatial_ref_head = True
-        config.model.max_state_dim = env_int("G1_SPATIAL_MAX_STATE_DIM", config.model.max_state_dim)
-        config.model.max_action_dim = env_int("G1_SPATIAL_MAX_ACTION_DIM", 50)
-        config.model.action_horizon = env_int("G1_SPATIAL_ACTION_HORIZON", 15)
+        config.model.use_g1_spatial_receding_v2_head = use_g1_spatial_receding_v2
+        config.model.g1_spatial_previous_chunk_conditioning = (
+            use_g1_spatial_previous_chunk
+        )
+        config.model.g1_spatial_previous_chunk_dropout_prob = env_float(
+            "G1_SPATIAL_PREVIOUS_CHUNK_DROPOUT_PROB", 0.10
+        )
+        config.model.g1_spatial_visual_history_frames = (
+            g1_spatial_visual_history_frames
+        )
+        temporal_dropout_text = os.environ.get(
+            "G1_SPATIAL_TEMPORAL_IMAGE_DROPOUT_PROBS",
+            "" if g1_spatial_visual_history_frames == 1 else "0.15,0.10,0.0",
+        )
+        temporal_dropout = (
+            [float(item.strip()) for item in temporal_dropout_text.split(",")]
+            if temporal_dropout_text.strip()
+            else []
+        )
+        if temporal_dropout and len(temporal_dropout) != g1_spatial_visual_history_frames:
+            raise ValueError(
+                "G1_SPATIAL_TEMPORAL_IMAGE_DROPOUT_PROBS must have one value "
+                f"per visual frame; got {temporal_dropout}"
+            )
+        if any(value < 0.0 or value >= 1.0 for value in temporal_dropout):
+            raise ValueError(
+                "Temporal image dropout probabilities must be in [0, 1)"
+            )
+        if temporal_dropout and temporal_dropout[-1] != 0.0:
+            raise ValueError("The current query image must never be dropped")
+        config.model.g1_spatial_temporal_image_dropout_probs = temporal_dropout
+        config.model.max_state_dim = env_int(
+            "G1_SPATIAL_MAX_STATE_DIM",
+            80 if use_g1_spatial_receding_v2 else config.model.max_state_dim,
+        )
+        config.model.max_action_dim = env_int("G1_SPATIAL_MAX_ACTION_DIM", 62)
+        config.model.action_horizon = env_int(
+            "G1_SPATIAL_ACTION_HORIZON",
+            g1_spatial_expected_action_horizon
+            if use_g1_spatial_receding_v2
+            else 15,
+        )
         default_state_history_length = env_int_list_len("G1_SPATIAL_STATE_DELTA_INDICES", 5)
         config.model.state_history_length = env_int(
             "G1_SPATIAL_STATE_HISTORY_LENGTH",
@@ -164,7 +236,7 @@ if __name__ == "__main__":
         config.data.allow_padding = env_bool("G1_SPATIAL_ALLOW_HISTORY_PADDING", True)
         config.model.g1_spatial_condition_dim = env_int(
             "G1_SPATIAL_CONDITION_DIM",
-            config.model.max_state_dim,
+            79 if use_g1_spatial_receding_v2 else config.model.max_state_dim,
         )
         start, end = parse_slice(
             os.environ.get("G1_SPATIAL_CONDITION_SLICE"),
@@ -177,9 +249,9 @@ if __name__ == "__main__":
             True,
         )
         default_groups = {
-            "future_local_key_pos": 18,
-            "future_local_key_rot": 24,
-            "extra_control_target": 8,
+            "future_heading_xy_world_z_key_pos": 18,
+            "future_heading_key_rot": 24,
+            "extra_control_target": 20,
         }
         config.model.g1_spatial_action_groups = json.loads(
             os.environ.get("G1_SPATIAL_ACTION_GROUPS_JSON", json.dumps(default_groups))
@@ -193,12 +265,16 @@ if __name__ == "__main__":
                 "G1_SPATIAL_ACTION_LOSS_WEIGHTS_JSON",
                 json.dumps(
                     {
-                        "future_local_key_pos": 1.0,
-                        "future_local_key_rot": 0.5,
+                        "future_heading_xy_world_z_key_pos": 1.0,
+                        "future_heading_key_rot": 0.5,
                         "extra_control_target": 1.0,
                     }
                 ),
             )
+        )
+        config.model.g1_spatial_require_full_horizon_supervision = env_bool(
+            "G1_SPATIAL_REQUIRE_FULL_HORIZON_SUPERVISION",
+            not use_g1_spatial_receding_v2,
         )
         config.model.g1_spatial_flow_loss_weight = env_float(
             "G1_SPATIAL_FLOW_LOSS_WEIGHT",
@@ -206,7 +282,7 @@ if __name__ == "__main__":
         )
         config.model.g1_spatial_quat_group = os.environ.get(
             "G1_SPATIAL_QUAT_GROUP",
-            "future_local_key_rot",
+            "future_heading_key_rot",
         )
         config.model.g1_spatial_quat_width = env_int("G1_SPATIAL_QUAT_WIDTH", 4)
         config.model.g1_spatial_state_rotation_start = env_int(
@@ -214,6 +290,12 @@ if __name__ == "__main__":
         )
         config.model.g1_spatial_state_rotation_end = env_int(
             "G1_SPATIAL_STATE_ROTATION_END", 71
+        )
+        config.model.g1_spatial_state_gripper_start = env_int(
+            "G1_SPATIAL_STATE_GRIPPER_START", 77
+        )
+        config.model.g1_spatial_state_gripper_end = env_int(
+            "G1_SPATIAL_STATE_GRIPPER_END", 79
         )
         config.model.g1_spatial_rotation_base_noise_std_rad = env_float(
             "G1_SPATIAL_ROTATION_BASE_NOISE_STD_RAD", 0.5
@@ -236,14 +318,14 @@ if __name__ == "__main__":
         )
         config.model.g1_spatial_temporal_accel_loss_weight = env_float(
             "G1_SPATIAL_TEMPORAL_ACCEL_LOSS_WEIGHT",
-            0.01,
+            1e-6 if use_g1_spatial_receding_v2 else 0.01,
         )
-        config.model.g1_spatial_global_keypoint_loss_weight = env_float(
-            "G1_SPATIAL_GLOBAL_KEYPOINT_LOSS_WEIGHT",
+        config.model.g1_spatial_keypoint_position_loss_weight = env_float(
+            "G1_SPATIAL_KEYPOINT_POSITION_LOSS_WEIGHT",
             8.5,
         )
-        config.model.g1_spatial_global_keypoint_pair_loss_weight = env_float(
-            "G1_SPATIAL_GLOBAL_KEYPOINT_PAIR_LOSS_WEIGHT",
+        config.model.g1_spatial_keypoint_pair_loss_weight = env_float(
+            "G1_SPATIAL_KEYPOINT_PAIR_LOSS_WEIGHT",
             0.25,
         )
         config.model.g1_spatial_rotation_geodesic_loss_weight = env_float(
@@ -274,11 +356,103 @@ if __name__ == "__main__":
             "G1_SPATIAL_EXTRA_CONTROL_WRIST_LOSS_WEIGHT",
             1.0,
         )
-        config.model.g1_spatial_gripper_trigger_loss_weight = env_float(
-            "G1_SPATIAL_GRIPPER_TRIGGER_LOSS_WEIGHT",
+        config.model.g1_spatial_hand_joint_loss_weight = env_float(
+            "G1_SPATIAL_HAND_JOINT_LOSS_WEIGHT",
             1.0,
         )
+        config.model.g1_spatial_reference_step_s = env_float(
+            "G1_SPATIAL_REFERENCE_STEP_S",
+            0.02 if use_g1_spatial_receding_v2 else 0.1,
+        )
+        config.model.g1_spatial_consistency_position_tolerance_m = env_float(
+            "G1_SPATIAL_CONSISTENCY_POSITION_TOLERANCE_M",
+            0.01,
+        )
+        config.model.g1_spatial_consistency_rotation_tolerance_rad = math.radians(
+            env_float("G1_SPATIAL_CONSISTENCY_ROTATION_TOLERANCE_DEG", 2.0)
+        )
+        config.model.g1_spatial_consistency_wrist_tolerance_rad = env_float(
+            "G1_SPATIAL_CONSISTENCY_WRIST_TOLERANCE_RAD",
+            0.03,
+        )
+        config.model.g1_spatial_consistency_hand_joint_tolerance_rad = env_float(
+            "G1_SPATIAL_CONSISTENCY_HAND_JOINT_TOLERANCE_RAD",
+            0.10,
+        )
+        config.model.g1_spatial_consistency_decay_s = env_float(
+            "G1_SPATIAL_CONSISTENCY_DECAY_S",
+            0.5,
+        )
+        config.model.g1_spatial_consistency_position_loss_weight = env_float(
+            "G1_SPATIAL_CONSISTENCY_POSITION_LOSS_WEIGHT",
+            0.05,
+        )
+        config.model.g1_spatial_consistency_rotation_loss_weight = env_float(
+            "G1_SPATIAL_CONSISTENCY_ROTATION_LOSS_WEIGHT",
+            0.05,
+        )
+        config.model.g1_spatial_consistency_wrist_loss_weight = env_float(
+            "G1_SPATIAL_CONSISTENCY_WRIST_LOSS_WEIGHT",
+            0.05,
+        )
+        config.model.g1_spatial_consistency_hand_joint_loss_weight = env_float(
+            "G1_SPATIAL_CONSISTENCY_HAND_JOINT_LOSS_WEIGHT",
+            0.02,
+        )
+        config.model.g1_spatial_consistency_warmup_steps = env_int(
+            "G1_SPATIAL_CONSISTENCY_WARMUP_STEPS",
+            0,
+        )
+        config.model.g1_spatial_consistency_ramp_steps = env_int(
+            "G1_SPATIAL_CONSISTENCY_RAMP_STEPS",
+            0,
+        )
+        config.model.g1_spatial_consistency_max_primary_fraction = env_float(
+            "G1_SPATIAL_CONSISTENCY_MAX_PRIMARY_FRACTION",
+            0.0,
+        )
+        config.model.g1_spatial_log_unoptimized_flow_diagnostics = env_bool(
+            "G1_SPATIAL_LOG_UNOPTIMIZED_FLOW_DIAGNOSTICS",
+            False,
+        )
         config.model.use_relative_action = env_bool("G1_SPATIAL_USE_RELATIVE_ACTION", False)
+        if use_g1_spatial_receding_v2:
+            expected_groups = {
+                "future_heading_xy_world_z_key_pos": 18,
+                "future_heading_key_rot": 24,
+                "extra_control_target": 20,
+            }
+            checks = {
+                "max_action_dim": (config.model.max_action_dim, 62),
+                "action_horizon": (
+                    config.model.action_horizon,
+                    g1_spatial_expected_action_horizon,
+                ),
+                "state_history_length": (config.model.state_history_length, 5),
+                "g1_spatial_condition_dim": (config.model.g1_spatial_condition_dim, 79),
+                "g1_spatial_reference_step_s": (
+                    config.model.g1_spatial_reference_step_s,
+                    0.02,
+                ),
+            }
+            invalid = {
+                name: {"actual": actual, "expected": expected}
+                for name, (actual, expected) in checks.items()
+                if actual != expected
+            }
+            if invalid:
+                raise ValueError(f"Spatial receding v2 fixed ABI mismatch: {invalid}")
+            if config.model.g1_spatial_action_groups != expected_groups:
+                raise ValueError(
+                    "Spatial receding v2 action groups must be exactly 18+24+20"
+                )
+            previous_dropout = float(
+                config.model.g1_spatial_previous_chunk_dropout_prob
+            )
+            if not 0.0 <= previous_dropout < 1.0:
+                raise ValueError(
+                    "G1_SPATIAL_PREVIOUS_CHUNK_DROPOUT_PROB must be in [0,1)"
+                )
 
     config.training.experiment_name = ft_config.experiment_name
     config.training.start_from_checkpoint = ft_config.base_model_path
@@ -286,6 +460,8 @@ if __name__ == "__main__":
     config.training.global_batch_size = ft_config.global_batch_size
     config.training.dataloader_num_workers = ft_config.dataloader_num_workers
     config.training.learning_rate = ft_config.learning_rate
+    config.training.lr_scheduler_type = ft_config.lr_scheduler_type
+    config.training.lr_scheduler_min_lr = ft_config.lr_scheduler_min_lr
     config.training.gradient_accumulation_steps = ft_config.gradient_accumulation_steps
     config.training.output_dir = ft_config.output_dir
     config.training.logging_steps = env_int(
@@ -295,6 +471,7 @@ if __name__ == "__main__":
     config.training.save_steps = ft_config.save_steps
     config.training.save_total_limit = ft_config.save_total_limit
     config.training.num_gpus = ft_config.num_gpus
+    config.training.use_ddp = ft_config.use_ddp
     config.training.use_wandb = ft_config.use_wandb
     config.training.max_steps = ft_config.max_steps
     config.training.weight_decay = ft_config.weight_decay

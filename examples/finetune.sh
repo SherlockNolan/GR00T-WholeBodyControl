@@ -8,10 +8,13 @@ SAVE_STEPS="${SAVE_STEPS:-1000}"
 SAVE_TOTAL_LIMIT="${SAVE_TOTAL_LIMIT:-5}"
 MAX_STEPS="${MAX_STEPS:-10000}"
 USE_WANDB="${USE_WANDB:-1}"
+USE_DDP="${USE_DDP:-0}"
 DATALOADER_NUM_WORKERS="${DATALOADER_NUM_WORKERS:-4}"
 GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-32}"
 GRADIENT_ACCUMULATION_STEPS="${GRADIENT_ACCUMULATION_STEPS:-1}"
 LEARNING_RATE="${LEARNING_RATE:-1e-4}"
+LR_SCHEDULER_TYPE="${LR_SCHEDULER_TYPE:-cosine}"
+LR_SCHEDULER_MIN_LR="${LR_SCHEDULER_MIN_LR:-}"
 WARMUP_RATIO="${WARMUP_RATIO:-0.05}"
 WEIGHT_DECAY="${WEIGHT_DECAY:-1e-5}"
 SHARD_SIZE="${SHARD_SIZE:-1024}"
@@ -145,6 +148,11 @@ if [ "$USE_WANDB" = "1" ]; then
     WANDB_FLAG+=(--use_wandb)
 fi
 
+DDP_FLAG=()
+if [ "$USE_DDP" = "1" ]; then
+    DDP_FLAG+=(--use_ddp)
+fi
+
 LAUNCH_CMD=(
     gr00t/experiment/launch_finetune.py
     --base_model_path "$BASE_MODEL_PATH"
@@ -158,7 +166,9 @@ LAUNCH_CMD=(
     --warmup_ratio "$WARMUP_RATIO"
     --weight_decay "$WEIGHT_DECAY"
     --learning_rate "$LEARNING_RATE"
+    --lr_scheduler_type "$LR_SCHEDULER_TYPE"
     "${WANDB_FLAG[@]}"
+    "${DDP_FLAG[@]}"
     --global_batch_size "$GLOBAL_BATCH_SIZE"
     --gradient_accumulation_steps "$GRADIENT_ACCUMULATION_STEPS"
     --dataloader_num_workers "$DATALOADER_NUM_WORKERS"
@@ -166,6 +176,10 @@ LAUNCH_CMD=(
     --num_shards_per_epoch "$NUM_SHARDS_PER_EPOCH"
     --episode_sampling_rate "$EPISODE_SAMPLING_RATE"
 )
+
+if [ -n "$LR_SCHEDULER_MIN_LR" ]; then
+    LAUNCH_CMD+=(--lr_scheduler_min_lr "$LR_SCHEDULER_MIN_LR")
+fi
 
 if [ -n "$MODALITY_CONFIG_PATH" ]; then
     LAUNCH_CMD+=(--modality_config_path "$MODALITY_CONFIG_PATH")

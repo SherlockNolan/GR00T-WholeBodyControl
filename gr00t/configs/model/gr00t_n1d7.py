@@ -125,6 +125,20 @@ class Gr00tN1d7Config(PretrainedConfig):
     # Optional G1 spatial-reference action head. Disabled by default to preserve
     # official GR00T N1.7 behavior.
     use_g1_spatial_ref_head: bool = False
+    # Independent 60x62 dense-trajectory ABI. This is valid only together
+    # with use_g1_spatial_ref_head and selects the v2-only decoder/conditioner;
+    # legacy checkpoints leave it false and retain their exact code path.
+    use_g1_spatial_receding_v2_head: bool = False
+    # Opt-in recurrent v2 ABI.  The preceding query's still-future trajectory
+    # is supplied as 60 extra condition tokens.  It remains false so existing
+    # native, v1 and unconditional-v2 checkpoints keep their exact behavior.
+    g1_spatial_previous_chunk_conditioning: bool = False
+    g1_spatial_previous_chunk_dropout_prob: float = 0.10
+    # Opt-in query-image history for the recurrent Spatial v2 ABI.  The
+    # default remains one so official/native and existing Spatial checkpoints
+    # retain their exact visual input contract.
+    g1_spatial_visual_history_frames: int = 1
+    g1_spatial_temporal_image_dropout_probs: list[float] = field(default_factory=list)
     g1_spatial_condition_dim: int = 0
     g1_spatial_condition_state_start: int = 0
     g1_spatial_condition_state_end: int = 0
@@ -135,25 +149,32 @@ class Gr00tN1d7Config(PretrainedConfig):
     # action layout from ``g1_spatial_action_groups`` alone.
     g1_spatial_action_group_order: list[str] = field(
         default_factory=lambda: [
-            "future_local_key_pos",
-            "future_local_key_rot",
+            "future_heading_xy_world_z_key_pos",
+            "future_heading_key_rot",
             "extra_control_target",
         ]
     )
     g1_spatial_action_loss_weights: dict[str, float] = field(default_factory=dict)
+    # Packed G1 dataset rows contain one complete [15, 62] action chunk.  Do
+    # not silently accept a partially masked chunk: position, rotation, wrist
+    # and hand-joint objectives supervise every configured horizon timestep.
+    g1_spatial_require_full_horizon_supervision: bool = True
     # G1 is supervised only through decoded physical endpoint objectives. The
     # raw flow-velocity MSE remains observable as a metric but is not optimized.
     g1_spatial_flow_loss_weight: float = 0.0
-    g1_spatial_quat_group: str = "future_local_key_rot"
+    g1_spatial_quat_group: str = "future_heading_key_rot"
     g1_spatial_quat_width: int = 4
     g1_spatial_project_quat_actions: bool = True
-    # Current-frame local-key rotations inside the 79-D semantic G1 state. Rotation
+    # Current-frame heading-key rotations inside the 79-D semantic G1 state. Rotation
     # flow starts from a wrapped Gaussian around these poses, not Haar SO(3).
     g1_spatial_state_rotation_start: int = 47
     g1_spatial_state_rotation_end: int = 71
-    # The trajectory conditioner reads the first 77 geometry dimensions. The
-    # separate Trigger head additionally reads the final two gripper states.
-    g1_spatial_trigger_state_dim: int = 79
+    # The shared trajectory conditioner reads all 79 semantic dimensions. The
+    # final two values are current left/right closure and are needed now that
+    # hand pose is part of the same diffusion trajectory instead of a side head.
+    g1_spatial_state_gripper_start: int = 77
+    g1_spatial_state_gripper_end: int = 79
+    g1_spatial_trigger_state_dim: int = 79  # legacy checkpoint field
     g1_spatial_rotation_base_noise_std_rad: float = 0.5
     # SO(3) flow stays on-manifold through exponential-map integration.
     g1_spatial_project_quat_each_denoising_step: bool = False  # legacy no-op
@@ -161,8 +182,8 @@ class Gr00tN1d7Config(PretrainedConfig):
     g1_spatial_quat_unit_loss_weight: float = 0.0
     g1_spatial_quat_smooth_loss_weight: float = 0.0
     g1_spatial_temporal_accel_loss_weight: float = 0.01
-    g1_spatial_global_keypoint_loss_weight: float = 8.5
-    g1_spatial_global_keypoint_pair_loss_weight: float = 0.25
+    g1_spatial_keypoint_position_loss_weight: float = 8.5
+    g1_spatial_keypoint_pair_loss_weight: float = 0.25
     g1_spatial_rotation_flow_loss_weight: float = 1.0
     g1_spatial_rotation_geodesic_loss_weight: float = 0.10
     g1_spatial_rotation_relative_loss_weight: float = 0.05
@@ -170,7 +191,33 @@ class Gr00tN1d7Config(PretrainedConfig):
     g1_spatial_extra_control_loss_weight: float = 1.0
     g1_spatial_extra_control_wrist_dim: int = 6
     g1_spatial_extra_control_wrist_loss_weight: float = 1.0
-    g1_spatial_gripper_trigger_loss_weight: float = 1.0
+    g1_spatial_hand_joint_loss_weight: float = 1.0
+    # Adjacent asynchronous queries are decoded to world coordinates and
+    # matched over their fractional 15-step overlap. These are robust Huber
+    # scales set from same-stage p95 data stability, not the looser 3 cm / 5
+    # degree open-loop acceptance criteria.
+    g1_spatial_reference_step_s: float = 0.1
+    g1_spatial_consistency_position_tolerance_m: float = 0.01
+    g1_spatial_consistency_rotation_tolerance_rad: float = 0.03490658503988659
+    g1_spatial_consistency_wrist_tolerance_rad: float = 0.03
+    g1_spatial_consistency_hand_joint_tolerance_rad: float = 0.10
+    g1_spatial_consistency_decay_s: float = 0.5
+    g1_spatial_consistency_position_loss_weight: float = 0.05
+    g1_spatial_consistency_rotation_loss_weight: float = 0.05
+    g1_spatial_consistency_wrist_loss_weight: float = 0.05
+    g1_spatial_consistency_hand_joint_loss_weight: float = 0.02
+    # Consistency is an auxiliary objective.  Let the supervised physical
+    # endpoint losses establish an accurate predictor first, then introduce
+    # overlap consistency gradually.  The relative budget prevents agreement
+    # between adjacent chunks from overwhelming agreement with ground truth.
+    g1_spatial_consistency_warmup_steps: int = 0
+    g1_spatial_consistency_ramp_steps: int = 0
+    # Non-positive keeps the legacy uncapped behavior. New runs opt in.
+    g1_spatial_consistency_max_primary_fraction: float = 0.0
+    # Raw Euclidean flow MSE is not optimized by the Spatial head and the SO(3)
+    # quaternion slice is produced by a separate tangent flow.  Keep this
+    # misleading diagnostic opt-in instead of showing it as an action loss.
+    g1_spatial_log_unoptimized_flow_diagnostics: bool = False
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)

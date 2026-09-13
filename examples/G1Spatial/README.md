@@ -15,13 +15,20 @@ Each dataset row is one low-frequency VLA decision, sampled at the deployed
 chunk:
 
 ```text
-action shape: [15, 50]
+action shape: [15, 62]
 
 per future ref step:
-  future_local_key_pos:     18
-  future_local_key_rot:     24  # 6 xyzw unit quaternions
-  extra_control_target:      8  # 6 wrist joints + 2 gripper triggers
+  future_heading_xy_world_z_key_pos: 18
+  future_heading_key_rot:             24  # 6 xyzw unit quaternions
+  extra_control_target:                20  # wrist6 + left hand7 + right hand7
 ```
+
+The top-level position frame is intentionally hybrid: XY is relative to the
+request root and rotated by inverse request yaw, while Z is the unchanged
+absolute world Z recorded by the dataset. Rotation is full SO(3) relative only
+to request yaw. The pelvis-base-relative `future_local_key_pos` and
+`future_dif_local_key_pos` names belong exclusively to the frozen low-level
+ONNX ABI and are derived during deployment; they are not VLA modalities.
 
 The action modality keeps `delta_indices=[0]` and sets
 `action_chunk_horizon=15`. This is intentional: GR00T should read one VLA
@@ -37,23 +44,23 @@ The G1 state modality now samples a lightweight history by default:
 state.delta_indices: [-4, -3, -2, -1, 0]
 state shape before padding per frame:
   proprio:        29  # omega 3 + gravity 3 + body q 23
-  local_key_pos:  18  # six current heading-local xyz keypoints
-  local_key_rot:  24  # six current heading-local xyzw keypoints
-  wrist_pos:       6
-  gripper_state:   2  # Trigger-only; excluded from the trajectory conditioner
+  heading_xy_world_z_key_pos: 18  # root-heading-relative XY, absolute world Z
+  heading_key_rot:            24  # six current yaw-heading xyzw keypoints
+  wrist_pos:       6  # achieved wrist joint state, never the command target
+  gripper_state:   2  # achieved 0..1 closure state, never the command target
   total:          79
 
 model state tensor: [5, 132]
-G1 trajectory conditioner: state[..., 0:77] -> [5, 77]
-G1 Trigger state: state[..., 0:79] -> [5, 79]
+G1 trajectory conditioner: state[..., 0:79] -> [5, 79]
+G1 DiT state: state[..., 0:79] -> [5, 79], including current left/right closure
 ```
 
 The last 53 state dimensions are padding/reserved capacity. The G1 trajectory
-conditioner receives only the geometric `[5, 77]` slice and projects each
+conditioner receives the semantic `[5, 79]` slice and projects each
 history frame into one DiT state token:
 
 ```text
-[B, 5, 77] -> frame projector -> [B, 5, E]
+[B, 5, 79] -> frame projector -> [B, 5, E]
 
 main DiT sequence:
   G1 state history tokens: [B, 5,  E]
@@ -69,23 +76,33 @@ The history is intentionally not a strict reconstruction of the low-level actor
 obs history; it gives the VLA action head recent G1 state trend without
 changing the rollout-ref action label contract.
 
+The `extra_control_target` action group is target-valued by design. Its first
+six channels supervise the recorded wrist actuator targets for all 15 rows;
+its last fourteen channels supervise the commanded absolute joints of the left
+and right hands. At deployment, wrists feed the wrist PID and hand joints are
+sent directly to the configured hand actuators without thresholding or a
+closure-template expansion. Measured wrist or hand state is never used as the
+action label.
+
 ## SO(3) and Temporal Physical Constraints
 
-`future_local_key_rot` is manifold-valued, not a generic Euclidean vector. In
+`future_heading_key_rot` is manifold-valued, not a generic Euclidean vector. In
 the G1 rollout collector it is produced from `quat_mul(..., w_last=True)`, so
 the 24-D slot is interpreted as 6 local-key rotations in xyzw quaternion order.
 
 The G1 spatial path now handles that slot specially:
 
-- `local_key_rot` and `future_local_key_rot` use `identity_embedding_keys`, so
+- `heading_key_rot` and `future_heading_key_rot` use `identity_embedding_keys`, so
   quaternion values are not destroyed by per-dimension mean/std or min/max
   normalization.
 - During inference, after every flow-matching Euler update, the
-  `future_local_key_rot` slice is projected back to unit quaternions on
+  `future_heading_key_rot` slice is projected back to unit quaternions on
   `S^3`, and adjacent timesteps are sign-canonicalized into the same
   hemisphere. This guarantees legal quaternion output before deployment.
-- During training, the action head adds a conservative physics regularizer on
-  the estimated final action `noise + pred_velocity`: unit-quaternion loss,
+- During training, physical losses use the rectified-flow endpoint reconstructed
+  from the sampled state: `x_hat_1 = x_t + (1 - t) * pred_velocity`. Rotation
+  uses the matching SO(3) exponential-map endpoint. The head also adds
+  unit-quaternion loss,
   quaternion geodesic smoothness, and second-difference temporal acceleration
   smoothness for the non-rotation ref groups.
 - The flow-matching velocity loss keeps the vector field sampleable, while the
@@ -112,9 +129,9 @@ designs:
 4. A temporal transformer layer mixes each key body across the 15-step action
    chunk. This is the trajectory-level component inspired by ET-SEED/SDP/E3Flow.
 5. Physical heads decode:
-   - per-key `future_local_key_pos` velocities `[15,6,3]`
-   - per-key quaternion velocity coordinates `[15,6,4]`
-   - global `extra_control_target` velocities `[15,8]`
+   - per-key `future_heading_xy_world_z_key_pos` velocities `[15,6,3]`
+   - per-key SO(3) tangent velocities `[15,6,3]`
+  - global `extra_control_target` velocities `[15,20]`
 6. After flow integration, the quaternion action slice is projected onto the
    unit-quaternion manifold and sign-canonicalized along time.
 
@@ -138,7 +155,7 @@ The companion data exporter lives in the sibling `vla-humanoid` repository:
 ```
 
 It exports LeRobot/GR00T style episodes with `observation.state` shape `[132]`
-and `action` shape `[15, 50]`.
+and `action` shape `[15, 62]`.
 
 ## Fine-tuning
 
@@ -175,34 +192,49 @@ Defaults set by the wrapper:
 
 ```text
 G1_SPATIAL_MAX_STATE_DIM=132
-G1_SPATIAL_MAX_ACTION_DIM=50
+G1_SPATIAL_MAX_ACTION_DIM=62
 G1_SPATIAL_ACTION_HORIZON=15
 G1_SPATIAL_STATE_DELTA_INDICES=-4,-3,-2,-1,0
 G1_SPATIAL_STATE_HISTORY_LENGTH=5
 G1_SPATIAL_ALLOW_HISTORY_PADDING=1
-G1_SPATIAL_CONDITION_DIM=77
+G1_SPATIAL_CONDITION_DIM=79
 G1_SPATIAL_ACTION_GROUPS_JSON={
-  "future_local_key_pos": 18,
-  "future_local_key_rot": 24,
-  "extra_control_target": 8
+  "future_heading_xy_world_z_key_pos": 18,
+  "future_heading_key_rot": 24,
+  "extra_control_target": 20
 }
 G1_SPATIAL_FLOW_LOSS_WEIGHT=0.0
-G1_SPATIAL_QUAT_GROUP=future_local_key_rot
+G1_SPATIAL_QUAT_GROUP=future_heading_key_rot
 G1_SPATIAL_PROJECT_QUAT_ACTIONS=1
 G1_SPATIAL_PHYSICS_LOSS_WEIGHT=0.05
 G1_SPATIAL_QUAT_UNIT_LOSS_WEIGHT=0.0
 G1_SPATIAL_QUAT_SMOOTH_LOSS_WEIGHT=0.0
 G1_SPATIAL_TEMPORAL_ACCEL_LOSS_WEIGHT=0.01
-G1_SPATIAL_GLOBAL_KEYPOINT_LOSS_WEIGHT=8.5
-G1_SPATIAL_GLOBAL_KEYPOINT_PAIR_LOSS_WEIGHT=0.25
+G1_SPATIAL_KEYPOINT_POSITION_LOSS_WEIGHT=8.5
+G1_SPATIAL_KEYPOINT_PAIR_LOSS_WEIGHT=0.25
 G1_SPATIAL_ROTATION_GEODESIC_LOSS_WEIGHT=0.25
 G1_SPATIAL_ROTATION_RELATIVE_LOSS_WEIGHT=0.10
 G1_SPATIAL_ROTATION_QUAT_NORM_LOSS_WEIGHT=0.01
 G1_SPATIAL_EXTRA_CONTROL_LOSS_WEIGHT=1.0
 G1_SPATIAL_EXTRA_CONTROL_WRIST_DIM=6
 G1_SPATIAL_EXTRA_CONTROL_WRIST_LOSS_WEIGHT=1.0
-G1_SPATIAL_GRIPPER_TRIGGER_LOSS_WEIGHT=1.0
+G1_SPATIAL_HAND_JOINT_LOSS_WEIGHT=1.0
+G1_SPATIAL_CONSISTENCY_POSITION_TOLERANCE_M=0.01
+G1_SPATIAL_CONSISTENCY_ROTATION_TOLERANCE_DEG=2.0
+G1_SPATIAL_CONSISTENCY_WRIST_TOLERANCE_RAD=0.03
+G1_SPATIAL_CONSISTENCY_HAND_JOINT_TOLERANCE_RAD=0.10
+G1_SPATIAL_CONSISTENCY_POSITION_LOSS_WEIGHT=0.05
+G1_SPATIAL_CONSISTENCY_ROTATION_LOSS_WEIGHT=0.05
+G1_SPATIAL_CONSISTENCY_WRIST_LOSS_WEIGHT=0.05
+G1_SPATIAL_CONSISTENCY_HAND_JOINT_LOSS_WEIGHT=0.02
 ```
+
+The consistency tolerances above are normalized-Huber scales derived from
+the p95 overlap stability of same-stage collected chunks. They are not the
+open-loop acceptance limits: evaluation still targets position error below
+3 cm and SO(3) error below 5 degrees. Rows that cross a causal rollout-stage
+boundary are retained for ordinary physical supervision but excluded from
+adjacent-chunk consistency pairing.
 
 The wrapper runs stats through module mode:
 
@@ -254,17 +286,17 @@ After exporting a dataset, these metadata fields should match:
 
 ```text
 meta/info.json:
-  features.action.shape = [15, 50]
+  features.action.shape = [15, 62]
   g1_spatial_export.action_chunk_horizon = 15
-  g1_spatial_export.action_step_dim = 50
+  g1_spatial_export.action_step_dim = 62
 
 meta/modality.json action slices:
-  future_local_key_pos:     0:18
-  future_local_key_rot:     18:42
-  extra_control_target:     42:50
+  future_heading_xy_world_z_key_pos: 0:18
+  future_heading_key_rot:            18:42
+  extra_control_target:              42:62
 ```
 
-`meta/stats.json` stores per-step 50-dimensional action statistics, aggregated
+`meta/stats.json` stores per-step 62-dimensional action statistics, aggregated
 over all exported VLA decisions and all 15 future-reference steps.
 
 ## Runtime Notes

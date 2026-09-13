@@ -83,6 +83,10 @@ MODALITY_CONFIGS = {
             ],
         ),
         "action": ModalityConfig(
+            # Keep the public UNITREE_G1_SONIC contract: one scalar action per
+            # dataset row and a 40-row future horizon assembled by GR00T's
+            # episode loader.  Spatial comparison datasets use their own
+            # embodiment tag and must never alter this Native ABI.
             delta_indices=list(range(40)),
             modality_keys=[
                 "motion_token",

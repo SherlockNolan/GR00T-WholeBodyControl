@@ -125,6 +125,28 @@ class ModalityConfig:
     action_configs: list[ActionConfig] | None = None
     action_chunk_horizon: int | None = None
     """Optional horizon stored inside each sampled action row. If set, action.delta_indices can remain [0]."""
+    paired_step_offset: int | None = None
+    """Optional positive episode-row offset for paired consistency supervision."""
+    paired_validity_key: str | None = None
+    """Optional boolean parquet column selecting rows eligible for paired supervision."""
+    paired_focus_action_key: str | None = None
+    """Optional action key whose transition defines a high-value paired-training region."""
+    paired_focus_channel: int = -1
+    """Channel inside ``paired_focus_action_key`` used to detect the transition."""
+    paired_focus_threshold: float = 0.5
+    """First row whose step-zero value reaches this threshold anchors the focus region."""
+    paired_focus_pre_steps: int = 0
+    """Number of paired query rows before the transition included in the focus region."""
+    paired_focus_post_steps: int = 0
+    """Number of paired query rows after the transition included in the focus region."""
+    paired_focus_repeat: int = 1
+    """Total sampling multiplicity for rows in the focus region; one disables oversampling."""
+    paired_focus_motion_width: int = 0
+    """Leading channels used to detect within-chunk motion; zero disables motion focus."""
+    paired_focus_motion_threshold: float = 0.0
+    """Minimum max channel span inside a stored action chunk for motion focus."""
+    metadata_keys: list[str] | None = None
+    """Numeric parquet columns retained as loss-only metadata, never as VLA modalities."""
 
     def __post_init__(self):
         """Validate fields and set default values."""
@@ -134,6 +156,26 @@ class ModalityConfig:
             raise ValueError(
                 f"action_chunk_horizon must be positive when set, got {self.action_chunk_horizon!r}"
             )
+        if self.paired_step_offset is not None and int(self.paired_step_offset) <= 0:
+            raise ValueError(
+                f"paired_step_offset must be positive when set, got {self.paired_step_offset!r}"
+            )
+        if int(self.paired_focus_repeat) <= 0:
+            raise ValueError(
+                f"paired_focus_repeat must be positive, got {self.paired_focus_repeat!r}"
+            )
+        if int(self.paired_focus_pre_steps) < 0 or int(self.paired_focus_post_steps) < 0:
+            raise ValueError("paired focus pre/post steps must be non-negative")
+        if int(self.paired_focus_motion_width) < 0:
+            raise ValueError("paired_focus_motion_width must be non-negative")
+        if float(self.paired_focus_motion_threshold) < 0.0:
+            raise ValueError("paired_focus_motion_threshold must be non-negative")
+        if self.paired_focus_action_key is not None and self.paired_step_offset is None:
+            raise ValueError("paired_focus_action_key requires paired_step_offset")
+        if self.paired_validity_key is not None and self.paired_step_offset is None:
+            raise ValueError("paired_validity_key requires paired_step_offset")
+        if self.metadata_keys is not None and not isinstance(self.metadata_keys, list):
+            raise ValueError(f"metadata_keys must be a list when set, got {self.metadata_keys!r}")
         if (
             self.modality_keys is None
             or not isinstance(self.modality_keys, list)

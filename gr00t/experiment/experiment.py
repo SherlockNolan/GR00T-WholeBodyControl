@@ -268,6 +268,16 @@ def run(config: Config):
         per_device_train_batch_size = config.training.per_gpu_batch_size
 
     # Create training arguments
+    lr_scheduler_kwargs = {}
+    if config.training.lr_scheduler_min_lr is not None:
+        if config.training.lr_scheduler_min_lr < 0:
+            raise ValueError("lr_scheduler_min_lr must be non-negative")
+        if config.training.lr_scheduler_min_lr > config.training.learning_rate:
+            raise ValueError(
+                "lr_scheduler_min_lr cannot exceed the peak learning_rate"
+            )
+        lr_scheduler_kwargs["min_lr"] = config.training.lr_scheduler_min_lr
+
     training_args = TrainingArguments(
         output_dir=str(output_dir),
         max_steps=config.training.max_steps,
@@ -276,6 +286,7 @@ def run(config: Config):
         gradient_accumulation_steps=config.training.gradient_accumulation_steps,
         learning_rate=config.training.learning_rate,
         lr_scheduler_type=config.training.lr_scheduler_type,
+        lr_scheduler_kwargs=lr_scheduler_kwargs,
         weight_decay=config.training.weight_decay,
         warmup_ratio=config.training.warmup_ratio,
         warmup_steps=config.training.warmup_steps,
@@ -293,7 +304,13 @@ def run(config: Config):
         report_to="wandb" if config.training.use_wandb else "none",
         seed=config.data.seed,
         deepspeed=deepspeed_config,
-        ddp_find_unused_parameters=False,
+        # Category-specific action heads may leave parameters for non-selected
+        # embodiments unused in a given batch.  Native DDP must discover those
+        # parameters; otherwise it fails on the second iteration even though
+        # the selected embodiment's loss and gradients are valid.
+        ddp_find_unused_parameters=(
+            os.environ.get("GROOT_DDP_FIND_UNUSED_PARAMETERS", "0") == "1"
+        ),
         ddp_bucket_cap_mb=config.training.ddp_bucket_cap_mb,
         eval_strategy=config.training.eval_strategy,
         eval_steps=config.training.eval_steps,
@@ -311,6 +328,14 @@ def run(config: Config):
         data_collator=data_collator,
         multiprocessing_context=config.data.multiprocessing_context,
     )
+
+    forced_save_steps = os.environ.get("GROOT_FORCE_SAVE_STEPS", "").strip()
+    if forced_save_steps:
+        from gr00t.experiment.utils import ForceSaveStepsCallback
+
+        steps = {int(value.strip()) for value in forced_save_steps.split(",") if value.strip()}
+        trainer.add_callback(ForceSaveStepsCallback(steps))
+        logging.info("Forcing checkpoint saves at steps %s", sorted(steps))
 
     trainer.add_callback(
         CheckpointFormatCallback(

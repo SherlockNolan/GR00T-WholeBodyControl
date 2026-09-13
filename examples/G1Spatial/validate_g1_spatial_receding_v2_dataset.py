@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Fail-closed preflight for the independent G1 Spatial v2 dataset ABI."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+
+EXPECTED_GROUPS = {
+    "future_heading_xy_world_z_key_pos": 18,
+    "future_heading_key_rot": 24,
+    "extra_control_target": 20,
+}
+EXPECTED_STATE_GROUPS = {
+    "proprio": 29,
+    "heading_xy_world_z_key_pos": 18,
+    "heading_key_rot": 24,
+    "wrist_pos": 6,
+    "gripper_state": 2,
+}
+TRACKER_WINDOW_HORIZON = int(
+    os.environ.get("G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON", "10")
+)
+if TRACKER_WINDOW_HORIZON not in (10, 20, 30):
+    raise ValueError("Spatial v2 tracker horizon must be 10, 20 or 30")
+ACTION_HORIZON = 60 + TRACKER_WINDOW_HORIZON - 10
+HORIZON_SUFFIX = (
+    "" if TRACKER_WINDOW_HORIZON == 10
+    else f"_{ACTION_HORIZON}x{TRACKER_WINDOW_HORIZON}"
+)
+EXPECTED = {
+    "schema": f"g1_groot_spatial_receding_horizon_v2_hand_joints{HORIZON_SUFFIX}",
+    "reference_dt_s": 0.02,
+    "vla_prediction_horizon": ACTION_HORIZON,
+    "vla_query_interval_steps": 20,
+    "action_step_dim": 62,
+    "action_shape": [ACTION_HORIZON, 62],
+    "quat_order": "xyzw",
+    "position_xy_frame": "query_pelvis_heading_relative",
+    "position_z_frame": "mujoco_world",
+    "tracker_window_horizon": TRACKER_WINDOW_HORIZON,
+    "tracker_window_includes_current": True,
+}
+PREVIOUS_SCHEMA = (
+    f"g1_groot_spatial_receding_horizon_v2_hand_joints{HORIZON_SUFFIX}_previous_chunk_v1"
+)
+PREVIOUS_KEYS = (
+    "g1_spatial_previous_chunk_aligned_action",
+    "g1_spatial_previous_chunk_valid_mask",
+    "g1_spatial_previous_chunk_available",
+)
+
+
+def _read_json(path: Path) -> dict:
+    value = json.loads(path.read_text())
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    return value
+
+
+def _dense_array(value, *, dtype) -> np.ndarray:
+    array = np.asarray(value)
+    if array.dtype == object:
+        array = np.stack([_dense_array(item, dtype=dtype) for item in value], axis=0)
+    return array.astype(dtype, copy=False)
+
+
+def _validate_query_anchored_timeline(dataset: Path) -> None:
+    """Fail closed if observation rows and dense targets use different clocks.
+
+    Dataset row ``i`` is the observation captured at query step ``q_i``.  Its
+    action row zero is also anchored at ``q_i``; deployment waits for the next
+    20-tick boundary and starts consuming this same prediction at action row
+    20.  The exporter must therefore never pre-shift labels by the nominal
+    inference/update delay.
+    """
+
+    parquet_paths = sorted((dataset / "data").glob("chunk-*/episode_*.parquet"))
+    if not parquet_paths:
+        raise FileNotFoundError(f"Spatial v2 dataset has no parquet episodes: {dataset}")
+    columns = [
+        "frame_index",
+        "timestamp",
+        "g1_spatial_v2_query_control_step",
+        "g1_spatial_v2_query_time_s",
+        "g1_spatial_v2_row_time_s",
+    ]
+    row_offsets = np.arange(ACTION_HORIZON, dtype=np.float64) * 0.02
+    for path in parquet_paths:
+        frame = pd.read_parquet(path, columns=columns)
+        if frame.empty:
+            raise ValueError(f"Spatial v2 episode is empty: {path}")
+        frame_index = frame["frame_index"].to_numpy(dtype=np.int64)
+        if not np.array_equal(frame_index, np.arange(len(frame), dtype=np.int64)):
+            raise ValueError(f"non-contiguous 2.5 Hz frame indices in {path}")
+        query_step = frame["g1_spatial_v2_query_control_step"].to_numpy(dtype=np.int64)
+        if len(query_step) > 1 and not np.all(np.diff(query_step) == 20):
+            raise ValueError(f"query cadence is not exactly 20 control ticks in {path}")
+        query_time = frame["g1_spatial_v2_query_time_s"].to_numpy(dtype=np.float64)
+        expected_query_time = query_step.astype(np.float64) * 0.02
+        if not np.allclose(query_time, expected_query_time, rtol=0.0, atol=5e-5):
+            raise ValueError(f"query step/time mismatch in {path}")
+        video_time = frame["timestamp"].to_numpy(dtype=np.float64)
+        if not np.allclose(video_time, frame_index / 2.5, rtol=0.0, atol=5e-5):
+            raise ValueError(f"video row timestamp is not on the 2.5 Hz query clock in {path}")
+        row_time = np.stack(frame["g1_spatial_v2_row_time_s"].to_numpy()).astype(
+            np.float64, copy=False
+        )
+        expected_row_time = query_time[:, None] + row_offsets[None, :]
+        if row_time.shape != expected_row_time.shape or not np.allclose(
+            row_time, expected_row_time, rtol=0.0, atol=5e-5
+        ):
+            raise ValueError(
+                f"dense action is not query-anchored at row zero with 20 ms spacing in {path}"
+            )
+
+
+def validate_dataset(dataset: Path, *, previous_chunk_conditioning: bool = False) -> dict:
+    dataset = dataset.expanduser().resolve()
+    manifest_path = dataset / "meta" / "g1_spatial_receding_v2_manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Spatial v2 dataset manifest is missing: {manifest_path}; refusing a v1 dataset"
+        )
+    manifest = _read_json(manifest_path)
+    expected_contract = dict(EXPECTED)
+    if previous_chunk_conditioning:
+        expected_contract["schema"] = PREVIOUS_SCHEMA
+    for key, expected in expected_contract.items():
+        actual = manifest.get(key)
+        if isinstance(expected, float):
+            valid = actual is not None and abs(float(actual) - expected) <= 1e-9
+        else:
+            valid = actual == expected
+        if not valid:
+            raise ValueError(f"dataset {key}={actual!r}; expected {expected!r}")
+    if previous_chunk_conditioning:
+        previous_checks = {
+            "previous_chunk_conditioning": True,
+            "previous_chunk_alignment": (
+                f"previous_rows_20_{ACTION_HORIZON - 1}_"
+                f"to_current_rows_0_{ACTION_HORIZON - 21}"
+            ),
+            "previous_chunk_frame": "current_query_pelvis_heading_xy_world_z",
+            "previous_chunk_shape": [ACTION_HORIZON, 62],
+            "previous_chunk_valid_prefix_steps": ACTION_HORIZON - 20,
+        }
+        for key, expected in previous_checks.items():
+            if manifest.get(key) != expected:
+                raise ValueError(
+                    f"dataset {key}={manifest.get(key)!r}; expected {expected!r}"
+                )
+    manifest_action_groups = manifest.get("action_groups")
+    if (
+        not isinstance(manifest_action_groups, dict)
+        or manifest_action_groups != EXPECTED_GROUPS
+        or list(manifest_action_groups) != list(EXPECTED_GROUPS)
+    ):
+        raise ValueError(
+            f"dataset action_groups={manifest.get('action_groups')!r}; expected {EXPECTED_GROUPS!r}"
+        )
+    manifest_state_groups = manifest.get("state_groups")
+    if (
+        not isinstance(manifest_state_groups, dict)
+        or manifest_state_groups != EXPECTED_STATE_GROUPS
+        or list(manifest_state_groups) != list(EXPECTED_STATE_GROUPS)
+    ):
+        raise ValueError(
+            f"dataset state_groups={manifest_state_groups!r}; expected {EXPECTED_STATE_GROUPS!r}"
+        )
+    modality = _read_json(dataset / "meta" / "modality.json")
+    action = modality.get("action", {})
+    if list(action) != list(EXPECTED_GROUPS):
+        raise ValueError(
+            f"modality action order={list(action)}; expected {list(EXPECTED_GROUPS)}"
+        )
+    for name, width in EXPECTED_GROUPS.items():
+        entry = action[name]
+        if int(entry.get("end", -1)) - int(entry.get("start", -1)) != width:
+            raise ValueError(f"modality width for {name!r} is not {width}")
+    state = modality.get("state", {})
+    if list(state) != list(EXPECTED_STATE_GROUPS):
+        raise ValueError(
+            f"modality state order={list(state)}; expected {list(EXPECTED_STATE_GROUPS)}"
+        )
+    for name, width in EXPECTED_STATE_GROUPS.items():
+        entry = state[name]
+        if int(entry.get("end", -1)) - int(entry.get("start", -1)) != width:
+            raise ValueError(f"modality width for state {name!r} is not {width}")
+    info = _read_json(dataset / "meta" / "info.json")
+    embedded = info.get("g1_spatial_receding_v2")
+    if embedded != manifest:
+        raise ValueError("info.json and the standalone Spatial v2 manifest disagree")
+    stats = _read_json(dataset / "meta" / "stats.json")
+    action_stats = stats.get("action")
+    if not isinstance(action_stats, dict):
+        raise ValueError("Spatial v2 dataset is missing action statistics")
+    mask_audit = stats.get("g1_spatial_v2_action_mask_statistics")
+    if not isinstance(mask_audit, dict) or mask_audit.get("mask_semantics") != (
+        "valid_rows_only_across_samples_and_horizon"
+    ):
+        raise ValueError(
+            "Spatial v2 action stats must exclude padded tails; "
+            "do not overwrite them with generic gr00t.data.stats"
+        )
+    if int(mask_audit.get("valid_row_count", 0)) <= 0:
+        raise ValueError("Spatial v2 masked action stats have no valid rows")
+    for key in ("min", "max", "mean", "std", "q01", "q99"):
+        value = action_stats.get(key)
+        if not isinstance(value, list) or len(value) != 62:
+            raise ValueError(f"Spatial v2 action stats {key!r} must have width 62")
+    _validate_query_anchored_timeline(dataset)
+    if previous_chunk_conditioning:
+        parquet = next(iter(sorted((dataset / "data").glob("chunk-*/episode_*.parquet"))))
+        sample = pd.read_parquet(parquet, columns=list(PREVIOUS_KEYS))
+        for _, row in sample.iterrows():
+            previous = _dense_array(row[PREVIOUS_KEYS[0]], dtype=np.float32)
+            mask = _dense_array(row[PREVIOUS_KEYS[1]], dtype=bool).reshape(-1)
+            available = bool(np.asarray(row[PREVIOUS_KEYS[2]]).reshape(-1)[0])
+            if previous.shape != (ACTION_HORIZON, 62) or mask.shape != (ACTION_HORIZON,):
+                raise ValueError(f"invalid previous-chunk tensors in {parquet}")
+            if mask[ACTION_HORIZON - 20 :].any() or available != bool(mask.any()):
+                raise ValueError(f"invalid previous-chunk mask/availability in {parquet}")
+    return manifest
+
+
+def validate_base_model(path: Path) -> None:
+    config_path = path.expanduser() / "config.json"
+    if not config_path.is_file():
+        return
+    config = _read_json(config_path)
+    is_v2 = bool(config.get("use_g1_spatial_receding_v2_head", False))
+    is_legacy = bool(config.get("use_g1_spatial_ref_head", False)) and not is_v2
+    if is_legacy:
+        raise ValueError(
+            f"{path} is a legacy Spatial v1 checkpoint; use native GR00T-N1.7 or an explicit v2 checkpoint"
+        )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset-path", required=True, type=Path)
+    parser.add_argument("--base-model-path", type=Path)
+    parser.add_argument(
+        "--previous-chunk-conditioning",
+        action="store_true",
+        default=os.environ.get("G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING", "0")
+        .strip()
+        .lower()
+        in {"1", "true", "yes", "on"},
+    )
+    args = parser.parse_args()
+    manifest = validate_dataset(
+        args.dataset_path,
+        previous_chunk_conditioning=args.previous_chunk_conditioning,
+    )
+    if args.base_model_path is not None:
+        validate_base_model(args.base_model_path)
+    print(json.dumps(manifest, ensure_ascii=False, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

@@ -15,6 +15,7 @@
 
 import json
 import logging
+import os
 from pathlib import Path
 
 import numpy as np
@@ -124,17 +125,23 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                     "action_head.action_decoder.",
                     "action_head.action_decoder.decoders.",
                     "action_head.g1_spatial_conditioner.",
+                    "action_head.g1_spatial_previous_chunk_segment_embedding",
                     "action_head.g1_spatial_trigger_classifier.",
                 )
                 expected_unexpected_prefixes = (
                     "action_head.action_decoder.layer1.",
                     "action_head.action_decoder.layer2.",
+                    # Retired request-level and horizon classification heads.
+                    # Trigger is now part of the 15-step diffusion trajectory.
+                    "action_head.g1_spatial_trigger_classifier.",
+                    "action_head.action_decoder.gripper_head.",
                 )
                 expected_mismatched_prefixes = (
                     "action_head.state_encoder.",
                     "action_head.action_encoder.W1.",
                     "action_head.action_decoder.",
                     "action_head.g1_spatial_conditioner.",
+                    "action_head.g1_spatial_previous_chunk_segment_embedding",
                     "action_head.g1_spatial_trigger_classifier.",
                 )
 
@@ -189,17 +196,21 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 ):
                     model.action_head.g1_spatial_conditioner.reset_parameters()
                     logging.info("Initialized missing G1 spatial conditioner parameters")
-                if any(
-                    name.startswith("action_head.action_decoder.") for name in missing_names
-                ):
+                missing_other_decoder = [
+                    name
+                    for name in missing_names
+                    if name.startswith("action_head.action_decoder.")
+                    and not name.startswith("action_head.action_decoder.extra_head.")
+                ]
+                if missing_other_decoder:
                     model.action_head.action_decoder.reset_parameters()
                     logging.info("Initialized missing G1 spatial decoder parameters")
-                if any(
-                    name.startswith("action_head.g1_spatial_trigger_classifier.")
+                elif any(
+                    name.startswith("action_head.action_decoder.extra_head.")
                     for name in missing_names + mismatched_names
                 ):
-                    model.action_head.g1_spatial_trigger_classifier.reset_parameters()
-                    logging.info("Initialized missing G1 spatial trigger classifier parameters")
+                    model.action_head.action_decoder.reset_extra_head_parameters()
+                    logging.info("Initialized upgraded G1 wrist/hand-joint flow decoder")
                 if any(
                     name.startswith("action_head.action_encoder.W1.")
                     for name in mismatched_names
@@ -231,6 +242,22 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 transformers_loading_kwargs=self.transformers_loading_kwargs,
             )
 
+        if os.environ.get("G1_ACTION_HEAD_ONLY") == "1":
+            unexpected = [
+                name
+                for name, parameter in model.named_parameters()
+                if parameter.requires_grad and not name.startswith("action_head.")
+            ]
+            if unexpected:
+                raise RuntimeError(
+                    "GR00T action-head-only comparison found trainable non-action parameters: "
+                    f"{unexpected[:20]}"
+                )
+            trainable = [name for name, parameter in model.named_parameters() if parameter.requires_grad]
+            if not trainable:
+                raise RuntimeError("GR00T action-head-only comparison selected no trainable parameters")
+            logging.info("GR00T action-head-only audit passed with %d tensors", len(trainable))
+
         logging.debug(f"Model Config: {model.config}")
         with run_or_wait_on_rank0(label="final_model_config.json write") as is_rank0:
             if is_rank0:
@@ -258,6 +285,15 @@ class Gr00tN1d7Pipeline(ModelPipeline):
     def _create_dataset(self, save_cfg_dir: Path):
         """Create appropriate dataset based on task and mode."""
         letter_box_transform = self.model_config.letter_box_transform
+        # The action head already performs per-sample state dropout. Applying
+        # the same probability again in the processor compounds it (for p=.2,
+        # only 64% of samples retain state in both places) and makes paired
+        # queries disagree before the consistency objective is evaluated.
+        processor_state_dropout_prob = (
+            0.0
+            if bool(getattr(self.model_config, "use_g1_spatial_ref_head", False))
+            else self.model_config.state_dropout_prob
+        )
         logging.info("N1.7 letter_box_transform=%s", letter_box_transform)
         if self.config.training.start_from_checkpoint is not None:
             processor = AutoProcessor.from_pretrained(
@@ -287,7 +323,12 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 use_relative_action=self.model_config.use_relative_action,
                 # State augmentation overrides
                 exclude_state=self.model_config.exclude_state,
-                state_dropout_prob=self.model_config.state_dropout_prob,
+                state_dropout_prob=processor_state_dropout_prob,
+                temporal_image_dropout_probs=(
+                    self.model_config.g1_spatial_temporal_image_dropout_probs
+                    if bool(getattr(self.model_config, "use_g1_spatial_ref_head", False))
+                    else None
+                ),
                 use_mean_std=self.model_config.use_mean_std,
                 **self.transformers_loading_kwargs,
             )
@@ -316,7 +357,12 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 use_relative_action=self.model_config.use_relative_action,
                 # State augmentation
                 exclude_state=self.model_config.exclude_state,
-                state_dropout_prob=self.model_config.state_dropout_prob,
+                state_dropout_prob=processor_state_dropout_prob,
+                temporal_image_dropout_probs=(
+                    self.model_config.g1_spatial_temporal_image_dropout_probs
+                    if bool(getattr(self.model_config, "use_g1_spatial_ref_head", False))
+                    else None
+                ),
                 use_mean_std=self.model_config.use_mean_std,
                 transformers_loading_kwargs=self.transformers_loading_kwargs,
             )

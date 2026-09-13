@@ -131,6 +131,12 @@ class FinetuneConfig:
     learning_rate: float = 1e-4
     """Initial learning rate for optimizer."""
 
+    lr_scheduler_type: str = "cosine"
+    """Learning-rate scheduler passed to Hugging Face TrainingArguments."""
+
+    lr_scheduler_min_lr: float | None = None
+    """Optional non-zero floor for schedulers that accept ``min_lr``."""
+
     gradient_accumulation_steps: int = 1
     """Forward passes per optimizer step. Multiplies ``global_batch_size`` to
     produce the post-accumulation per-optimizer-step batch."""
@@ -152,6 +158,9 @@ class FinetuneConfig:
 
     num_gpus: int = 1
     """Number of GPUs available for distributed or single-node training."""
+
+    use_ddp: bool = False
+    """Use PyTorch DistributedDataParallel instead of DeepSpeed for multi-GPU training."""
 
     use_wandb: bool = False
     """

@@ -8,13 +8,14 @@ from typing import Any
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from gr00t.model.modules.embodiment_conditioned_mlp import CategorySpecificMLP
 
 
 DEFAULT_G1_SPATIAL_ACTION_GROUP_ORDER = (
-    "future_local_key_pos",
-    "future_local_key_rot",
+    "future_heading_xy_world_z_key_pos",
+    "future_heading_key_rot",
     "extra_control_target",
 )
 
@@ -113,6 +114,16 @@ def action_group_slices(groups: OrderedDict[str, int]) -> OrderedDict[str, slice
     return slices
 
 
+def rectified_flow_endpoint(
+    noisy_trajectory: torch.Tensor,
+    predicted_velocity: torch.Tensor,
+    time: torch.Tensor,
+) -> torch.Tensor:
+    """Reconstruct x_1 from x_t and a rectified-flow velocity estimate."""
+
+    return noisy_trajectory + (1.0 - time) * predicted_velocity
+
+
 def normalize_quat_xyzw(quat: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Project raw quaternion logits to the unit 3-sphere in xyzw order."""
 
@@ -147,7 +158,7 @@ def project_quat_group_in_action(
     action: torch.Tensor,
     groups: OrderedDict[str, int],
     *,
-    quat_group: str = "future_local_key_rot",
+    quat_group: str = "future_heading_key_rot",
     quat_width: int = 4,
 ) -> torch.Tensor:
     """Project quaternion action slots to valid unit quaternions.
@@ -182,7 +193,7 @@ def g1_spatial_physics_losses(
     groups: OrderedDict[str, int],
     action_mask: torch.Tensor,
     *,
-    quat_group: str = "future_local_key_rot",
+    quat_group: str = "future_heading_key_rot",
     quat_width: int = 4,
 ) -> dict[str, torch.Tensor]:
     """Compute lightweight SO(3) and temporal regularizers on predicted actions."""
@@ -220,13 +231,13 @@ def g1_spatial_physics_losses(
 
     smooth_parts = []
     smooth_masks = []
-    for name in ("future_local_key_pos", "extra_control_target"):
+    for name in ("future_heading_xy_world_z_key_pos", "extra_control_target"):
         if name not in slices:
             continue
         values = action_estimate[..., slices[name]]
         masks = valid[..., slices[name]]
-        # The final two values are binary open/close triggers. Do not smooth
-        # an intentional discrete gripper command through intermediate values.
+        # The final fourteen values are contact-sensitive hand joint targets.
+        # Do not smooth a rapid physical close through intermediate values.
         if name == "extra_control_target":
             values = values[..., :6]
             masks = masks[..., :6]
@@ -244,7 +255,7 @@ def g1_spatial_physics_losses(
     return losses
 
 
-def g1_spatial_global_keypoint_losses(
+def g1_spatial_keypoint_position_losses(
     normalized_action_estimate: torch.Tensor,
     physical_action_target: torch.Tensor,
     action_offset: torch.Tensor,
@@ -252,17 +263,18 @@ def g1_spatial_global_keypoint_losses(
     groups: OrderedDict[str, int],
     action_mask: torch.Tensor,
 ) -> dict[str, torch.Tensor]:
-    """Measure physical errors for predicted local keypoint positions.
+    """Measure physical errors for predicted heading-XY/world-Z positions.
 
-    ``future_local_key_pos`` is a position in the fixed request-root heading
-    frame, i.e. the world trajectory used by the low-level tracker after its
-    request-frame origin has been removed. The current-body-relative
+    ``future_heading_xy_world_z_key_pos`` uses request-root-relative heading
+    XY and absolute world Z. It is the fixed world trajectory used by the
+    low-level tracker after its planar request-frame origin has been removed.
+    The current-pelvis-base-relative
     ``future_dif_local_key_pos`` value is derived from this trajectory and the
     live keypoint pose by the recorder/deployment chain, so it is intentionally
     not an independent model loss.
     """
 
-    group_name = "future_local_key_pos"
+    group_name = "future_heading_xy_world_z_key_pos"
     if group_name not in groups:
         return {}
 
@@ -293,7 +305,7 @@ def g1_spatial_global_keypoint_losses(
         *normalized_action_estimate.shape[:-1], width // 3, 3
     ).to(dtype=predicted.dtype)
     point_mask = (coordinate_mask.mean(dim=-1) > 0).to(dtype=predicted.dtype)
-    losses["global_keypoint_mse"] = (
+    losses["keypoint_position_mse"] = (
         (predicted - target).square().sum(dim=-1) * point_mask
     ).sum() / (
         point_mask.sum() + 1e-6
@@ -312,7 +324,7 @@ def g1_spatial_global_keypoint_losses(
         diagonal=1,
     ).view(1, 1, keypoint_count, keypoint_count)
     pair_mask = pair_mask * upper_triangle
-    losses["global_keypoint_pair_mse"] = (
+    losses["keypoint_pair_mse"] = (
         (pair_predicted - pair_target).square().sum(dim=-1) * pair_mask
     ).sum() / (pair_mask.sum() + 1e-6)
     return losses
@@ -326,7 +338,7 @@ def g1_spatial_rotation_geodesic_loss(
     groups: OrderedDict[str, int],
     action_mask: torch.Tensor,
     *,
-    quat_group: str = "future_local_key_rot",
+    quat_group: str = "future_heading_key_rot",
     quat_width: int = 4,
 ) -> torch.Tensor:
     """Supervise physical local-keypoint rotations by stable SO(3) distance."""
@@ -426,6 +438,358 @@ def so3_integrate_quat_xyzw(quat: torch.Tensor, omega: torch.Tensor) -> torch.Te
     return normalize_quat_xyzw(_quat_multiply_xyzw(quat, so3_exp_quat_xyzw(omega)))
 
 
+def _heading_xy_world_z_to_world(
+    positions: torch.Tensor,
+    anchor_xy_yaw: torch.Tensor,
+) -> torch.Tensor:
+    """Invert the request heading-frame position representation."""
+
+    yaw = anchor_xy_yaw[:, 2].view(-1, 1, 1)
+    cosine = torch.cos(yaw)
+    sine = torch.sin(yaw)
+    x_local = positions[..., 0]
+    y_local = positions[..., 1]
+    world = positions.clone()
+    world[..., 0] = (
+        cosine * x_local - sine * y_local + anchor_xy_yaw[:, 0].view(-1, 1, 1)
+    )
+    world[..., 1] = (
+        sine * x_local + cosine * y_local + anchor_xy_yaw[:, 1].view(-1, 1, 1)
+    )
+    # Z is already an absolute world coordinate in the G1 action ABI.
+    return world
+
+
+def _heading_rotation_to_world(
+    rotations: torch.Tensor,
+    anchor_xy_yaw: torch.Tensor,
+) -> torch.Tensor:
+    yaw = anchor_xy_yaw[:, 2].view(-1, 1, 1)
+    heading = torch.zeros(
+        (*yaw.shape, 4), device=rotations.device, dtype=rotations.dtype
+    )
+    heading[..., 2] = torch.sin(0.5 * yaw)
+    heading[..., 3] = torch.cos(0.5 * yaw)
+    return normalize_quat_xyzw(_quat_multiply_xyzw(heading, rotations))
+
+
+def _linear_time_gather(values: torch.Tensor, sample_indices: torch.Tensor) -> torch.Tensor:
+    """Linearly sample [B,H,...] values at fractional per-batch indices."""
+
+    horizon = int(values.shape[1])
+    left = sample_indices.floor().long().clamp(0, horizon - 1)
+    right = (left + 1).clamp(0, horizon - 1)
+    tail_shape = values.shape[2:]
+    gather_shape = (*left.shape, *tail_shape)
+    left_index = left.view(*left.shape, *([1] * len(tail_shape))).expand(gather_shape)
+    right_index = right.view(*right.shape, *([1] * len(tail_shape))).expand(gather_shape)
+    left_value = torch.gather(values, 1, left_index)
+    right_value = torch.gather(values, 1, right_index)
+    alpha = (sample_indices - left.to(sample_indices.dtype)).view(
+        *sample_indices.shape, *([1] * len(tail_shape))
+    )
+    return torch.lerp(left_value, right_value, alpha)
+
+
+def _so3_time_gather(rotations: torch.Tensor, sample_indices: torch.Tensor) -> torch.Tensor:
+    """Geodesically sample [B,H,K,4] rotations at fractional indices."""
+
+    horizon = int(rotations.shape[1])
+    left = sample_indices.floor().long().clamp(0, horizon - 1)
+    right = (left + 1).clamp(0, horizon - 1)
+    index_shape = (*left.shape, rotations.shape[2], rotations.shape[3])
+    left_index = left[:, :, None, None].expand(index_shape)
+    right_index = right[:, :, None, None].expand(index_shape)
+    left_rotation = torch.gather(rotations, 1, left_index)
+    right_rotation = torch.gather(rotations, 1, right_index)
+    alpha = (sample_indices - left.to(sample_indices.dtype))[:, :, None, None]
+    tangent = so3_relative_log_xyzw(left_rotation, right_rotation)
+    return so3_integrate_quat_xyzw(left_rotation, alpha * tangent)
+
+
+def g1_spatial_async_overlap_consistency_losses(
+    normalized_action_estimate: torch.Tensor,
+    action_offset: torch.Tensor,
+    action_scale: torch.Tensor,
+    groups: OrderedDict[str, int],
+    action_mask: torch.Tensor,
+    query_anchor_xy_yaw: torch.Tensor,
+    trajectory_origin_time_s: torch.Tensor,
+    pair_count: int,
+    *,
+    reference_step_s: float = 0.1,
+    position_tolerance_m: float = 0.01,
+    rotation_tolerance_rad: float = 0.0349065850,
+    wrist_tolerance_rad: float = 0.03,
+    hand_joint_tolerance_rad: float = 0.10,
+    decay_s: float = 0.5,
+) -> dict[str, torch.Tensor]:
+    """Match adjacent asynchronous chunks over their world-frame overlap.
+
+    The first ``pair_count`` rows are query i and the second half query i+1.
+    Each action chunk is decoded with its own loss-only root XY/yaw anchor.
+    The older chunk is sampled at ``delta_t + k * reference_step_s`` and
+    compared with row k of the newer chunk. Rotation interpolation follows the
+    SO(3) geodesic. The tolerance arguments are robust Huber scales derived
+    from the p95 overlap stability of same-stage data; they are deliberately
+    independent of the looser 3 cm / 5 degree open-loop acceptance limits.
+    No timing or anchor value is fed through the VLA backbone.
+    """
+
+    if pair_count <= 0:
+        raise ValueError(f"pair_count must be positive, got {pair_count}")
+    if normalized_action_estimate.shape[0] != 2 * pair_count:
+        raise ValueError(
+            "Paired consistency expects [current_batch, following_batch], got "
+            f"batch={normalized_action_estimate.shape[0]}, pair_count={pair_count}"
+        )
+    if reference_step_s <= 0.0:
+        raise ValueError(f"reference_step_s must be positive, got {reference_step_s}")
+    if (
+        position_tolerance_m <= 0.0
+        or rotation_tolerance_rad <= 0.0
+        or wrist_tolerance_rad <= 0.0
+        or hand_joint_tolerance_rad <= 0.0
+    ):
+        raise ValueError("Consistency tolerances must be positive")
+
+    device = normalized_action_estimate.device
+    work_dtype = torch.float32
+    estimate = normalized_action_estimate.float()
+    offset = action_offset.to(device=device, dtype=work_dtype).view(
+        -1, 1, normalized_action_estimate.shape[-1]
+    )
+    scale = action_scale.to(device=device, dtype=work_dtype).view(
+        -1, 1, normalized_action_estimate.shape[-1]
+    )
+    physical = estimate * scale + offset
+    mask = action_mask.to(device=device, dtype=work_dtype)
+    anchor = query_anchor_xy_yaw.to(device=device, dtype=work_dtype).reshape(-1, 3)
+    origin_time = trajectory_origin_time_s.to(
+        device=device, dtype=work_dtype
+    ).reshape(-1)
+    slices = action_group_slices(groups)
+
+    current_origin = origin_time[:pair_count]
+    following_origin = origin_time[pair_count:]
+    delta_s = following_origin - current_origin
+    if torch.any(delta_s <= 0.0):
+        raise ValueError(
+            "Following G1 trajectory-origin times must be strictly later than current times; "
+            f"received min delta {float(delta_s.min().item()):.6f}s"
+        )
+
+    horizon = int(normalized_action_estimate.shape[1])
+    following_indices = torch.arange(horizon, device=device, dtype=work_dtype)
+    delta_steps = delta_s / float(reference_step_s)
+    # Query times are stored as float32 metadata.  A grid-aligned 0.4 s
+    # interval can consequently decode as 20.00000x ticks and incorrectly
+    # discard the final overlap row (70/20 should have exactly 50 rows).
+    # Preserve genuinely asynchronous fractional offsets, but snap values
+    # that are numerically indistinguishable from an integer control tick.
+    rounded_delta_steps = delta_steps.round()
+    delta_steps = torch.where(
+        (delta_steps - rounded_delta_steps).abs() <= 1e-3,
+        rounded_delta_steps,
+        delta_steps,
+    )
+    current_sample_indices = delta_steps[:, None] + following_indices[None, :]
+    valid_time = current_sample_indices <= float(horizon - 1) + 1e-6
+    left_index = current_sample_indices.floor().long().clamp(0, horizon - 1)
+    right_index = (left_index + 1).clamp(0, horizon - 1)
+    decay = max(float(decay_s), 1e-6)
+    horizon_weight = torch.exp(
+        -following_indices * float(reference_step_s) / decay
+    ).view(1, horizon)
+
+    losses: dict[str, torch.Tensor] = {
+        "delta_s_mean": delta_s.mean(),
+        "overlap_steps_mean": valid_time.float().sum(dim=1).mean(),
+    }
+
+    position_name = "future_heading_xy_world_z_key_pos"
+    if position_name in groups:
+        position_slice = slices[position_name]
+        width = int(groups[position_name])
+        if width % 3 != 0:
+            raise ValueError(f"{position_name} must contain xyz keypoints")
+        positions = physical[..., position_slice].reshape(
+            2 * pair_count, horizon, width // 3, 3
+        )
+        positions = _heading_xy_world_z_to_world(positions, anchor)
+        current_position = _linear_time_gather(
+            positions[:pair_count], current_sample_indices
+        )
+        following_position = positions[pair_count:]
+
+        position_mask = mask[..., position_slice].reshape(
+            2 * pair_count, horizon, width // 3, 3
+        ).mean(dim=-1)
+        current_position_mask = position_mask[:pair_count]
+        left_mask = torch.gather(current_position_mask, 1, left_index[:, :, None].expand(
+            pair_count, horizon, width // 3
+        ))
+        right_mask = torch.gather(current_position_mask, 1, right_index[:, :, None].expand(
+            pair_count, horizon, width // 3
+        ))
+        position_valid = (
+            valid_time[:, :, None].float()
+            * left_mask
+            * right_mask
+            * position_mask[pair_count:]
+            * horizon_weight[:, :, None]
+        )
+        position_error_m = (current_position - following_position).norm(dim=-1)
+        position_normalized_huber = F.smooth_l1_loss(
+            position_error_m / float(position_tolerance_m),
+            torch.zeros_like(position_error_m),
+            reduction="none",
+        )
+        losses["position_normalized_huber"] = (
+            position_normalized_huber * position_valid
+        ).sum() / (position_valid.sum() + 1e-6)
+        losses["position_rmse_m"] = torch.sqrt(
+            (position_error_m.square() * position_valid).sum()
+            / (position_valid.sum() + 1e-6)
+        )
+
+    rotation_name = "future_heading_key_rot"
+    if rotation_name in groups:
+        rotation_slice = slices[rotation_name]
+        width = int(groups[rotation_name])
+        if width % 4 != 0:
+            raise ValueError(f"{rotation_name} must contain xyzw quaternions")
+        rotations = normalize_quat_xyzw(
+            estimate[..., rotation_slice].reshape(2 * pair_count, horizon, width // 4, 4)
+        )
+        rotations = _heading_rotation_to_world(rotations, anchor)
+        current_rotation = _so3_time_gather(
+            rotations[:pair_count], current_sample_indices
+        )
+        following_rotation = rotations[pair_count:]
+
+        rotation_mask = mask[..., rotation_slice].reshape(
+            2 * pair_count, horizon, width // 4, 4
+        ).mean(dim=-1)
+        current_rotation_mask = rotation_mask[:pair_count]
+        left_mask = torch.gather(current_rotation_mask, 1, left_index[:, :, None].expand(
+            pair_count, horizon, width // 4
+        ))
+        right_mask = torch.gather(current_rotation_mask, 1, right_index[:, :, None].expand(
+            pair_count, horizon, width // 4
+        ))
+        rotation_valid = (
+            valid_time[:, :, None].float()
+            * left_mask
+            * right_mask
+            * rotation_mask[pair_count:]
+            * horizon_weight[:, :, None]
+        )
+        rotation_error_rad = so3_relative_log_xyzw(
+            current_rotation, following_rotation
+        ).norm(dim=-1)
+        rotation_normalized_huber = F.smooth_l1_loss(
+            rotation_error_rad / float(rotation_tolerance_rad),
+            torch.zeros_like(rotation_error_rad),
+            reduction="none",
+        )
+        losses["rotation_normalized_huber"] = (
+            rotation_normalized_huber * rotation_valid
+        ).sum() / (rotation_valid.sum() + 1e-6)
+        losses["rotation_mean_deg"] = (
+            rotation_error_rad * rotation_valid
+        ).sum() / (rotation_valid.sum() + 1e-6) * (180.0 / torch.pi)
+
+    # Wrist and absolute hand joints are part of the same noised action trajectory
+    # as body references. Deployment samples both on the absolute request clock,
+    # so adjacent asynchronous predictions must agree on that clock too.
+    control_name = "extra_control_target"
+    if control_name in groups and int(groups[control_name]) >= 6:
+        control_slice = slices[control_name]
+        wrist_slice = slice(control_slice.start, control_slice.start + 6)
+        wrists = physical[..., wrist_slice]
+        current_wrist = _linear_time_gather(
+            wrists[:pair_count], current_sample_indices
+        )
+        following_wrist = wrists[pair_count:]
+        wrist_mask = mask[..., wrist_slice]
+        current_wrist_mask = wrist_mask[:pair_count]
+        wrist_width = int(wrist_slice.stop - wrist_slice.start)
+        left_wrist_mask = torch.gather(
+            current_wrist_mask,
+            1,
+            left_index[:, :, None].expand(pair_count, horizon, wrist_width),
+        )
+        right_wrist_mask = torch.gather(
+            current_wrist_mask,
+            1,
+            right_index[:, :, None].expand(pair_count, horizon, wrist_width),
+        )
+        wrist_valid = (
+            valid_time[:, :, None].float()
+            * left_wrist_mask
+            * right_wrist_mask
+            * wrist_mask[pair_count:]
+            * horizon_weight[:, :, None]
+        )
+        wrist_error = current_wrist - following_wrist
+        wrist_normalized_huber = F.smooth_l1_loss(
+            wrist_error / float(wrist_tolerance_rad),
+            torch.zeros_like(wrist_error),
+            reduction="none",
+        )
+        losses["wrist_normalized_huber"] = (
+            wrist_normalized_huber * wrist_valid
+        ).sum() / (wrist_valid.sum() + 1e-6)
+        losses["wrist_mae_rad"] = (
+            wrist_error.abs() * wrist_valid
+        ).sum() / (wrist_valid.sum() + 1e-6)
+
+    if control_name in groups and int(groups[control_name]) > 6:
+        control_slice = slices[control_name]
+        hand_slice = slice(control_slice.start + 6, control_slice.stop)
+        hand_joints = physical[..., hand_slice]
+        current_hand = _linear_time_gather(
+            hand_joints[:pair_count], current_sample_indices
+        )
+        following_hand = hand_joints[pair_count:]
+
+        hand_mask = mask[..., hand_slice]
+        current_hand_mask = hand_mask[:pair_count]
+        hand_width = int(hand_slice.stop - hand_slice.start)
+        left_mask = torch.gather(
+            current_hand_mask,
+            1,
+            left_index[:, :, None].expand(pair_count, horizon, hand_width),
+        )
+        right_mask = torch.gather(
+            current_hand_mask,
+            1,
+            right_index[:, :, None].expand(pair_count, horizon, hand_width),
+        )
+        hand_valid = (
+            valid_time[:, :, None].float()
+            * left_mask
+            * right_mask
+            * hand_mask[pair_count:]
+            * horizon_weight[:, :, None]
+        )
+        hand_error = current_hand - following_hand
+        hand_normalized_huber = F.smooth_l1_loss(
+            hand_error / float(hand_joint_tolerance_rad),
+            torch.zeros_like(hand_error),
+            reduction="none",
+        )
+        losses["hand_joint_normalized_huber"] = (
+            hand_normalized_huber * hand_valid
+        ).sum() / (hand_valid.sum() + 1e-6)
+        losses["hand_joint_mae_rad"] = (
+            hand_error.abs() * hand_valid
+        ).sum() / (hand_valid.sum() + 1e-6)
+
+    return losses
+
+
 def g1_spatial_rotation_losses(
     normalized_action_estimate: torch.Tensor,
     physical_action_target: torch.Tensor,
@@ -434,12 +798,12 @@ def g1_spatial_rotation_losses(
     groups: OrderedDict[str, int],
     action_mask: torch.Tensor,
     *,
-    quat_group: str = "future_local_key_rot",
+    quat_group: str = "future_heading_key_rot",
     quat_width: int = 4,
 ) -> dict[str, torch.Tensor]:
     """Absolute/relative SO(3) losses plus a quaternion gauge stabilizer.
 
-    ``future_local_key_rot`` is an identity-embedded modality, so its model
+    ``future_heading_key_rot`` is an identity-embedded modality, so its model
     action slice is already a physical xyzw quaternion.  ``action_offset`` and
     ``action_scale`` remain in the signature for compatibility with the other
     physical action losses but must not be applied to this group.
@@ -510,25 +874,50 @@ def g1_spatial_extra_control_losses(
     """Supervise wrist and hand control targets in physical joint space.
 
     ``extra_control_target`` contains six wrist targets in radians followed by
-    the left/right binary gripper-close triggers. It intentionally does not
-    expose individual hand joints: the runtime maps each trigger to the same
-    open/closed hand templates used during collection.
+    the seven absolute commanded joints for each hand. This matches the native
+    GR00T+SONIC hand action semantics; the runtime does not threshold or expand
+    a closure trigger.
     """
 
     if control_group not in groups:
         return {}
     group_slice = action_group_slices(groups)[control_group]
+    # Decode physical joint targets in fp32.  Several wrist channels are almost
+    # constant in narrow task distributions (their scale can be ~1e-10); doing
+    # the multiply/square under bf16 autocast can turn an otherwise finite
+    # diagnostic into inf/NaN on the first batch.
+    estimate_fp32 = normalized_action_estimate.float()
     action_offset = action_offset.to(
-        device=normalized_action_estimate.device, dtype=normalized_action_estimate.dtype
+        device=normalized_action_estimate.device, dtype=torch.float32
     ).view(-1, 1, normalized_action_estimate.shape[-1])
     action_scale = action_scale.to(
-        device=normalized_action_estimate.device, dtype=normalized_action_estimate.dtype
+        device=normalized_action_estimate.device, dtype=torch.float32
     ).view(-1, 1, normalized_action_estimate.shape[-1])
-    predicted = (normalized_action_estimate * action_scale + action_offset)[..., group_slice]
+    predicted = (estimate_fp32 * action_scale + action_offset)[..., group_slice]
     target = physical_action_target.to(
-        device=normalized_action_estimate.device, dtype=normalized_action_estimate.dtype
+        device=normalized_action_estimate.device, dtype=torch.float32
     )[..., group_slice]
     mask = action_mask[..., group_slice].to(dtype=predicted.dtype)
+
+    # Fail at the source tensor so a normalization or decoder failure cannot be
+    # mistaken for a bad scalar loss reduction.
+    finite_inputs = {
+        "normalized_estimate": estimate_fp32[..., group_slice],
+        "offset": action_offset[..., group_slice],
+        "scale": action_scale[..., group_slice],
+        "predicted_physical": predicted,
+        "target_physical": target,
+        "mask": mask,
+    }
+    for name, value in finite_inputs.items():
+        invalid = ~torch.isfinite(value)
+        if torch.any(invalid):
+            indices = torch.nonzero(invalid, as_tuple=False)[:8].detach().cpu().tolist()
+            raise FloatingPointError(
+                f"Non-finite extra-control {name}: invalid={int(invalid.sum().item())}/"
+                f"{value.numel()}, shape={tuple(value.shape)}, indices={indices}"
+            )
+
     def masked_errors(
         predicted_values: torch.Tensor,
         target_values: torch.Tensor,
@@ -553,11 +942,11 @@ def g1_spatial_extra_control_losses(
         terms["wrist_mse_rad2"] = wrist_mse
         terms["wrist_mae_rad"] = wrist_mae
     if split < predicted.shape[-1]:
-        trigger_mse, trigger_mae = masked_errors(
+        hand_mse, hand_mae = masked_errors(
             predicted[..., split:], target[..., split:], mask[..., split:]
         )
-        terms["gripper_trigger_mse"] = trigger_mse
-        terms["gripper_trigger_mae"] = trigger_mae
+        terms["hand_joint_mse_rad2"] = hand_mse
+        terms["hand_joint_mae_rad"] = hand_mae
     return terms
 
 
@@ -697,9 +1086,9 @@ class G1SpatialActionDecoder(nn.Module):
             num_categories=num_categories,
             input_dim=self.hidden_dim,
             hidden_dim=self.hidden_dim,
-            # The two binary gripper triggers are predicted by the independent
-            # vision-language-state classifier, not transported through flow.
-            output_dim=min(6, self.action_groups.get("extra_control_target", 0)),
+            # Six wrist and fourteen hand-joint targets are Euclidean flow
+            # variables on the same physical timeline.
+            output_dim=self.action_groups.get("extra_control_target", 0),
         )
         self.fallback_decoders = nn.ModuleDict(
             {
@@ -712,8 +1101,8 @@ class G1SpatialActionDecoder(nn.Module):
                 for name, width in self.action_groups.items()
                 if name
                 not in {
-                    "future_local_key_pos",
-                    "future_local_key_rot",
+                    "future_heading_xy_world_z_key_pos",
+                    "future_heading_key_rot",
                     "extra_control_target",
                 }
             }
@@ -723,12 +1112,17 @@ class G1SpatialActionDecoder(nn.Module):
         nn.init.normal_(self.keypoint_embedding, mean=0.0, std=0.02)
         _reset_module_tree(self)
 
+    def reset_extra_head_parameters(self) -> None:
+        """Initialize the 20-D wrist/hand flow decoder after an ABI upgrade."""
+
+        _reset_module_tree(self.extra_head)
+
     def _infer_keypoint_count(self) -> int:
         counts = []
-        if self.action_groups.get("future_local_key_pos", 0) > 0:
-            counts.append(self.action_groups["future_local_key_pos"] // 3)
-        if self.action_groups.get("future_local_key_rot", 0) > 0:
-            counts.append(self.action_groups["future_local_key_rot"] // 4)
+        if self.action_groups.get("future_heading_xy_world_z_key_pos", 0) > 0:
+            counts.append(self.action_groups["future_heading_xy_world_z_key_pos"] // 3)
+        if self.action_groups.get("future_heading_key_rot", 0) > 0:
+            counts.append(self.action_groups["future_heading_key_rot"] // 4)
         counts = [int(count) for count in counts if count > 0]
         if not counts:
             return 1
@@ -740,7 +1134,11 @@ class G1SpatialActionDecoder(nn.Module):
     def action_dim(self) -> int:
         return sum(self.action_groups.values())
 
-    def forward(self, x: torch.Tensor, cat_ids: torch.Tensor) -> dict[str, torch.Tensor]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        cat_ids: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
         B, T, _ = x.shape
         global_tokens = self.global_norm(self.input_projection(x))
         keypoint_tokens = global_tokens.unsqueeze(2) + self.keypoint_embedding.to(
@@ -771,13 +1169,13 @@ class G1SpatialActionDecoder(nn.Module):
 
         outputs: dict[str, torch.Tensor] = {}
         for name, width in self.action_groups.items():
-            if name == "future_local_key_pos":
+            if name == "future_heading_xy_world_z_key_pos":
                 value = self.pos_head(flat_keypoints, cat_ids).reshape(
                     B,
                     T,
                     self.keypoint_count * 3,
                 )
-            elif name == "future_local_key_rot":
+            elif name == "future_heading_key_rot":
                 value = self.rot_head(flat_keypoints, cat_ids).reshape(
                     B,
                     T,
@@ -788,10 +1186,10 @@ class G1SpatialActionDecoder(nn.Module):
             else:
                 value = self.fallback_decoders[name](global_context, cat_ids)
             expected_width = width
-            if name == "future_local_key_rot":
+            if name == "future_heading_key_rot":
                 expected_width = self.keypoint_count * 3
             elif name == "extra_control_target":
-                expected_width = min(6, width)
+                expected_width = width
             if value.shape[-1] != expected_width:
                 raise ValueError(
                     f"Decoded group {name} has width {value.shape[-1]}, expected {expected_width}"
@@ -799,52 +1197,3 @@ class G1SpatialActionDecoder(nn.Module):
             outputs[name] = value
 
         return outputs
-
-
-class G1SpatialTriggerClassifier(nn.Module):
-    """Predict one left/right close command for the current VLA request."""
-
-    def __init__(
-        self,
-        *,
-        vl_dim: int,
-        state_dim: int,
-        hidden_dim: int,
-    ) -> None:
-        super().__init__()
-        self.vl_projection = nn.Sequential(
-            nn.LayerNorm(int(vl_dim)),
-            nn.Linear(int(vl_dim), int(hidden_dim)),
-            nn.SiLU(),
-        )
-        self.state_projection = nn.Sequential(
-            nn.LayerNorm(int(state_dim)),
-            nn.Linear(int(state_dim), int(hidden_dim)),
-            nn.SiLU(),
-        )
-        self.classifier = nn.Sequential(
-            nn.LayerNorm(2 * int(hidden_dim)),
-            nn.Linear(2 * int(hidden_dim), int(hidden_dim)),
-            nn.SiLU(),
-            nn.Linear(int(hidden_dim), 2),
-        )
-        self.reset_parameters()
-
-    def reset_parameters(self) -> None:
-        _reset_module_tree(self)
-
-    def forward(
-        self,
-        vl_tokens: torch.Tensor,
-        state_tokens: torch.Tensor,
-        vl_attention_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        vl = self.vl_projection(vl_tokens)
-        if vl_attention_mask is None:
-            vl_pooled = vl.mean(dim=1)
-        else:
-            mask = vl_attention_mask.to(device=vl.device, dtype=vl.dtype).unsqueeze(-1)
-            vl_pooled = (vl * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
-        state_pooled = self.state_projection(state_tokens).mean(dim=1)
-        fused = torch.cat((vl_pooled, state_pooled), dim=-1)
-        return self.classifier(fused)

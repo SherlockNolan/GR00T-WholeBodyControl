@@ -44,6 +44,7 @@ class TrainingConfig:
     # Optimization
     learning_rate: float = 1e-4
     lr_scheduler_type: str = "cosine"
+    lr_scheduler_min_lr: Optional[float] = None
     weight_decay: float = 1e-5
     warmup_ratio: float = 0.05
     warmup_steps: int = 0  # this will override warmup_ratio

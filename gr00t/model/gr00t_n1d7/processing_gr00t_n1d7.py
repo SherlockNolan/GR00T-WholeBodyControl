@@ -55,6 +55,19 @@ warnings.filterwarnings("ignore", category=DeprecationWarning, module="google.pr
 
 logger = logging.getLogger(__name__)
 
+
+def mean_std_physical_decode_params(
+    mean: np.ndarray, std: np.ndarray
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Affine decode matching mean/std normalization, including constants."""
+
+    mean_tensor = torch.from_numpy(np.asarray(mean))
+    std_tensor = torch.from_numpy(np.asarray(std))
+    nonconstant = std_tensor.abs() > 1e-8
+    offset = torch.where(nonconstant, mean_tensor, torch.zeros_like(mean_tensor))
+    scale = torch.where(nonconstant, std_tensor, torch.ones_like(std_tensor))
+    return offset, scale
+
 ### Projector-index assignments, declared as ``{projector_index: {tags}}``.
 #
 # This grouped form is the source of truth: a tag only shares a projector with
@@ -191,6 +204,23 @@ class Gr00tN1d7DataCollator:
         self.model_name = model_name
 
     def __call__(self, features: list[Dict[str, Any]]) -> BatchFeature:
+        pair_key = "g1_spatial_consistency_pair"
+        paired = [feature.get(pair_key) for feature in features]
+        if any(value is not None for value in paired):
+            if not all(value is not None and len(value) == 2 for value in paired):
+                raise ValueError("A batch cannot mix paired and unpaired consistency samples")
+            pair_count = len(paired)
+            # Keep current queries in the first half and following queries in
+            # the second half. The action head relies on this deterministic
+            # layout for overlap alignment. Each row intentionally receives
+            # independent diffusion noise, matching separate deployment calls.
+            flattened = [value[0] for value in paired] + [value[1] for value in paired]
+            collated = self(flattened)
+            collated["inputs"]["g1_spatial_consistency_pair_count"] = torch.tensor(
+                pair_count, dtype=torch.int64
+            )
+            return collated
+
         batch = {}
         keys = list(set().union(*(elem.keys() for elem in features)))
 
@@ -261,6 +291,10 @@ class Gr00tN1d7Processor(BaseProcessor):
         # State augmentation
         exclude_state: bool = False,
         state_dropout_prob: float = 0.0,
+        # Spatial temporal-image robustness.  Historical frames may be
+        # replaced by the next newer frame during training, simulating a
+        # missing/stale camera sample without ever dropping the current image.
+        temporal_image_dropout_probs: list[float] | None = None,
         # Normalization
         use_mean_std: bool = False,
         letter_box_transform: bool = False,
@@ -288,6 +322,13 @@ class Gr00tN1d7Processor(BaseProcessor):
         # State augmentation settings
         self.exclude_state = exclude_state
         self.state_dropout_prob = state_dropout_prob
+        self.temporal_image_dropout_probs = [
+            float(value) for value in (temporal_image_dropout_probs or [])
+        ]
+        if any(value < 0.0 or value >= 1.0 for value in self.temporal_image_dropout_probs):
+            raise ValueError("temporal image dropout probabilities must be in [0, 1)")
+        if self.temporal_image_dropout_probs and self.temporal_image_dropout_probs[-1] != 0.0:
+            raise ValueError("the current query image must never be dropped")
 
         self.letter_box_transform = letter_box_transform
 
@@ -348,6 +389,8 @@ class Gr00tN1d7Processor(BaseProcessor):
             model_type=model_type,
             transformers_loading_kwargs=transformers_loading_kwargs,
         )
+        self._paired_image_replay_active = False
+        self._paired_image_replay = None
         self.train()
 
     @property
@@ -425,10 +468,11 @@ class Gr00tN1d7Processor(BaseProcessor):
             out_dict[key] = action[..., :action_horizon, start_idx : start_idx + joint_dim]
             start_idx += joint_dim
 
-        # Use StateActionProcessor to unnormalize and convert to absolute
-        return self.state_action_processor.unapply_action(
+        # Use StateActionProcessor to unnormalize and convert to absolute.
+        result = self.state_action_processor.unapply_action(
             out_dict, embodiment_tag.value, state=state
         )
+        return result
 
     def unapply(
         self,
@@ -467,18 +511,6 @@ class Gr00tN1d7Processor(BaseProcessor):
         result = self.state_action_processor.unapply_action(
             out_dict, embodiment_tag.value, state=stripped_state
         )
-        # The G1 trigger classifier emits physical close probabilities directly
-        # rather than normalized flow coordinates. Preserve those two slots
-        # across the generic mean/std action postprocessor.
-        if (
-            "future_local_key_rot" in joint_groups
-            and "extra_control_target" in out_dict
-            and out_dict["extra_control_target"].shape[-1] >= 2
-        ):
-            extra = np.asarray(result["extra_control_target"]).copy()
-            classifier_probability = np.asarray(out_dict["extra_control_target"])[..., -2:]
-            extra[..., -2:] = classifier_probability
-            result["extra_control_target"] = extra
         return {f"action.{key}": value for key, value in result.items()}
 
     def process_observation(self, observation: dict[str, Any], embodiment_tag: EmbodimentTag):
@@ -567,9 +599,12 @@ class Gr00tN1d7Processor(BaseProcessor):
         )
         transformed_observation["embodiment_id"] = embodiment_id
 
-        # Action mask: shape (B, max_action_horizon), 1 in the valid horizon window
+        # Action mask: shape (B, max_action_horizon), 1 in the valid horizon
+        # window. Packed G1 rows deliberately use delta_indices=[0] while the
+        # action cell itself stores a complete [15, D] chunk, so resolve the
+        # explicit action_chunk_horizon instead of mistaking this for H=1.
         action_config = modality_config["action"]
-        action_horizon = len(action_config.delta_indices)
+        action_horizon = self._action_horizon_for_embodiment(embodiment_tag)
         assert action_horizon <= self.max_action_horizon, (
             f"Action horizon {action_horizon} (from delta_indices) exceeds"
             f" max_action_horizon {self.max_action_horizon}. Increase model config"
@@ -642,8 +677,8 @@ class Gr00tN1d7Processor(BaseProcessor):
 
         action_keys = self.modality_configs[embodiment_tag.value]["action"].modality_keys
         is_g1_spatial_action = tuple(action_keys) == (
-            "future_local_key_pos",
-            "future_local_key_rot",
+            "future_heading_xy_world_z_key_pos",
+            "future_heading_key_rot",
             "extra_control_target",
         )
         if normalized_actions and is_g1_spatial_action:
@@ -705,6 +740,17 @@ class Gr00tN1d7Processor(BaseProcessor):
             action_mask = torch.ones_like(normalized_actions)
             action_mask[action_horizon:] = 0
             action_mask[:, action_dim:] = 0
+            valid_key = "g1_spatial_v2_action_valid_mask"
+            if valid_key in content.metadata:
+                valid_rows = np.asarray(content.metadata[valid_key], dtype=bool).reshape(-1)
+                if valid_rows.shape != (action_horizon,):
+                    raise ValueError(
+                        f"Spatial v2 action-valid mask has shape {valid_rows.shape}; "
+                        f"expected {(action_horizon,)}"
+                    )
+                action_mask[:action_horizon, :action_dim] *= torch.from_numpy(
+                    valid_rows.astype(np.float32)
+                )[:, None]
         else:
             assert not self.training, "Action is required in training mode"
             normalized_actions = None
@@ -764,8 +810,8 @@ class Gr00tN1d7Processor(BaseProcessor):
         }
         if normalized_actions is not None:
             transformed_inputs["action"] = normalized_actions.to(torch.get_default_dtype())
-            # G1 geometry losses are evaluated in physical request-root
-            # coordinates. Keep this auxiliary target out of the diffusion ABI.
+            # G1 geometry losses use physical heading-XY/world-Z coordinates.
+            # Keep this auxiliary target out of the diffusion ABI.
             if embodiment_tag.value == "new_embodiment":
                 raw_actions = torch.cat(
                     [torch.from_numpy(action_data[key]) for key in action_keys], dim=-1
@@ -804,8 +850,14 @@ class Gr00tN1d7Processor(BaseProcessor):
                         offset = torch.zeros_like(torch.from_numpy(params["mean"]))
                         scale = torch.ones_like(offset)
                     elif key in mean_std_keys:
-                        offset = torch.from_numpy(params["mean"])
-                        scale = torch.from_numpy(params["std"]).clamp_min(1e-8)
+                        # Mean/std normalization passes zero-variance values
+                        # through unchanged, and inference unnormalization does
+                        # the same. Decode those model slots with identity
+                        # affine parameters during physical endpoint losses;
+                        # using scale=1e-8 suppresses their training gradient.
+                        offset, scale = mean_std_physical_decode_params(
+                            params["mean"], params["std"]
+                        )
                     else:
                         minimum = torch.from_numpy(params["min"])
                         maximum = torch.from_numpy(params["max"])
@@ -826,7 +878,107 @@ class Gr00tN1d7Processor(BaseProcessor):
         if action_mask is not None:
             transformed_inputs["action_mask"] = action_mask
         transformed_inputs["embodiment_id"] = self.embodiment_id_mapping[embodiment_tag.value]
+        previous_chunk_key = "g1_spatial_previous_chunk_aligned_action"
+        if previous_chunk_key in content.metadata:
+            raw_previous = np.asarray(
+                content.metadata[previous_chunk_key], dtype=np.float32
+            )
+            expected_widths = [
+                int(np.asarray(
+                    self.state_action_processor.norm_params[embodiment_tag.value]["action"][key]["mean"]
+                ).size)
+                for key in action_keys
+            ]
+            expected_width = sum(expected_widths)
+            if raw_previous.shape != (self.max_action_horizon, expected_width):
+                raise ValueError(
+                    f"Previous Spatial chunk has shape {raw_previous.shape}; expected "
+                    f"{(self.max_action_horizon, expected_width)}"
+                )
+            split_previous = {}
+            cursor = 0
+            for key, width in zip(action_keys, expected_widths):
+                split_previous[key] = raw_previous[:, cursor : cursor + width]
+                cursor += width
+            normalized_previous = self.state_action_processor.apply_action(
+                split_previous,
+                embodiment_tag.value,
+                state=state_data,
+                clip_outliers=False,
+            )
+            normalized_previous = torch.cat(
+                [torch.from_numpy(normalized_previous[key]) for key in action_keys], dim=-1
+            )
+            if normalized_previous.shape[-1] < self.max_action_dim:
+                normalized_previous = torch.cat(
+                    [
+                        normalized_previous,
+                        torch.zeros(
+                            normalized_previous.shape[0],
+                            self.max_action_dim - normalized_previous.shape[-1],
+                        ),
+                    ],
+                    dim=-1,
+                )
+            transformed_inputs[previous_chunk_key] = normalized_previous.to(
+                torch.get_default_dtype()
+            )
+        for key, value in content.metadata.items():
+            if key == previous_chunk_key:
+                continue
+            array = np.asarray(value)
+            if not (
+                np.issubdtype(array.dtype, np.number)
+                or np.issubdtype(array.dtype, np.bool_)
+            ):
+                raise TypeError(
+                    f"Loss-only metadata {key!r} must be numeric, got dtype {array.dtype}"
+                )
+            transformed_inputs[key] = array.astype(np.float32, copy=False)
         return transformed_inputs
+
+    def process_paired_steps(
+        self,
+        current_messages: list[dict[str, Any]],
+        following_messages: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Process adjacent queries with identical stochastic augmentation.
+
+        Pairing is a training-only loss contract. It does not add recurrence or
+        timing fields to the VLA observation. ReplayCompose shares the visual
+        transform while RNG replay also shares state dropout/noise decisions.
+        """
+
+        if self.training and not self.use_albumentations:
+            raise ValueError(
+                "Paired consistency training requires albumentations replay transforms"
+            )
+        python_state = random.getstate()
+        numpy_state = np.random.get_state()
+        torch_state = torch.random.get_rng_state()
+        self._paired_image_replay_active = True
+        self._paired_image_replay = None
+        try:
+            current = self(current_messages)
+            python_after = random.getstate()
+            numpy_after = np.random.get_state()
+            torch_after = torch.random.get_rng_state()
+
+            random.setstate(python_state)
+            np.random.set_state(numpy_state)
+            torch.random.set_rng_state(torch_state)
+            following = self(following_messages)
+
+            # A pair consumes one set of augmentation randomness. This keeps
+            # later samples independent without making the following query a
+            # second random view of the same physical scene.
+            random.setstate(python_after)
+            np.random.set_state(numpy_after)
+            torch.random.set_rng_state(torch_after)
+        finally:
+            self._paired_image_replay_active = False
+            self._paired_image_replay = None
+        return current, following
 
     def _get_vlm_inputs(
         self,
@@ -838,9 +990,41 @@ class Gr00tN1d7Processor(BaseProcessor):
     ):
         temporal_stacked_images = {}
 
+        if self.temporal_image_dropout_probs:
+            expected = len(self.temporal_image_dropout_probs)
+            actual_lengths = {key: len(images[key]) for key in image_keys}
+            if any(length != expected for length in actual_lengths.values()):
+                raise ValueError(
+                    "Temporal image dropout contract mismatch: expected "
+                    f"{expected} frames, got {actual_lengths}"
+                )
+            if self.training:
+                # Draw one history-drop pattern and share it across camera
+                # views.  Geometry and temporal availability must not disagree
+                # across views.  Replacing with the immediately newer source
+                # frame matches runtime repeat-nearest padding.
+                drop_history = [
+                    random.random() < probability
+                    for probability in self.temporal_image_dropout_probs[:-1]
+                ]
+                images = {key: list(value) for key, value in images.items()}
+                if masks is not None:
+                    masks = {key: list(value) for key, value in masks.items()}
+                for key in image_keys:
+                    source_images = list(images[key])
+                    source_masks = list(masks[key]) if masks is not None else None
+                    for index, drop in enumerate(drop_history):
+                        if not drop:
+                            continue
+                        images[key][index] = source_images[index + 1]
+                        if source_masks is not None:
+                            masks[key][index] = source_masks[index + 1]
+
         if self.use_albumentations:
             # Use albumentations transforms
-            replay = None
+            replay = (
+                self._paired_image_replay if self._paired_image_replay_active else None
+            )
             for view in image_keys:
                 assert view in images, f"{view} not in {images}"
                 if masks is not None:
@@ -853,6 +1037,8 @@ class Gr00tN1d7Processor(BaseProcessor):
                     image_transform, view_images, view_masks, replay
                 )
                 temporal_stacked_images[view] = torch.stack(transformed_images)  # (T, C, H, W)
+            if self._paired_image_replay_active:
+                self._paired_image_replay = replay
         else:
             if masks is not None:
                 raise ValueError(
@@ -916,6 +1102,7 @@ class Gr00tN1d7Processor(BaseProcessor):
                 # State augmentation
                 "exclude_state": self.exclude_state,
                 "state_dropout_prob": self.state_dropout_prob,
+                "temporal_image_dropout_probs": self.temporal_image_dropout_probs,
             },
         }
         with open(main_config_file, "w") as f:
@@ -1008,6 +1195,7 @@ class Gr00tN1d7Processor(BaseProcessor):
                 "use_relative_action",
                 "exclude_state",
                 "state_dropout_prob",
+                "temporal_image_dropout_probs",
                 "use_mean_std",
                 "model_name",
                 "model_type",

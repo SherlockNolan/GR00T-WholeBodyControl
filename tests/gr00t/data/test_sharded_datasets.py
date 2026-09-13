@@ -23,6 +23,7 @@ ShardedMixtureDataset tests use lightweight mock ShardedDataset instances.
 
 from unittest.mock import MagicMock, patch
 
+from gr00t.data.dataset.sharded_single_step_dataset import ShardedSingleStepDataset
 from gr00t.data.dataset.sharded_mixture_dataset import (
     ShardedMixtureDataset,
     _get_default_pg_tensor_device,
@@ -30,8 +31,84 @@ from gr00t.data.dataset.sharded_mixture_dataset import (
 )
 from gr00t.data.interfaces import ShardedDataset
 import numpy as np
+import pandas as pd
 import pytest
 import torch
+
+
+def test_paired_focus_selects_final_approach_through_close_transition():
+    dataset = ShardedSingleStepDataset.__new__(ShardedSingleStepDataset)
+    controls = []
+    for step in range(12):
+        value = np.zeros((15, 8), dtype=np.float32)
+        if step >= 8:
+            value[:, -1] = 1.0
+        controls.append(value)
+    dataset.episode_loader = [pd.DataFrame({"action.extra_control_target": controls})]
+    dataset.paired_step_offset = 1
+    dataset.paired_focus_action_key = "extra_control_target"
+    dataset.paired_focus_channel = -1
+    dataset.paired_focus_threshold = 0.5
+    dataset.paired_focus_pre_steps = 4
+    dataset.paired_focus_post_steps = 0
+    dataset.paired_focus_repeat = 3
+
+    selected = dataset._focused_pair_step_indices(0, effective_length=11)
+
+    np.testing.assert_array_equal(selected, np.arange(4, 9))
+
+
+def test_paired_focus_disabled_without_repetition():
+    dataset = ShardedSingleStepDataset.__new__(ShardedSingleStepDataset)
+    dataset.paired_step_offset = 1
+    dataset.paired_focus_action_key = "extra_control_target"
+    dataset.paired_focus_repeat = 1
+
+    assert dataset._focused_pair_step_indices(0, effective_length=11).size == 0
+
+
+def test_paired_focus_selects_wrist_motion_chunks_and_context():
+    dataset = ShardedSingleStepDataset.__new__(ShardedSingleStepDataset)
+    controls = [np.zeros((60, 20), dtype=np.float32) for _ in range(8)]
+    controls[3][:, 2] = np.linspace(0.0, np.deg2rad(7.0), 60)
+    controls[6][:, 5] = np.linspace(0.0, np.deg2rad(4.9), 60)
+    dataset.episode_loader = [pd.DataFrame({"action.extra_control_target": controls})]
+    dataset.paired_step_offset = 1
+    dataset.paired_focus_action_key = "extra_control_target"
+    dataset.paired_focus_channel = -1
+    dataset.paired_focus_threshold = 0.5
+    dataset.paired_focus_pre_steps = 1
+    dataset.paired_focus_post_steps = 1
+    dataset.paired_focus_repeat = 3
+    dataset.paired_focus_motion_width = 6
+    dataset.paired_focus_motion_threshold = np.deg2rad(5.0)
+
+    selected = dataset._focused_pair_step_indices(0, effective_length=7)
+
+    np.testing.assert_array_equal(selected, np.asarray([2, 3, 4]))
+
+
+def test_paired_validity_excludes_causal_stage_boundaries():
+    dataset = ShardedSingleStepDataset.__new__(ShardedSingleStepDataset)
+    dataset.episode_loader = [
+        pd.DataFrame(
+            {
+                "g1_spatial_consistency_valid_with_next": [
+                    True,
+                    True,
+                    False,
+                    True,
+                    False,
+                ]
+            }
+        )
+    ]
+    dataset.paired_step_offset = 1
+    dataset.paired_validity_key = "g1_spatial_consistency_valid_with_next"
+
+    selected = dataset._valid_pair_step_indices(0, effective_length=4)
+
+    np.testing.assert_array_equal(selected, np.asarray([0, 1, 3]))
 
 
 # ---------------------------------------------------------------------------

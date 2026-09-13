@@ -29,6 +29,20 @@ from gr00t.utils.dist_utils import run_on_rank0, run_or_wait_on_rank0
 logger = logging.getLogger(__name__)
 
 
+class ForceSaveStepsCallback(TrainerCallback):
+    """Force selected checkpoints even when resume restores an older save cadence."""
+
+    def __init__(self, steps: set[int] | list[int] | tuple[int, ...]):
+        self.steps = {int(step) for step in steps}
+        if not self.steps or min(self.steps) <= 0:
+            raise ValueError(f"forced save steps must be positive, got {sorted(self.steps)}")
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if int(state.global_step) in self.steps:
+            control.should_save = True
+        return control
+
+
 def _broadcast_save_decision(save_flag: int, metric_value: float) -> tuple[int, float]:
     """Broadcast rank-0's `(save_flag, metric_value)` decision to every rank.
 
