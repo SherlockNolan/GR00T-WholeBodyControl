@@ -134,6 +134,29 @@ class Gr00tN1d7Config(PretrainedConfig):
     # native, v1 and unconditional-v2 checkpoints keep their exact behavior.
     g1_spatial_previous_chunk_conditioning: bool = False
     g1_spatial_previous_chunk_dropout_prob: float = 0.10
+    # Independent residual-recurrent Spatial-v2 ABI.  It consumes only the
+    # forty rows that overlap the preceding 60-row query and reconstructs an
+    # absolute 60-row action internally.  Defaults keep every existing native,
+    # v1 and previous_chunk_v1 checkpoint on its original contract.
+    g1_spatial_residual_previous40: bool = False
+    g1_spatial_previous_chunk_horizon: int = 0
+    g1_spatial_previous_chunk_abi: str = ""
+    g1_spatial_rotation_residual_convention: str = ""
+    g1_spatial_absolute_action_output: bool = False
+    g1_spatial_previous_chunk_noise_probability: float = 0.0
+    g1_spatial_previous_chunk_clean_prob: float = 1.0
+    g1_spatial_previous_noise_temporal_kernel: int = 7
+    # Physical noise magnitudes are checkpoint values, never paths to a local
+    # calibration file.  A dedicated open-loop evaluator emits suitable
+    # numeric values for a new run.
+    g1_spatial_previous_position_noise_std_m: float = 0.0
+    g1_spatial_previous_position_noise_clip_m: float = 0.0
+    g1_spatial_previous_rotation_noise_std_rad: float = 0.0
+    g1_spatial_previous_rotation_noise_clip_rad: float = 0.0
+    g1_spatial_previous_wrist_noise_std_rad: float = 0.0
+    g1_spatial_previous_wrist_noise_clip_rad: float = 0.0
+    g1_spatial_previous_hand_joint_noise_std_rad: float = 0.0
+    g1_spatial_previous_hand_joint_noise_clip_rad: float = 0.0
     # Opt-in query-image history for the recurrent Spatial v2 ABI.  The
     # default remains one so official/native and existing Spatial checkpoints
     # retain their exact visual input contract.
@@ -202,6 +225,16 @@ class Gr00tN1d7Config(PretrainedConfig):
     g1_spatial_consistency_wrist_tolerance_rad: float = 0.03
     g1_spatial_consistency_hand_joint_tolerance_rad: float = 0.10
     g1_spatial_consistency_decay_s: float = 0.5
+    # Optional deployment-aware overlap weighting.  A negative activation row
+    # preserves the historical exponential decay used by existing models.
+    g1_spatial_consistency_activation_step: int = -1
+    g1_spatial_consistency_pre_activation_weight: float = 1.0
+    g1_spatial_consistency_position_velocity_tolerance_m_s: float = 0.10
+    g1_spatial_consistency_position_acceleration_tolerance_m_s2: float = 1.0
+    g1_spatial_consistency_rotation_velocity_tolerance_rad_s: float = 0.35
+    g1_spatial_consistency_position_velocity_loss_weight: float = 0.0
+    g1_spatial_consistency_position_acceleration_loss_weight: float = 0.0
+    g1_spatial_consistency_rotation_velocity_loss_weight: float = 0.0
     g1_spatial_consistency_position_loss_weight: float = 0.05
     g1_spatial_consistency_rotation_loss_weight: float = 0.05
     g1_spatial_consistency_wrist_loss_weight: float = 0.05

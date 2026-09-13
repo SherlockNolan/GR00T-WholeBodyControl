@@ -4,6 +4,7 @@ import torch
 
 from gr00t.model.modules.g1_spatial_ref_head import (
     G1SpatialActionDecoder,
+    canonicalize_quat_sequence_to_anchor_xyzw,
     g1_spatial_async_overlap_consistency_losses,
     g1_spatial_keypoint_position_losses,
     g1_spatial_extra_control_losses,
@@ -13,6 +14,8 @@ from gr00t.model.modules.g1_spatial_ref_head import (
     so3_exp_quat_xyzw,
     so3_integrate_quat_xyzw,
     so3_relative_log_xyzw,
+    so3_right_compose_quat_xyzw,
+    so3_right_relative_quat_xyzw,
     so3_sample_uniform_quat_xyzw,
 )
 
@@ -165,6 +168,81 @@ def test_so3_uniform_samples_are_unit_quaternions():
     sample = so3_sample_uniform_quat_xyzw((128,), device="cpu", dtype=torch.float32)
     assert sample.shape == (128, 4)
     assert torch.allclose(sample.norm(dim=-1), torch.ones(128), atol=1e-5)
+
+
+def test_so3_right_residual_uses_base_then_delta_for_noncommuting_rotations():
+    base = so3_exp_quat_xyzw(torch.tensor([0.0, 0.0, torch.pi / 2.0]))
+    delta = so3_exp_quat_xyzw(torch.tensor([torch.pi / 6.0, 0.0, 0.0]))
+    target = so3_right_compose_quat_xyzw(base, delta)
+
+    recovered_delta = so3_right_relative_quat_xyzw(base, target)
+    reconstructed = so3_right_compose_quat_xyzw(base, recovered_delta)
+    assert torch.allclose(
+        so3_relative_log_xyzw(delta, recovered_delta), torch.zeros(3), atol=1e-6
+    )
+    assert torch.allclose(
+        so3_relative_log_xyzw(target, reconstructed), torch.zeros(3), atol=1e-6
+    )
+
+    # Left composition is physically different for these noncommuting axes.
+    wrong_left_composition = so3_right_compose_quat_xyzw(delta, base)
+    assert so3_relative_log_xyzw(target, wrong_left_composition).norm() > 0.1
+
+
+def test_so3_right_residual_is_antipode_invariant_and_composition_is_unit():
+    base = 3.0 * so3_exp_quat_xyzw(torch.tensor([0.2, -0.1, 0.4]))
+    target = 0.25 * so3_exp_quat_xyzw(torch.tensor([-0.3, 0.5, 0.1]))
+    expected = so3_right_relative_quat_xyzw(base, target)
+
+    for signed_base, signed_target in (
+        (base, target),
+        (-base, target),
+        (base, -target),
+        (-base, -target),
+    ):
+        actual = so3_right_relative_quat_xyzw(signed_base, signed_target)
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+        composed = so3_right_compose_quat_xyzw(signed_base, actual)
+        torch.testing.assert_close(composed.norm(), torch.ones(()), atol=1e-6, rtol=1e-6)
+        assert so3_relative_log_xyzw(composed, signed_target).norm() < 1e-5
+
+
+def test_so3_right_residual_composition_has_finite_nonzero_gradients():
+    base_rotvec = torch.tensor([0.15, -0.25, 0.35], requires_grad=True)
+    residual_rotvec = torch.tensor([0.08, 0.03, -0.06], requires_grad=True)
+    base = so3_exp_quat_xyzw(base_rotvec)
+    residual = so3_exp_quat_xyzw(residual_rotvec)
+    prediction = so3_right_compose_quat_xyzw(base, residual)
+    fixed_target = so3_exp_quat_xyzw(torch.tensor([-0.2, 0.1, 0.5]))
+    loss = so3_relative_log_xyzw(prediction, fixed_target).square().sum()
+    loss.backward()
+
+    assert base_rotvec.grad is not None and torch.isfinite(base_rotvec.grad).all()
+    assert residual_rotvec.grad is not None and torch.isfinite(residual_rotvec.grad).all()
+    assert base_rotvec.grad.norm() > 0
+    assert residual_rotvec.grad.norm() > 0
+
+
+def test_quaternion_sequence_canonicalization_uses_anchor_then_time():
+    anchor = so3_exp_quat_xyzw(torch.tensor([[0.1, -0.2, 0.3], [-0.2, 0.1, 0.05]]))
+    physical = so3_exp_quat_xyzw(
+        torch.tensor(
+            [
+                [[0.11, -0.20, 0.30], [-0.20, 0.11, 0.05]],
+                [[0.12, -0.19, 0.31], [-0.21, 0.11, 0.06]],
+                [[0.13, -0.18, 0.32], [-0.22, 0.12, 0.07]],
+            ]
+        )
+    )
+    signed = physical.clone()
+    signed[0] *= -1.0
+    signed[2, 1] *= -1.0
+    canonical = canonicalize_quat_sequence_to_anchor_xyzw(signed, anchor)
+
+    assert torch.all((canonical[0] * anchor).sum(dim=-1) >= 0.0)
+    assert torch.all((canonical[1:] * canonical[:-1]).sum(dim=-1) >= 0.0)
+    torch.testing.assert_close(canonical.norm(dim=-1), torch.ones(3, 2), atol=1e-6, rtol=1e-6)
+    assert so3_relative_log_xyzw(canonical, physical).norm(dim=-1).max() < 1e-5
 
 
 def test_keypoint_position_loss_uses_physical_coordinates_after_unnormalization():

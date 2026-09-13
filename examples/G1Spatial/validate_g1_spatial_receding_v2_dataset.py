@@ -55,6 +55,15 @@ PREVIOUS_KEYS = (
     "g1_spatial_previous_chunk_valid_mask",
     "g1_spatial_previous_chunk_available",
 )
+RESIDUAL_PREVIOUS_SCHEMA = (
+    "g1_groot_spatial_receding_horizon_v2_hand_joints_previous_chunk_residual_v2"
+)
+RESIDUAL_PREVIOUS_ABI = "aligned_overlap40_right_trivialized_so3_residual_v2"
+RESIDUAL_PREVIOUS_KEYS = (
+    "g1_spatial_residual_previous_chunk_aligned_action",
+    "g1_spatial_residual_previous_chunk_valid_mask",
+    "g1_spatial_residual_previous_chunk_available",
+)
 
 
 def _read_json(path: Path) -> dict:
@@ -121,7 +130,12 @@ def _validate_query_anchored_timeline(dataset: Path) -> None:
             )
 
 
-def validate_dataset(dataset: Path, *, previous_chunk_conditioning: bool = False) -> dict:
+def validate_dataset(
+    dataset: Path,
+    *,
+    previous_chunk_conditioning: bool = False,
+    residual_previous40: bool = False,
+) -> dict:
     dataset = dataset.expanduser().resolve()
     manifest_path = dataset / "meta" / "g1_spatial_receding_v2_manifest.json"
     if not manifest_path.is_file():
@@ -130,7 +144,13 @@ def validate_dataset(dataset: Path, *, previous_chunk_conditioning: bool = False
         )
     manifest = _read_json(manifest_path)
     expected_contract = dict(EXPECTED)
-    if previous_chunk_conditioning:
+    if residual_previous40:
+        if not previous_chunk_conditioning:
+            raise ValueError("residual previous40 requires previous-chunk conditioning")
+        if TRACKER_WINDOW_HORIZON != 10 or ACTION_HORIZON != 60:
+            raise ValueError("residual previous40 is an H60/tracker10-only dataset ABI")
+        expected_contract["schema"] = RESIDUAL_PREVIOUS_SCHEMA
+    elif previous_chunk_conditioning:
         expected_contract["schema"] = PREVIOUS_SCHEMA
     for key, expected in expected_contract.items():
         actual = manifest.get(key)
@@ -139,8 +159,36 @@ def validate_dataset(dataset: Path, *, previous_chunk_conditioning: bool = False
         else:
             valid = actual == expected
         if not valid:
-            raise ValueError(f"dataset {key}={actual!r}; expected {expected!r}")
-    if previous_chunk_conditioning:
+            raise ValueError(
+                f"dataset {key}={actual!r}; expected {expected!r}"
+            )
+    if residual_previous40:
+        previous_checks = {
+            "previous_chunk_conditioning": True,
+            "g1_spatial_residual_previous40": True,
+            "previous_chunk_abi": RESIDUAL_PREVIOUS_ABI,
+            "previous_chunk_alignment": "previous_rows_20_59_to_current_rows_0_39",
+            "previous_chunk_frame": "current_query_pelvis_heading_xy_world_z",
+            "previous_chunk_shape": [40, 62],
+            "previous_chunk_valid_prefix_steps": 40,
+            "residual_base_shape": [60, 62],
+            "residual_base_extension": "endpoint_hold_last_valid",
+            "action_output_semantics": "absolute_after_residual_reconstruction",
+            "position_residual_composition": "additive",
+            "extra_control_residual_composition": "additive",
+            "rotation_residual_composition": (
+                "right_trivialized_q_absolute_equals_q_base_times_q_delta_xyzw"
+            ),
+            "rotation_residual_target": (
+                "q_delta_equals_inverse_q_base_mul_q_target_xyzw"
+            ),
+        }
+        for key, expected in previous_checks.items():
+            if manifest.get(key) != expected:
+                raise ValueError(
+                    f"dataset {key}={manifest.get(key)!r}; expected {expected!r}"
+                )
+    elif previous_chunk_conditioning:
         previous_checks = {
             "previous_chunk_conditioning": True,
             "previous_chunk_alignment": (
@@ -217,15 +265,20 @@ def validate_dataset(dataset: Path, *, previous_chunk_conditioning: bool = False
             raise ValueError(f"Spatial v2 action stats {key!r} must have width 62")
     _validate_query_anchored_timeline(dataset)
     if previous_chunk_conditioning:
+        previous_keys = RESIDUAL_PREVIOUS_KEYS if residual_previous40 else PREVIOUS_KEYS
+        previous_horizon = 40 if residual_previous40 else ACTION_HORIZON
         parquet = next(iter(sorted((dataset / "data").glob("chunk-*/episode_*.parquet"))))
-        sample = pd.read_parquet(parquet, columns=list(PREVIOUS_KEYS))
+        sample = pd.read_parquet(parquet, columns=list(previous_keys))
         for _, row in sample.iterrows():
-            previous = _dense_array(row[PREVIOUS_KEYS[0]], dtype=np.float32)
-            mask = _dense_array(row[PREVIOUS_KEYS[1]], dtype=bool).reshape(-1)
-            available = bool(np.asarray(row[PREVIOUS_KEYS[2]]).reshape(-1)[0])
-            if previous.shape != (ACTION_HORIZON, 62) or mask.shape != (ACTION_HORIZON,):
+            previous = _dense_array(row[previous_keys[0]], dtype=np.float32)
+            mask = _dense_array(row[previous_keys[1]], dtype=bool).reshape(-1)
+            available = bool(np.asarray(row[previous_keys[2]]).reshape(-1)[0])
+            if previous.shape != (previous_horizon, 62) or mask.shape != (previous_horizon,):
                 raise ValueError(f"invalid previous-chunk tensors in {parquet}")
-            if mask[ACTION_HORIZON - 20 :].any() or available != bool(mask.any()):
+            if (
+                (not residual_previous40 and mask[ACTION_HORIZON - 20 :].any())
+                or available != bool(mask.any())
+            ):
                 raise ValueError(f"invalid previous-chunk mask/availability in {parquet}")
     return manifest
 
@@ -255,10 +308,19 @@ def main() -> None:
         .lower()
         in {"1", "true", "yes", "on"},
     )
+    parser.add_argument(
+        "--residual-previous40",
+        action="store_true",
+        default=os.environ.get("G1_SPATIAL_RESIDUAL_PREVIOUS40", "0")
+        .strip()
+        .lower()
+        in {"1", "true", "yes", "on"},
+    )
     args = parser.parse_args()
     manifest = validate_dataset(
         args.dataset_path,
         previous_chunk_conditioning=args.previous_chunk_conditioning,
+        residual_previous40=args.residual_previous40,
     )
     if args.base_model_path is not None:
         validate_base_model(args.base_model_path)

@@ -34,6 +34,7 @@ G1_V2_OVERLAP_ENABLED = _env_bool("G1_SPATIAL_V2_OVERLAP_ENABLED", False)
 G1_PREVIOUS_CHUNK_CONDITIONING = _env_bool(
     "G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING", False
 )
+G1_RESIDUAL_PREVIOUS40 = _env_bool("G1_SPATIAL_RESIDUAL_PREVIOUS40", False)
 G1_VISUAL_HISTORY_FRAMES = int(
     os.environ.get("G1_SPATIAL_VISUAL_HISTORY_FRAMES", "1")
 )
@@ -56,6 +57,26 @@ if G1_VISUAL_HISTORY_FRAMES > 1 and not G1_PREVIOUS_CHUNK_CONDITIONING:
         "Temporal Spatial v2 is a previous-chunk-conditioned ABI; set "
         "G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING=1"
     )
+if G1_RESIDUAL_PREVIOUS40:
+    if not G1_PREVIOUS_CHUNK_CONDITIONING:
+        raise ValueError(
+            "G1_SPATIAL_RESIDUAL_PREVIOUS40 requires previous-chunk conditioning"
+        )
+    if G1_TRACKER_WINDOW_HORIZON != 10 or G1_ACTION_HORIZON != 60:
+        raise ValueError("Residual previous40 is an H60/tracker10-only ABI")
+G1_PREVIOUS_METADATA_KEYS = (
+    [
+        "g1_spatial_residual_previous_chunk_aligned_action",
+        "g1_spatial_residual_previous_chunk_valid_mask",
+        "g1_spatial_residual_previous_chunk_available",
+    ]
+    if G1_RESIDUAL_PREVIOUS40
+    else [
+        "g1_spatial_previous_chunk_aligned_action",
+        "g1_spatial_previous_chunk_valid_mask",
+        "g1_spatial_previous_chunk_available",
+    ]
+)
 G1_GRASP_PAIR_REPEAT = int(os.environ.get("G1_SPATIAL_GRASP_PAIR_REPEAT", "3"))
 G1_GRASP_PAIR_PRE_STEPS = int(os.environ.get("G1_SPATIAL_GRASP_PAIR_PRE_STEPS", "4"))
 G1_GRASP_PAIR_POST_STEPS = int(os.environ.get("G1_SPATIAL_GRASP_PAIR_POST_STEPS", "0"))
@@ -125,11 +146,7 @@ g1_spatial_receding_v2_config = {
             "g1_spatial_trajectory_origin_time_s",
         ]
         + (
-            [
-                "g1_spatial_previous_chunk_aligned_action",
-                "g1_spatial_previous_chunk_valid_mask",
-                "g1_spatial_previous_chunk_available",
-            ]
+            G1_PREVIOUS_METADATA_KEYS
             if G1_PREVIOUS_CHUNK_CONDITIONING
             else []
         ),

@@ -45,6 +45,7 @@ class Args:
     output_json: str
     output_png: str
     traj_ids: list[int]
+    noise_profile_json: str | None = None
     samples_per_traj: int = 4
     sample_mode: str = "uniform"
     denoising_steps: int = 4
@@ -119,6 +120,21 @@ def _stats(values: np.ndarray) -> dict[str, float]:
     }
 
 
+def _error_distribution(values: np.ndarray) -> dict[str, float]:
+    """Summarize non-negative physical errors without machine-specific data."""
+
+    values = np.asarray(values, dtype=np.float64).reshape(-1)
+    if values.size == 0 or not np.isfinite(values).all() or np.any(values < 0.0):
+        raise ValueError("physical error distribution must be finite, non-empty and non-negative")
+    return {
+        "mean": float(values.mean()),
+        "rmse": float(np.sqrt(np.mean(np.square(values)))),
+        "p50": float(np.quantile(values, 0.50)),
+        "p90": float(np.quantile(values, 0.90)),
+        "p95": float(np.quantile(values, 0.95)),
+    }
+
+
 def _first_image(step_data: Any) -> np.ndarray:
     image = np.asarray(next(iter(step_data.images.values())))
     while image.ndim > 3:
@@ -162,8 +178,13 @@ def main(args: Args) -> None:
         raise ValueError("sample_mode must be one of: uniform, wrist_motion")
 
     all_errors: dict[str, list[np.ndarray]] = {key: [] for key in ACTION_GROUPS}
+    previous_overlap_errors: dict[str, list[np.ndarray]] = {
+        key: [] for key in ACTION_GROUPS
+    }
     all_rot_pred: list[np.ndarray] = []
     all_rot_target: list[np.ndarray] = []
+    previous_overlap_rot_pred: list[np.ndarray] = []
+    previous_overlap_rot_target: list[np.ndarray] = []
     records: list[dict[str, Any]] = []
     visual_rows: list[dict[str, Any]] = []
     wrist_motion_diagnostics: list[dict[str, float | int]] = []
@@ -196,6 +217,8 @@ def main(args: Args) -> None:
             if mask.shape != (60,):
                 raise ValueError(f"trajectory={traj_id} step={step_index}: mask={mask.shape}")
             valid_rows_total += int(mask.sum())
+            previous_overlap_mask = mask.copy()
+            previous_overlap_mask[:20] = False
             sample_payload: dict[str, np.ndarray] = {}
             for key, width in ACTION_GROUPS.items():
                 pred = np.asarray(predicted[key][0], dtype=np.float32)
@@ -208,9 +231,16 @@ def main(args: Args) -> None:
                 error = pred[mask] - target[mask]
                 all_errors[key].append(error)
                 traj_errors[key].append(error)
+                if np.any(previous_overlap_mask):
+                    previous_overlap_errors[key].append(
+                        pred[previous_overlap_mask] - target[previous_overlap_mask]
+                    )
                 if key == "future_heading_key_rot":
                     all_rot_pred.append(pred[mask])
                     all_rot_target.append(target[mask])
+                    if np.any(previous_overlap_mask):
+                        previous_overlap_rot_pred.append(pred[previous_overlap_mask])
+                        previous_overlap_rot_target.append(target[previous_overlap_mask])
                 sample_payload[f"pred_{key}"] = pred
                 sample_payload[f"target_{key}"] = target
                 if key == "extra_control_target":
@@ -260,14 +290,27 @@ def main(args: Args) -> None:
         groups[key] = _stats(error)
         if key == "future_heading_xy_world_z_key_pos":
             distance = np.linalg.norm(error.reshape(-1, 3), axis=-1)
+            distance_stats = _error_distribution(distance)
             groups[key].update(
-                mean_3d_error_cm=float(distance.mean() * 100.0),
-                p95_3d_error_cm=float(np.quantile(distance, 0.95) * 100.0),
+                mean_3d_error_cm=distance_stats["mean"] * 100.0,
+                rmse_3d_error_cm=distance_stats["rmse"] * 100.0,
+                p90_3d_error_cm=distance_stats["p90"] * 100.0,
+                p95_3d_error_cm=distance_stats["p95"] * 100.0,
             )
         elif key == "extra_control_target":
+            wrist_abs = np.abs(error[..., :6]).reshape(-1)
+            hand_abs = np.abs(error[..., 6:]).reshape(-1)
+            wrist_stats = _error_distribution(wrist_abs)
+            hand_stats = _error_distribution(hand_abs)
             groups[key].update(
-                wrist_mae_deg=float(np.degrees(np.mean(np.abs(error[..., :6])))),
-                hand_joint_mae_deg=float(np.degrees(np.mean(np.abs(error[..., 6:])))),
+                wrist_mae_deg=float(np.degrees(wrist_stats["mean"])),
+                wrist_rmse_deg=float(np.degrees(wrist_stats["rmse"])),
+                wrist_p90_abs_deg=float(np.degrees(wrist_stats["p90"])),
+                wrist_p95_abs_deg=float(np.degrees(wrist_stats["p95"])),
+                hand_joint_mae_deg=float(np.degrees(hand_stats["mean"])),
+                hand_joint_rmse_deg=float(np.degrees(hand_stats["rmse"])),
+                hand_joint_p90_abs_deg=float(np.degrees(hand_stats["p90"])),
+                hand_joint_p95_abs_deg=float(np.degrees(hand_stats["p95"])),
             )
     if wrist_motion_diagnostics:
         target_spans = np.asarray(
@@ -286,10 +329,66 @@ def main(args: Args) -> None:
                 wrist_motion_span_ratio_median=float(np.median(ratios)),
             )
     angles = _quat_angle_deg(np.concatenate(all_rot_pred), np.concatenate(all_rot_target))
+    angle_stats = _error_distribution(angles)
     groups["future_heading_key_rot"].update(
-        mean_geodesic_deg=float(angles.mean()),
-        p95_geodesic_deg=float(np.quantile(angles, 0.95)),
+        mean_geodesic_deg=angle_stats["mean"],
+        rmse_geodesic_deg=angle_stats["rmse"],
+        p90_geodesic_deg=angle_stats["p90"],
+        p95_geodesic_deg=angle_stats["p95"],
     )
+
+    for key, values in previous_overlap_errors.items():
+        if not values:
+            raise ValueError(
+                f"No valid old[20:60] rows are available to calibrate {key} noise"
+            )
+    position_error = np.concatenate(
+        previous_overlap_errors["future_heading_xy_world_z_key_pos"]
+    ).reshape(-1, 3)
+    position_distance = np.linalg.norm(position_error, axis=-1)
+    position_coordinate_abs = np.abs(position_error).reshape(-1)
+    extra_error = np.concatenate(previous_overlap_errors["extra_control_target"])
+    wrist_abs_rad = np.abs(extra_error[..., :6]).reshape(-1)
+    hand_abs_rad = np.abs(extra_error[..., 6:]).reshape(-1)
+    previous_overlap_angles = _quat_angle_deg(
+        np.concatenate(previous_overlap_rot_pred),
+        np.concatenate(previous_overlap_rot_target),
+    )
+    rotation_rad = np.radians(previous_overlap_angles)
+    position_distance_stats = _error_distribution(position_distance)
+    position_coordinate_stats = _error_distribution(position_coordinate_abs)
+    rotation_rad_stats = _error_distribution(rotation_rad)
+    wrist_rad_stats = _error_distribution(wrist_abs_rad)
+    hand_rad_stats = _error_distribution(hand_abs_rad)
+    noise_profile = {
+        "schema": "g1_spatial_previous40_open_loop_noise_profile_v1",
+        "action_horizon": 60,
+        "previous_horizon": 40,
+        "denoising_steps": int(args.denoising_steps),
+        "num_trajectories": len(records),
+        "num_samples": sum(record["num_samples"] for record in records),
+        "measurement_scope": "teacher_forced_open_loop_previous_overlap_old_rows_20_59",
+        "position_coordinate_abs_error_m": position_coordinate_stats,
+        "position_distance_error_m": position_distance_stats,
+        "rotation_geodesic_error_rad": rotation_rad_stats,
+        "wrist_abs_error_rad": wrist_rad_stats,
+        "hand_joint_abs_error_rad": hand_rad_stats,
+        "suggested_checkpoint_config": {
+            # The training noise helper normalizes xyz vectors to unit RMS
+            # magnitude, so both position scale and clip use 3-D distances.
+            "g1_spatial_previous_position_noise_std_m": position_distance_stats["rmse"],
+            "g1_spatial_previous_position_noise_clip_m": position_distance_stats["p95"],
+            "g1_spatial_previous_rotation_noise_std_rad": rotation_rad_stats["rmse"],
+            "g1_spatial_previous_rotation_noise_clip_rad": rotation_rad_stats["p95"],
+            "g1_spatial_previous_wrist_noise_std_rad": wrist_rad_stats["rmse"],
+            "g1_spatial_previous_wrist_noise_clip_rad": wrist_rad_stats["p95"],
+            "g1_spatial_previous_hand_joint_noise_std_rad": hand_rad_stats["rmse"],
+            "g1_spatial_previous_hand_joint_noise_clip_rad": hand_rad_stats["p95"],
+            "g1_spatial_previous_chunk_noise_probability": 0.70,
+            "g1_spatial_previous_chunk_clean_prob": 0.20,
+            "g1_spatial_previous_chunk_dropout_prob": 0.10,
+        },
+    }
 
     result = {
         "model_path": str(Path(args.model_path).resolve()),
@@ -308,6 +407,15 @@ def main(args: Args) -> None:
     output_json = Path(args.output_json)
     output_json.parent.mkdir(parents=True, exist_ok=True)
     output_json.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    noise_profile_path = (
+        Path(args.noise_profile_json)
+        if args.noise_profile_json is not None
+        else output_json.with_suffix(".noise_profile.json")
+    )
+    noise_profile_path.parent.mkdir(parents=True, exist_ok=True)
+    noise_profile_path.write_text(
+        json.dumps(noise_profile, ensure_ascii=False, indent=2) + "\n"
+    )
 
     fig = plt.figure(figsize=(22, max(4, 4 * len(visual_rows))), constrained_layout=True)
     for row_index, row in enumerate(visual_rows):
@@ -346,7 +454,7 @@ def main(args: Args) -> None:
     fig.savefig(output_png, dpi=150)
     plt.close(fig)
     print(json.dumps(groups, ensure_ascii=False, indent=2))
-    print(f"Wrote {output_json} and {output_png}")
+    print(f"Wrote {output_json}, {noise_profile_path} and {output_png}")
 
 
 if __name__ == "__main__":

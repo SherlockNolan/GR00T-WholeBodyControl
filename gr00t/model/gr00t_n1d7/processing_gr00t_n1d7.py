@@ -878,8 +878,21 @@ class Gr00tN1d7Processor(BaseProcessor):
         if action_mask is not None:
             transformed_inputs["action_mask"] = action_mask
         transformed_inputs["embodiment_id"] = self.embodiment_id_mapping[embodiment_tag.value]
-        previous_chunk_key = "g1_spatial_previous_chunk_aligned_action"
-        if previous_chunk_key in content.metadata:
+        legacy_previous_chunk_key = "g1_spatial_previous_chunk_aligned_action"
+        residual_previous_chunk_key = (
+            "g1_spatial_residual_previous_chunk_aligned_action"
+        )
+        present_previous_keys = [
+            key
+            for key in (legacy_previous_chunk_key, residual_previous_chunk_key)
+            if key in content.metadata
+        ]
+        if len(present_previous_keys) > 1:
+            raise ValueError(
+                "Spatial v2 sample mixes legacy and residual previous-chunk ABIs"
+            )
+        previous_chunk_key = present_previous_keys[0] if present_previous_keys else None
+        if previous_chunk_key is not None:
             raw_previous = np.asarray(
                 content.metadata[previous_chunk_key], dtype=np.float32
             )
@@ -890,10 +903,23 @@ class Gr00tN1d7Processor(BaseProcessor):
                 for key in action_keys
             ]
             expected_width = sum(expected_widths)
-            if raw_previous.shape != (self.max_action_horizon, expected_width):
+            if (
+                previous_chunk_key == residual_previous_chunk_key
+                and expected_width != 62
+            ):
+                raise ValueError(
+                    "Residual previous40 is a [40,62] ABI; action modality "
+                    f"width is {expected_width}"
+                )
+            previous_horizon = (
+                40
+                if previous_chunk_key == residual_previous_chunk_key
+                else self.max_action_horizon
+            )
+            if raw_previous.shape != (previous_horizon, expected_width):
                 raise ValueError(
                     f"Previous Spatial chunk has shape {raw_previous.shape}; expected "
-                    f"{(self.max_action_horizon, expected_width)}"
+                    f"{(previous_horizon, expected_width)}"
                 )
             split_previous = {}
             cursor = 0
@@ -924,7 +950,7 @@ class Gr00tN1d7Processor(BaseProcessor):
                 torch.get_default_dtype()
             )
         for key, value in content.metadata.items():
-            if key == previous_chunk_key:
+            if key in present_previous_keys:
                 continue
             array = np.asarray(value)
             if not (

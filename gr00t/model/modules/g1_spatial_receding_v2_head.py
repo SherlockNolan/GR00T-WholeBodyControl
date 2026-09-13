@@ -13,6 +13,13 @@ from torch import nn
 import torch.nn.functional as F
 
 from gr00t.model.modules.embodiment_conditioned_mlp import CategorySpecificMLP
+from gr00t.model.modules.g1_spatial_ref_head import (
+    canonicalize_quat_sequence_to_anchor_xyzw,
+    normalize_quat_xyzw,
+    so3_integrate_quat_xyzw,
+    so3_right_compose_quat_xyzw,
+    so3_right_relative_quat_xyzw,
+)
 
 
 V2_ACTION_GROUPS = OrderedDict(
@@ -25,6 +32,317 @@ V2_ACTION_GROUPS = OrderedDict(
 V2_DEFAULT_ACTION_HORIZON = 60
 V2_ACTION_DIM = 62
 V2_REFERENCE_DT_S = 0.02
+V2_QUERY_INTERVAL_STEPS = 20
+
+
+def receding_v2_previous_overlap_horizon(action_horizon: int) -> int:
+    """Return the rows shared by adjacent 20-tick query-anchored chunks."""
+
+    overlap = int(action_horizon) - V2_QUERY_INTERVAL_STEPS
+    if overlap <= 0:
+        raise ValueError(
+            f"Spatial v2 action horizon {action_horizon} does not overlap a "
+            f"{V2_QUERY_INTERVAL_STEPS}-step query interval"
+        )
+    return overlap
+
+
+def build_receding_v2_residual_base(
+    previous_overlap: torch.Tensor,
+    previous_valid_mask: torch.Tensor,
+    current_heading_rotations: torch.Tensor,
+    *,
+    action_horizon: int,
+    groups: OrderedDict[str, int] = V2_ACTION_GROUPS,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build a 60-row normalized action base from the aligned overlap.
+
+    ``previous_overlap`` is an absolute action trajectory already represented
+    in the current query heading frame.  Its valid rows must be a prefix.  The
+    prefix is copied verbatim and the remaining output horizon holds the last
+    valid row.  With no valid previous plan, Euclidean channels use normalized
+    zero and rotations hold the current query rotation.  The returned
+    canonicalized overlap is the exact tensor that should be sent through the
+    ordinary Euclidean condition encoder; this makes its quaternion features
+    invariant to a whole-trajectory q/-q flip.
+    """
+
+    if OrderedDict(groups) != V2_ACTION_GROUPS:
+        raise ValueError("Residual Spatial v2 requires the exact 18+24+20 layout")
+    if previous_overlap.ndim != 3 or previous_overlap.shape[-1] != V2_ACTION_DIM:
+        raise ValueError(
+            "Previous overlap must be [B,L,62], got "
+            f"{tuple(previous_overlap.shape)}"
+        )
+    expected_overlap = receding_v2_previous_overlap_horizon(action_horizon)
+    if previous_overlap.shape[1] != expected_overlap:
+        raise ValueError(
+            f"Previous overlap has {previous_overlap.shape[1]} rows; "
+            f"expected {expected_overlap} for horizon {action_horizon}"
+        )
+    if tuple(previous_valid_mask.shape) != tuple(previous_overlap.shape[:2]):
+        raise ValueError(
+            "Previous valid mask must match [B,L], got "
+            f"{tuple(previous_valid_mask.shape)}"
+        )
+    if current_heading_rotations.shape != (previous_overlap.shape[0], 6, 4):
+        raise ValueError(
+            "Current heading rotations must be [B,6,4], got "
+            f"{tuple(current_heading_rotations.shape)}"
+        )
+
+    valid = previous_valid_mask > 0.5
+    valid_counts = valid.sum(dim=1)
+    prefix = (
+        torch.arange(expected_overlap, device=valid.device).view(1, -1)
+        < valid_counts.view(-1, 1)
+    )
+    if not bool(torch.equal(valid, prefix)):
+        raise ValueError("Previous overlap valid rows must form a contiguous prefix")
+
+    slices = _group_slices(groups)
+    rotation_slice = slices["future_heading_key_rot"]
+    current_rotations = normalize_quat_xyzw(current_heading_rotations)
+    canonical_previous = previous_overlap.clone()
+    previous_rotations = previous_overlap[..., rotation_slice].reshape(
+        previous_overlap.shape[0], expected_overlap, 6, 4
+    )
+    previous_rotations = canonicalize_quat_sequence_to_anchor_xyzw(
+        previous_rotations, current_rotations
+    )
+    canonical_previous[..., rotation_slice] = previous_rotations.reshape(
+        previous_overlap.shape[0], expected_overlap, 24
+    )
+
+    base = torch.zeros(
+        previous_overlap.shape[0],
+        int(action_horizon),
+        V2_ACTION_DIM,
+        device=previous_overlap.device,
+        dtype=previous_overlap.dtype,
+    )
+    base_rotations = current_rotations[:, None].expand(-1, int(action_horizon), -1, -1)
+    base[..., rotation_slice] = base_rotations.reshape(
+        previous_overlap.shape[0], int(action_horizon), 24
+    )
+
+    valid_expanded = valid.unsqueeze(-1)
+    base[:, :expected_overlap] = torch.where(
+        valid_expanded, canonical_previous, base[:, :expected_overlap]
+    )
+    if bool((valid_counts > 0).any()):
+        last_index = (valid_counts - 1).clamp_min(0)
+        gather_index = last_index[:, None, None].expand(-1, 1, V2_ACTION_DIM)
+        last_value = torch.gather(canonical_previous, 1, gather_index)
+        tail_rows = torch.arange(
+            int(action_horizon), device=base.device
+        ).view(1, -1) >= valid_counts.view(-1, 1)
+        has_previous = (valid_counts > 0).view(-1, 1, 1)
+        base = torch.where(
+            (tail_rows.unsqueeze(-1) & has_previous),
+            last_value.expand(-1, int(action_horizon), -1),
+            base,
+        )
+    return base, canonical_previous
+
+
+def _smooth_unit_rms_noise(
+    shape: tuple[int, ...],
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    temporal_kernel: int,
+    vector_width: int | None = None,
+) -> torch.Tensor:
+    """Generate temporally correlated noise with unit RMS physical magnitude."""
+
+    if len(shape) < 3:
+        raise ValueError(f"Smooth trajectory noise needs [B,T,...], got {shape}")
+    work = torch.randn(*shape, device=device, dtype=torch.float32)
+    batch, horizon = shape[:2]
+    channels = int(work[0, 0].numel())
+    work = work.reshape(batch, horizon, channels).transpose(1, 2)
+    kernel = max(1, min(int(temporal_kernel), int(horizon)))
+    if kernel % 2 == 0:
+        kernel = max(1, kernel - 1)
+    if kernel > 1:
+        work = F.avg_pool1d(work, kernel_size=kernel, stride=1, padding=kernel // 2)
+    work = work.transpose(1, 2).reshape(shape)
+    if vector_width is not None:
+        if shape[-1] != int(vector_width):
+            raise ValueError(f"Noise vector width mismatch: {shape[-1]} vs {vector_width}")
+        magnitude_squared = work.square().sum(dim=-1)
+    else:
+        magnitude_squared = work.square()
+    reduction_dims = tuple(range(1, magnitude_squared.ndim))
+    rms = magnitude_squared.mean(dim=reduction_dims, keepdim=True).sqrt()
+    while rms.ndim < work.ndim:
+        rms = rms.unsqueeze(-1)
+    return (work / rms.clamp_min(1e-6)).to(dtype=dtype)
+
+
+def add_calibrated_receding_v2_previous_noise(
+    previous_overlap: torch.Tensor,
+    previous_valid_mask: torch.Tensor,
+    action_scale: torch.Tensor,
+    noisy_sample_mask: torch.Tensor,
+    *,
+    position_std_m: float,
+    position_clip_m: float,
+    rotation_std_rad: float,
+    rotation_clip_rad: float,
+    wrist_std_rad: float,
+    wrist_clip_rad: float,
+    hand_joint_std_rad: float,
+    hand_joint_clip_rad: float,
+    temporal_kernel: int = 7,
+    groups: OrderedDict[str, int] = V2_ACTION_GROUPS,
+) -> torch.Tensor:
+    """Perturb a clean absolute previous plan using physical open-loop scales.
+
+    Euclidean noise is generated in physical units and divided by the action
+    normalization scale before it is added.  Rotation noise is a smooth
+    body-frame tangent composed on the right, never quaternion-component
+    Gaussian noise.  Only samples selected by ``noisy_sample_mask`` and valid
+    overlap rows are changed.
+    """
+
+    if previous_overlap.ndim != 3 or previous_overlap.shape[-1] != V2_ACTION_DIM:
+        raise ValueError(f"Previous overlap must be [B,L,62], got {previous_overlap.shape}")
+    if previous_valid_mask.shape != previous_overlap.shape[:2]:
+        raise ValueError("Previous noise mask must match [B,L]")
+    if action_scale.shape != (previous_overlap.shape[0], V2_ACTION_DIM):
+        raise ValueError(
+            f"Action scale must be [B,62], got {tuple(action_scale.shape)}"
+        )
+    if noisy_sample_mask.numel() != previous_overlap.shape[0]:
+        raise ValueError("Noisy-sample mask must contain one value per batch row")
+    parameters = (
+        position_std_m,
+        position_clip_m,
+        rotation_std_rad,
+        rotation_clip_rad,
+        wrist_std_rad,
+        wrist_clip_rad,
+        hand_joint_std_rad,
+        hand_joint_clip_rad,
+    )
+    if any(float(value) < 0.0 for value in parameters):
+        raise ValueError("Previous-plan noise scales and clips must be non-negative")
+
+    slices = _group_slices(groups)
+    result = previous_overlap.clone()
+    batch, horizon = previous_overlap.shape[:2]
+    apply_mask = (
+        (previous_valid_mask > 0.5)
+        * noisy_sample_mask.reshape(batch, 1).to(device=previous_overlap.device).bool()
+    )
+
+    def clipped_vector_noise(
+        shape: tuple[int, ...], std: float, clip: float, vector_width: int | None
+    ) -> torch.Tensor:
+        noise = _smooth_unit_rms_noise(
+            shape,
+            device=previous_overlap.device,
+            dtype=previous_overlap.dtype,
+            temporal_kernel=temporal_kernel,
+            vector_width=vector_width,
+        ) * float(std)
+        if float(clip) > 0.0:
+            if vector_width is None:
+                noise = noise.clamp(min=-float(clip), max=float(clip))
+            else:
+                magnitude = noise.norm(dim=-1, keepdim=True)
+                noise = noise * (float(clip) / magnitude.clamp_min(1e-8)).clamp(max=1.0)
+        return noise
+
+    position_slice = slices["future_heading_xy_world_z_key_pos"]
+    if float(position_std_m) > 0.0:
+        noise_m = clipped_vector_noise(
+            (batch, horizon, 6, 3), position_std_m, position_clip_m, 3
+        ).reshape(batch, horizon, 18)
+        scale = action_scale[:, None, position_slice].to(
+            device=result.device, dtype=result.dtype
+        ).clamp_min(1e-8)
+        result[..., position_slice] = result[..., position_slice] + (
+            noise_m / scale
+        ) * apply_mask.unsqueeze(-1)
+
+    rotation_slice = slices["future_heading_key_rot"]
+    rotations = normalize_quat_xyzw(
+        result[..., rotation_slice].reshape(batch, horizon, 6, 4)
+    )
+    if float(rotation_std_rad) > 0.0:
+        tangent = clipped_vector_noise(
+            (batch, horizon, 6, 3), rotation_std_rad, rotation_clip_rad, 3
+        )
+        tangent = tangent * apply_mask[:, :, None, None]
+        rotations = so3_integrate_quat_xyzw(rotations, tangent)
+    result[..., rotation_slice] = rotations.reshape(batch, horizon, 24)
+
+    control_slice = slices["extra_control_target"]
+    wrist_slice = slice(control_slice.start, control_slice.start + 6)
+    hand_slice = slice(control_slice.start + 6, control_slice.stop)
+    for group_slice, width, std, clip in (
+        (wrist_slice, 6, wrist_std_rad, wrist_clip_rad),
+        (hand_slice, 14, hand_joint_std_rad, hand_joint_clip_rad),
+    ):
+        if float(std) <= 0.0:
+            continue
+        noise_rad = clipped_vector_noise(
+            (batch, horizon, width), std, clip, None
+        )
+        scale = action_scale[:, None, group_slice].to(
+            device=result.device, dtype=result.dtype
+        ).clamp_min(1e-8)
+        result[..., group_slice] = result[..., group_slice] + (
+            noise_rad / scale
+        ) * apply_mask.unsqueeze(-1)
+    return result
+
+
+def encode_receding_v2_action_residual(
+    absolute_action: torch.Tensor,
+    residual_base: torch.Tensor,
+    groups: OrderedDict[str, int] = V2_ACTION_GROUPS,
+) -> torch.Tensor:
+    """Encode an absolute normalized action as an additive/right-SO(3) residual."""
+
+    if absolute_action.shape != residual_base.shape:
+        raise ValueError(
+            f"Absolute action/base mismatch: {absolute_action.shape} vs {residual_base.shape}"
+        )
+    slices = _group_slices(groups)
+    encoded = absolute_action - residual_base
+    rotation_slice = slices["future_heading_key_rot"]
+    base_rotation = residual_base[..., rotation_slice].reshape(*absolute_action.shape[:-1], 6, 4)
+    target_rotation = absolute_action[..., rotation_slice].reshape(*absolute_action.shape[:-1], 6, 4)
+    relative_rotation = so3_right_relative_quat_xyzw(base_rotation, target_rotation)
+    encoded[..., rotation_slice] = relative_rotation.reshape(*absolute_action.shape[:-1], 24)
+    return encoded
+
+
+def reconstruct_receding_v2_absolute_action(
+    residual_action: torch.Tensor,
+    residual_base: torch.Tensor,
+    groups: OrderedDict[str, int] = V2_ACTION_GROUPS,
+) -> torch.Tensor:
+    """Decode additive/right-SO(3) residuals to the public absolute action ABI."""
+
+    if residual_action.shape != residual_base.shape:
+        raise ValueError(
+            f"Residual action/base mismatch: {residual_action.shape} vs {residual_base.shape}"
+        )
+    slices = _group_slices(groups)
+    absolute = residual_base + residual_action
+    rotation_slice = slices["future_heading_key_rot"]
+    base_rotation = residual_base[..., rotation_slice].reshape(*residual_action.shape[:-1], 6, 4)
+    relative_rotation = residual_action[..., rotation_slice].reshape(
+        *residual_action.shape[:-1], 6, 4
+    )
+    absolute_rotation = so3_right_compose_quat_xyzw(base_rotation, relative_rotation)
+    absolute[..., rotation_slice] = absolute_rotation.reshape(*residual_action.shape[:-1], 24)
+    return absolute
 
 
 def parse_receding_v2_action_groups(

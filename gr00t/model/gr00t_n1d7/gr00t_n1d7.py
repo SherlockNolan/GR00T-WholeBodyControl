@@ -51,8 +51,13 @@ from gr00t.model.modules.g1_spatial_ref_head import (
 from gr00t.model.modules.g1_spatial_receding_v2_head import (
     G1SpatialRecedingV2ActionDecoder,
     G1SpatialRecedingV2Conditioner,
+    add_calibrated_receding_v2_previous_noise,
+    build_receding_v2_residual_base,
+    encode_receding_v2_action_residual,
     g1_spatial_receding_v2_physics_losses,
     parse_receding_v2_action_groups,
+    receding_v2_previous_overlap_horizon,
+    reconstruct_receding_v2_absolute_action,
 )
 
 
@@ -155,9 +160,33 @@ class Gr00tN1d7ActionHead(nn.Module):
             num_embodiments=config.max_num_embodiments,
         )
         self.g1_spatial_previous_chunk_segment_embedding = None
+        if bool(getattr(config, "g1_spatial_residual_previous40", False)) and not bool(
+            getattr(config, "g1_spatial_previous_chunk_conditioning", False)
+        ):
+            raise ValueError(
+                "Residual Spatial v2 requires previous-chunk conditioning"
+            )
         if bool(getattr(config, "g1_spatial_previous_chunk_conditioning", False)):
             if not bool(getattr(config, "use_g1_spatial_receding_v2_head", False)):
                 raise ValueError("Previous-chunk conditioning is only valid for Spatial v2")
+            if bool(getattr(config, "g1_spatial_residual_previous40", False)):
+                residual_contract = {
+                    "action_horizon": 60,
+                    "max_action_dim": 62,
+                    "g1_spatial_previous_chunk_horizon": 40,
+                    "g1_spatial_previous_chunk_abi": (
+                        "aligned_overlap40_right_trivialized_so3_residual_v2"
+                    ),
+                    "g1_spatial_rotation_residual_convention": "right_trivialized_xyzw",
+                    "g1_spatial_absolute_action_output": True,
+                }
+                for field, expected in residual_contract.items():
+                    actual = getattr(config, field, None)
+                    if actual != expected:
+                        raise ValueError(
+                            f"Residual Spatial v2 config {field}={actual!r}; "
+                            f"expected {expected!r}"
+                        )
             self.g1_spatial_previous_chunk_segment_embedding = nn.Parameter(
                 torch.zeros(1, 1, self.input_embedding_dim)
             )
@@ -364,9 +393,167 @@ class Gr00tN1d7ActionHead(nn.Module):
             )
         return normalize_quat_xyzw(values.reshape(values.shape[0], -1, 4))
 
-    def _encode_g1_previous_chunk_condition(
+    def _prepare_g1_previous_chunk_condition(
         self,
         action_input: BatchFeature,
+        state_history: torch.Tensor,
+    ) -> dict[str, torch.Tensor] | None:
+        """Validate, augment and (for residual v2) extend the previous plan.
+
+        Residual-v2 samples choose exactly one training mode: dropped, noisy,
+        or clean.  The effective mask is shared by the condition tokens and
+        the residual base, so dropout cannot leave behind a hidden plan that
+        the decoder never observed.
+        """
+
+        if self.g1_spatial_previous_chunk_segment_embedding is None:
+            return None
+        residual_previous40 = bool(
+            getattr(self.config, "g1_spatial_residual_previous40", False)
+        )
+        if residual_previous40:
+            keys = (
+                "g1_spatial_residual_previous_chunk_aligned_action",
+                "g1_spatial_residual_previous_chunk_valid_mask",
+                "g1_spatial_residual_previous_chunk_available",
+            )
+        else:
+            keys = (
+                "g1_spatial_previous_chunk_aligned_action",
+                "g1_spatial_previous_chunk_valid_mask",
+                "g1_spatial_previous_chunk_available",
+            )
+        missing = [key for key in keys if key not in action_input]
+        if missing:
+            raise KeyError(f"Previous-chunk conditioned v2 input lacks {missing}")
+        previous = action_input[keys[0]]
+        valid = action_input[keys[1]].reshape(previous.shape[0], previous.shape[1])
+        available = action_input[keys[2]].reshape(previous.shape[0], -1)[:, :1]
+        expected_horizon = (
+            int(getattr(self.config, "g1_spatial_previous_chunk_horizon", 0))
+            if residual_previous40
+            else int(self.config.action_horizon)
+        )
+        expected = (previous.shape[0], expected_horizon, int(self.config.max_action_dim))
+        if tuple(previous.shape) != expected:
+            raise ValueError(
+                f"Previous chunk has shape {tuple(previous.shape)}; expected {expected}"
+            )
+        _require_finite_g1_tensor("previous_chunk", previous)
+        _require_finite_g1_tensor("previous_chunk_valid", valid)
+        _require_finite_g1_tensor("previous_chunk_available", available)
+        valid = (valid > 0.5).to(previous.dtype)
+        available = (available > 0.5).to(previous.dtype)
+        valid = valid * available
+
+        noisy_samples = torch.zeros(
+            previous.shape[0], device=previous.device, dtype=torch.bool
+        )
+        dropped_samples = torch.zeros_like(noisy_samples)
+        if residual_previous40 and self.training:
+            dropout_probability = float(
+                getattr(self.config, "g1_spatial_previous_chunk_dropout_prob", 0.10)
+            )
+            noise_probability = float(
+                getattr(self.config, "g1_spatial_previous_chunk_noise_probability", 0.70)
+            )
+            clean_probability = float(
+                getattr(self.config, "g1_spatial_previous_chunk_clean_prob", 0.20)
+            )
+            if (
+                dropout_probability < 0.0
+                or noise_probability < 0.0
+                or clean_probability < 0.0
+                or abs(
+                    dropout_probability + noise_probability + clean_probability - 1.0
+                )
+                > 1e-6
+            ):
+                raise ValueError(
+                    "Residual previous dropout/noise/clean probabilities must be "
+                    "non-negative and sum to one"
+                )
+            draw = torch.rand(previous.shape[0], device=previous.device)
+            dropped_samples = draw < dropout_probability
+            noisy_samples = (draw >= dropout_probability) & (
+                draw < dropout_probability + noise_probability
+            )
+            effective_keep = (~dropped_samples).to(previous.dtype).view(-1, 1)
+            valid = valid * effective_keep
+            available = available * effective_keep
+            if bool(noisy_samples.any()):
+                if "g1_spatial_action_scale" not in action_input:
+                    raise KeyError(
+                        "Residual previous noise requires physical action scale metadata"
+                    )
+                previous = add_calibrated_receding_v2_previous_noise(
+                    previous,
+                    valid,
+                    action_input.g1_spatial_action_scale.to(
+                        device=previous.device, dtype=previous.dtype
+                    ).reshape(previous.shape[0], -1),
+                    noisy_samples,
+                    position_std_m=float(
+                        getattr(self.config, "g1_spatial_previous_position_noise_std_m", 0.0)
+                    ),
+                    position_clip_m=float(
+                        getattr(self.config, "g1_spatial_previous_position_noise_clip_m", 0.0)
+                    ),
+                    rotation_std_rad=float(
+                        getattr(self.config, "g1_spatial_previous_rotation_noise_std_rad", 0.0)
+                    ),
+                    rotation_clip_rad=float(
+                        getattr(self.config, "g1_spatial_previous_rotation_noise_clip_rad", 0.0)
+                    ),
+                    wrist_std_rad=float(
+                        getattr(self.config, "g1_spatial_previous_wrist_noise_std_rad", 0.0)
+                    ),
+                    wrist_clip_rad=float(
+                        getattr(self.config, "g1_spatial_previous_wrist_noise_clip_rad", 0.0)
+                    ),
+                    hand_joint_std_rad=float(
+                        getattr(
+                            self.config,
+                            "g1_spatial_previous_hand_joint_noise_std_rad",
+                            0.0,
+                        )
+                    ),
+                    hand_joint_clip_rad=float(
+                        getattr(
+                            self.config,
+                            "g1_spatial_previous_hand_joint_noise_clip_rad",
+                            0.0,
+                        )
+                    ),
+                    temporal_kernel=int(
+                        getattr(self.config, "g1_spatial_previous_noise_temporal_kernel", 7)
+                    ),
+                    groups=self.g1_spatial_action_groups,
+                )
+
+        prepared: dict[str, torch.Tensor] = {
+            "previous": previous,
+            "valid": valid,
+            "available": available,
+            "noisy_samples": noisy_samples,
+            "dropped_samples": dropped_samples,
+        }
+        if residual_previous40:
+            current_rotations = self._g1_current_heading_key_rotations(state_history)
+            base, canonical_previous = build_receding_v2_residual_base(
+                previous,
+                valid,
+                current_rotations,
+                action_horizon=int(self.config.action_horizon),
+                groups=self.g1_spatial_action_groups,
+            )
+            prepared["previous"] = canonical_previous
+            prepared["base"] = base
+        return prepared
+
+    def _encode_g1_previous_chunk_condition(
+        self,
+        prepared: dict[str, torch.Tensor] | None,
         embodiment_id: torch.Tensor,
     ) -> torch.Tensor | None:
         """Encode the time-aligned preceding plan as separate DiT tokens.
@@ -377,33 +564,11 @@ class Gr00tN1d7ActionHead(nn.Module):
         encoder biases cannot masquerade as a previous plan.
         """
 
-        if self.g1_spatial_previous_chunk_segment_embedding is None:
+        if prepared is None:
             return None
-        required = (
-            "g1_spatial_previous_chunk_aligned_action",
-            "g1_spatial_previous_chunk_valid_mask",
-            "g1_spatial_previous_chunk_available",
-        )
-        missing = [key for key in required if key not in action_input]
-        if missing:
-            raise KeyError(f"Previous-chunk conditioned v2 input lacks {missing}")
-        previous = action_input.g1_spatial_previous_chunk_aligned_action
-        valid = action_input.g1_spatial_previous_chunk_valid_mask
-        available = action_input.g1_spatial_previous_chunk_available
-        expected = (
-            previous.shape[0],
-            int(self.config.action_horizon),
-            int(self.config.max_action_dim),
-        )
-        if tuple(previous.shape) != expected:
-            raise ValueError(
-                f"Previous chunk has shape {tuple(previous.shape)}; expected {expected}"
-            )
-        valid = valid.reshape(previous.shape[0], previous.shape[1])
-        available = available.reshape(previous.shape[0], -1)[:, :1]
-        _require_finite_g1_tensor("previous_chunk", previous)
-        _require_finite_g1_tensor("previous_chunk_valid", valid)
-        _require_finite_g1_tensor("previous_chunk_available", available)
+        previous = prepared["previous"]
+        valid = prepared["valid"]
+        available = prepared["available"]
         clean_timestep = torch.full(
             (previous.shape[0],),
             int(self.num_timestep_buckets - 1),
@@ -412,7 +577,9 @@ class Gr00tN1d7ActionHead(nn.Module):
         )
         features = self.action_encoder(previous, clean_timestep, embodiment_id)
         mask = (valid > 0.5).to(features.dtype) * (available > 0.5).to(features.dtype)
-        if self.training:
+        if self.training and not bool(
+            getattr(self.config, "g1_spatial_residual_previous40", False)
+        ):
             dropout_prob = float(
                 getattr(self.config, "g1_spatial_previous_chunk_dropout_prob", 0.10)
             )
@@ -496,14 +663,35 @@ class Gr00tN1d7ActionHead(nn.Module):
         # Previous-plan dropout is controlled independently inside its encoder;
         # the legacy state-dropout augmentation must not erase it 80% of the
         # time or the recurrent path will never become useful.
+        prepared_previous = self._prepare_g1_previous_chunk_condition(
+            action_input, state_history
+        )
         previous_chunk_features = self._encode_g1_previous_chunk_condition(
-            action_input, embodiment_id
+            prepared_previous, embodiment_id
         )
         if previous_chunk_features is not None:
             state_features = torch.cat((state_features, previous_chunk_features), dim=1)
 
         # Embed noised action trajectory.
-        actions = action_input.action
+        absolute_actions = action_input.action
+        residual_base = (
+            prepared_previous.get("base")
+            if prepared_previous is not None
+            else None
+        )
+        residual_previous40 = bool(
+            getattr(self.config, "g1_spatial_residual_previous40", False)
+        )
+        if residual_previous40:
+            if residual_base is None:
+                raise RuntimeError("Residual Spatial v2 did not construct its 60-row base")
+            actions = encode_receding_v2_action_residual(
+                absolute_actions,
+                residual_base,
+                self.g1_spatial_action_groups,
+            )
+        else:
+            actions = absolute_actions
         if self.g1_spatial_action_groups is not None:
             _require_finite_g1_tensor("actions", actions)
         # Adjacent requests are independent diffusion calls at deployment.
@@ -539,6 +727,15 @@ class Gr00tN1d7ActionHead(nn.Module):
             current_rotations = current_rotations.unsqueeze(1).expand(
                 -1, actions.shape[1], -1, -1
             )
+            if residual_previous40:
+                # The diffusion variable is now a right-relative SO(3)
+                # element.  Its neutral source is identity, not the current
+                # robot's absolute heading rotation; using the latter would
+                # apply the current pose twice during reconstruction.
+                rotation_flow_base = torch.zeros_like(current_rotations)
+                rotation_flow_base[..., 3] = 1.0
+            else:
+                rotation_flow_base = current_rotations
             base_noise_std = float(
                 getattr(self.config, "g1_spatial_rotation_base_noise_std_rad", 0.5)
             )
@@ -555,7 +752,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                 dtype=actions.dtype,
             )
             rotation_source = so3_integrate_quat_xyzw(
-                current_rotations,
+                rotation_flow_base,
                 shared_rotation_noise,
             )
             rotation_velocity = so3_relative_log_xyzw(rotation_source, rotation_target)
@@ -701,6 +898,16 @@ class Gr00tN1d7ActionHead(nn.Module):
             "mask/action_count": action_mask.sum().detach(),
             "mask/action_fraction": action_mask.to(dtype=torch.float32).mean().detach(),
         }
+        if prepared_previous is not None and residual_previous40:
+            loss_metrics["metric/previous/noisy_fraction"] = prepared_previous[
+                "noisy_samples"
+            ].float().mean().detach()
+            loss_metrics["metric/previous/dropout_fraction"] = prepared_previous[
+                "dropped_samples"
+            ].float().mean().detach()
+            loss_metrics["metric/previous/valid_fraction"] = prepared_previous[
+                "valid"
+            ].float().mean().detach()
         if self.g1_spatial_action_groups is not None and flow_loss_weight == 0.0:
             # This is not part of the Spatial objective.  It is opt-in because
             # the quaternion slice is generated by the separate SO(3) tangent
@@ -778,6 +985,19 @@ class Gr00tN1d7ActionHead(nn.Module):
             action_estimate[..., rotation_slice] = rotation_endpoint.reshape(
                 *actions.shape[:-1], rotation_slice.stop - rotation_slice.start
             ).to(dtype=action_estimate.dtype)
+            if residual_previous40:
+                # The vector field and SO(3) tangent flow above live in
+                # residual space.  From here onward every physics, imitation
+                # and overlap objective must see the reconstructed public
+                # absolute action ABI.
+                action_estimate = reconstruct_receding_v2_absolute_action(
+                    action_estimate,
+                    residual_base,
+                    self.g1_spatial_action_groups,
+                )
+                _require_finite_g1_tensor(
+                    "reconstructed_absolute_action_estimate", action_estimate
+                )
         if (
             self.g1_spatial_action_groups is not None
             and float(getattr(self.config, "g1_spatial_physics_loss_weight", 0.0)) > 0.0
@@ -1097,6 +1317,44 @@ class Gr00tN1d7ActionHead(nn.Module):
                 decay_s=float(
                     getattr(self.config, "g1_spatial_consistency_decay_s", 0.5)
                 ),
+                activation_step=(
+                    None
+                    if int(
+                        getattr(self.config, "g1_spatial_consistency_activation_step", -1)
+                    )
+                    < 0
+                    else int(
+                        getattr(self.config, "g1_spatial_consistency_activation_step", -1)
+                    )
+                ),
+                pre_activation_weight=float(
+                    getattr(
+                        self.config,
+                        "g1_spatial_consistency_pre_activation_weight",
+                        0.25,
+                    )
+                ),
+                position_velocity_tolerance_m_s=float(
+                    getattr(
+                        self.config,
+                        "g1_spatial_consistency_position_velocity_tolerance_m_s",
+                        0.10,
+                    )
+                ),
+                position_acceleration_tolerance_m_s2=float(
+                    getattr(
+                        self.config,
+                        "g1_spatial_consistency_position_acceleration_tolerance_m_s2",
+                        1.0,
+                    )
+                ),
+                rotation_velocity_tolerance_rad_s=float(
+                    getattr(
+                        self.config,
+                        "g1_spatial_consistency_rotation_velocity_tolerance_rad_s",
+                        0.5,
+                    )
+                ),
             )
             position_consistency_weight = float(
                 getattr(self.config, "g1_spatial_consistency_position_loss_weight", 0.05)
@@ -1110,6 +1368,27 @@ class Gr00tN1d7ActionHead(nn.Module):
             wrist_consistency_weight = float(
                 getattr(self.config, "g1_spatial_consistency_wrist_loss_weight", 0.05)
             )
+            position_velocity_consistency_weight = float(
+                getattr(
+                    self.config,
+                    "g1_spatial_consistency_position_velocity_loss_weight",
+                    0.0,
+                )
+            )
+            position_acceleration_consistency_weight = float(
+                getattr(
+                    self.config,
+                    "g1_spatial_consistency_position_acceleration_loss_weight",
+                    0.0,
+                )
+            )
+            rotation_velocity_consistency_weight = float(
+                getattr(
+                    self.config,
+                    "g1_spatial_consistency_rotation_velocity_loss_weight",
+                    0.0,
+                )
+            )
             raw_async_consistency_loss = (
                 position_consistency_weight
                 * async_consistency_terms["position_normalized_huber"]
@@ -1122,6 +1401,18 @@ class Gr00tN1d7ActionHead(nn.Module):
                 + hand_consistency_weight
                 * async_consistency_terms.get(
                     "hand_joint_normalized_huber", torch.zeros_like(loss)
+                )
+                + position_velocity_consistency_weight
+                * async_consistency_terms.get(
+                    "position_velocity_normalized_huber", torch.zeros_like(loss)
+                )
+                + position_acceleration_consistency_weight
+                * async_consistency_terms.get(
+                    "position_acceleration_normalized_huber", torch.zeros_like(loss)
+                )
+                + rotation_velocity_consistency_weight
+                * async_consistency_terms.get(
+                    "rotation_velocity_normalized_huber", torch.zeros_like(loss)
                 )
             )
             trainer_step = int(
@@ -1167,6 +1458,9 @@ class Gr00tN1d7ActionHead(nn.Module):
                     "rotation_mean_deg",
                     "wrist_mae_rad",
                     "hand_joint_mae_rad",
+                    "position_velocity_rmse_m_s",
+                    "position_acceleration_rmse_m_s2",
+                    "rotation_velocity_rmse_rad_s",
                     "delta_s_mean",
                     "overlap_steps_mean",
                 } else "loss"
@@ -1193,6 +1487,27 @@ class Gr00tN1d7ActionHead(nn.Module):
                 * wrist_consistency_weight
                 * async_consistency_terms.get(
                     "wrist_normalized_huber", torch.zeros_like(loss)
+                )
+            ).detach()
+            loss_metrics["loss/consistency/position_velocity_weighted"] = (
+                effective_consistency_scale
+                * position_velocity_consistency_weight
+                * async_consistency_terms.get(
+                    "position_velocity_normalized_huber", torch.zeros_like(loss)
+                )
+            ).detach()
+            loss_metrics["loss/consistency/position_acceleration_weighted"] = (
+                effective_consistency_scale
+                * position_acceleration_consistency_weight
+                * async_consistency_terms.get(
+                    "position_acceleration_normalized_huber", torch.zeros_like(loss)
+                )
+            ).detach()
+            loss_metrics["loss/consistency/rotation_velocity_weighted"] = (
+                effective_consistency_scale
+                * rotation_velocity_consistency_weight
+                * async_consistency_terms.get(
+                    "rotation_velocity_normalized_huber", torch.zeros_like(loss)
                 )
             ).detach()
             loss_metrics["loss/consistency/raw_weighted"] = (
@@ -1271,13 +1586,19 @@ class Gr00tN1d7ActionHead(nn.Module):
             state = state.view(state.shape[0], 1, -1)
             state_features = self.state_encoder(state, embodiment_id)
 
+        prepared_previous = self._prepare_g1_previous_chunk_condition(
+            action_input, state_history
+        )
         previous_chunk_features = self._encode_g1_previous_chunk_condition(
-            action_input, embodiment_id
+            prepared_previous, embodiment_id
         )
         if previous_chunk_features is not None:
             state_features = torch.cat((state_features, previous_chunk_features), dim=1)
 
-        return BatchFeature(data={"backbone_features": vl_embeds, "state_features": state_features})
+        result = {"backbone_features": vl_embeds, "state_features": state_features}
+        if prepared_previous is not None and "base" in prepared_previous:
+            result["g1_spatial_residual_base"] = prepared_previous["base"]
+        return BatchFeature(data=result)
 
     @torch.no_grad()
     def get_action_with_features(
@@ -1287,6 +1608,7 @@ class Gr00tN1d7ActionHead(nn.Module):
         embodiment_id: torch.Tensor,
         backbone_output: BatchFeature,
         action_input: BatchFeature,
+        residual_base: torch.Tensor | None = None,
         options: dict[str, Any] | None = None,
     ) -> BatchFeature:
         """
@@ -1309,6 +1631,18 @@ class Gr00tN1d7ActionHead(nn.Module):
             device=device,
         )
         g1_slices = None
+        residual_previous40 = bool(
+            getattr(self.config, "g1_spatial_residual_previous40", False)
+        )
+        if residual_previous40:
+            if residual_base is None:
+                raise RuntimeError("Residual Spatial v2 inference lacks its reconstructed base")
+            expected_base = (batch_size, int(self.config.action_horizon), self.action_dim)
+            if tuple(residual_base.shape) != expected_base:
+                raise ValueError(
+                    f"Residual base has shape {tuple(residual_base.shape)}; "
+                    f"expected {expected_base}"
+                )
         if self.g1_spatial_action_groups is not None:
             g1_slices = action_group_slices(self.g1_spatial_action_groups)
             rotation_slice = g1_slices["future_heading_key_rot"]
@@ -1322,6 +1656,11 @@ class Gr00tN1d7ActionHead(nn.Module):
             current_rotations = current_rotations.unsqueeze(1).expand(
                 -1, self.config.action_horizon, -1, -1
             )
+            if residual_previous40:
+                rotation_flow_base = torch.zeros_like(current_rotations)
+                rotation_flow_base[..., 3] = 1.0
+            else:
+                rotation_flow_base = current_rotations
             base_noise_std = float(
                 getattr(self.config, "g1_spatial_rotation_base_noise_std_rad", 0.5)
             )
@@ -1334,7 +1673,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                 dtype=actions.dtype,
             )
             initial_rotations = so3_integrate_quat_xyzw(
-                current_rotations,
+                rotation_flow_base,
                 shared_rotation_noise,
             )
             actions[..., rotation_slice] = initial_rotations.reshape(
@@ -1453,6 +1792,13 @@ class Gr00tN1d7ActionHead(nn.Module):
                 batch_size, self.action_horizon, rotation_width
             )
 
+        if residual_previous40:
+            actions = reconstruct_receding_v2_absolute_action(
+                actions,
+                residual_base.to(device=actions.device, dtype=actions.dtype),
+                self.g1_spatial_action_groups,
+            )
+
         # Canonicalize quaternion signs across the returned horizon. The SO(3)
         # group integrator already guarantees unit norm at every step.
         if (
@@ -1505,6 +1851,7 @@ class Gr00tN1d7ActionHead(nn.Module):
             embodiment_id=action_input.embodiment_id,
             backbone_output=backbone_output,
             action_input=action_input,
+            residual_base=features.get("g1_spatial_residual_base"),
             options=options,
         )
 

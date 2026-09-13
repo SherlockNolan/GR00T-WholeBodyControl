@@ -601,7 +601,13 @@ def make_policy_observation(policy: Any, args: argparse.Namespace) -> dict[str, 
     action_config = policy.modality_configs["action"]
     metadata_keys = set(getattr(action_config, "metadata_keys", None) or [])
     previous_key = "g1_spatial_previous_chunk_aligned_action"
-    if previous_key in metadata_keys:
+    residual_previous_key = "g1_spatial_residual_previous_chunk_aligned_action"
+    configured_previous_keys = metadata_keys.intersection(
+        {previous_key, residual_previous_key}
+    )
+    if len(configured_previous_keys) > 1:
+        raise RuntimeError("Benchmark modality mixes previous-chunk ABI versions")
+    if configured_previous_keys:
         action_horizon = int(getattr(policy.model.config, "action_horizon", 0))
         action_dim = int(getattr(policy.model.config, "max_action_dim", 0))
         if action_horizon != 60 or action_dim <= 0:
@@ -609,14 +615,27 @@ def make_policy_observation(policy: Any, args: argparse.Namespace) -> dict[str, 
                 "Previous-chunk benchmark expects a 60-row action contract with a "
                 f"positive action width; got horizon={action_horizon}, dim={action_dim}"
             )
-        valid_mask = np.zeros((batch_size, action_horizon), dtype=np.float32)
+        residual = residual_previous_key in configured_previous_keys
+        previous_horizon = 40 if residual else action_horizon
+        conditioned_key = residual_previous_key if residual else previous_key
+        mask_key = (
+            "g1_spatial_residual_previous_chunk_valid_mask"
+            if residual
+            else "g1_spatial_previous_chunk_valid_mask"
+        )
+        available_key = (
+            "g1_spatial_residual_previous_chunk_available"
+            if residual
+            else "g1_spatial_previous_chunk_available"
+        )
+        valid_mask = np.zeros((batch_size, previous_horizon), dtype=np.float32)
         valid_mask[:, :40] = 1.0
         observation["metadata"] = {
-            previous_key: np.zeros(
-                (batch_size, action_horizon, action_dim), dtype=np.float32
+            conditioned_key: np.zeros(
+                (batch_size, previous_horizon, action_dim), dtype=np.float32
             ),
-            "g1_spatial_previous_chunk_valid_mask": valid_mask,
-            "g1_spatial_previous_chunk_available": np.ones(
+            mask_key: valid_mask,
+            available_key: np.ones(
                 (batch_size, 1), dtype=np.float32
             ),
         }

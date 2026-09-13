@@ -908,14 +908,19 @@ def _setup_dit_only(policy, trt_engine_path):
         embodiment_id,
         backbone_output,
         action_input=None,
+        residual_base=None,
         options=None,
     ):
         """get_action_with_features with DiT replaced by TRT.
 
-        ``action_input``/``options`` are accepted (and unused) so the patched
+        ``action_input``/``residual_base``/``options`` are accepted (and unused) so the patched
         method matches the ``Gr00tN1d7.get_action_with_features`` contract that
         ``get_action`` calls with these keywords; the DiT-only path needs neither.
         """
+        if residual_base is not None:
+            raise RuntimeError(
+                "DiT-only TensorRT does not implement Spatial-v2 residual reconstruction"
+            )
         vl_embs = backbone_features
         batch_size = vl_embs.shape[0]
         device = vl_embs.device

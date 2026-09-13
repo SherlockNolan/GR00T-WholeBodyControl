@@ -45,6 +45,7 @@ GET_ACTION_WITH_FEATURES_KWARGS = (
     "embodiment_id",
     "backbone_output",
     "action_input",
+    "residual_base",
     "options",
 )
 

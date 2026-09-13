@@ -168,6 +168,9 @@ if __name__ == "__main__":
     use_g1_spatial_previous_chunk = env_bool(
         "G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING", False
     )
+    use_g1_spatial_residual_previous40 = env_bool(
+        "G1_SPATIAL_RESIDUAL_PREVIOUS40", False
+    )
     g1_spatial_visual_history_frames = env_int(
         "G1_SPATIAL_VISUAL_HISTORY_FRAMES", 1
     )
@@ -184,6 +187,16 @@ if __name__ == "__main__":
         raise ValueError(
             "G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING requires the receding-v2 head"
         )
+    if use_g1_spatial_residual_previous40:
+        if not use_g1_spatial_previous_chunk or not use_g1_spatial_receding_v2:
+            raise ValueError(
+                "G1_SPATIAL_RESIDUAL_PREVIOUS40 requires receding-v2 previous-chunk conditioning"
+            )
+        if g1_spatial_tracker_window_horizon != 10:
+            raise ValueError(
+                "Residual previous40 is an H60/tracker10-only ABI; "
+                f"got tracker horizon {g1_spatial_tracker_window_horizon}"
+            )
     if env_bool("G1_SPATIAL_REF_HEAD", False) or use_g1_spatial_receding_v2:
         config.model.use_g1_spatial_ref_head = True
         config.model.use_g1_spatial_receding_v2_head = use_g1_spatial_receding_v2
@@ -193,6 +206,152 @@ if __name__ == "__main__":
         config.model.g1_spatial_previous_chunk_dropout_prob = env_float(
             "G1_SPATIAL_PREVIOUS_CHUNK_DROPOUT_PROB", 0.10
         )
+        config.model.g1_spatial_residual_previous40 = use_g1_spatial_residual_previous40
+        config.model.g1_spatial_previous_chunk_horizon = env_int(
+            "G1_SPATIAL_PREVIOUS_CHUNK_HORIZON",
+            40 if use_g1_spatial_residual_previous40 else 0,
+        )
+        config.model.g1_spatial_previous_chunk_abi = (
+            "aligned_overlap40_right_trivialized_so3_residual_v2"
+            if use_g1_spatial_residual_previous40
+            else ""
+        )
+        config.model.g1_spatial_rotation_residual_convention = (
+            "right_trivialized_xyzw" if use_g1_spatial_residual_previous40 else ""
+        )
+        config.model.g1_spatial_absolute_action_output = bool(
+            use_g1_spatial_residual_previous40
+        )
+        if use_g1_spatial_residual_previous40 and (
+            config.model.g1_spatial_previous_chunk_horizon != 40
+        ):
+            raise ValueError(
+                "Residual previous40 requires G1_SPATIAL_PREVIOUS_CHUNK_HORIZON=40"
+            )
+        config.model.g1_spatial_previous_chunk_noise_probability = env_float(
+            "G1_SPATIAL_PREVIOUS_CHUNK_NOISE_PROBABILITY",
+            0.70 if use_g1_spatial_residual_previous40 else 0.0,
+        )
+        config.model.g1_spatial_previous_chunk_clean_prob = env_float(
+            "G1_SPATIAL_PREVIOUS_CHUNK_CLEAN_PROB",
+            0.20 if use_g1_spatial_residual_previous40 else 1.0,
+        )
+        mode_probability_sum = (
+            config.model.g1_spatial_previous_chunk_noise_probability
+            + config.model.g1_spatial_previous_chunk_clean_prob
+            + config.model.g1_spatial_previous_chunk_dropout_prob
+        )
+        if use_g1_spatial_residual_previous40:
+            for probability_name, probability in (
+                (
+                    "G1_SPATIAL_PREVIOUS_CHUNK_NOISE_PROBABILITY",
+                    config.model.g1_spatial_previous_chunk_noise_probability,
+                ),
+                (
+                    "G1_SPATIAL_PREVIOUS_CHUNK_CLEAN_PROB",
+                    config.model.g1_spatial_previous_chunk_clean_prob,
+                ),
+                (
+                    "G1_SPATIAL_PREVIOUS_CHUNK_DROPOUT_PROB",
+                    config.model.g1_spatial_previous_chunk_dropout_prob,
+                ),
+            ):
+                if not 0.0 <= probability <= 1.0:
+                    raise ValueError(
+                        f"{probability_name} must be in [0,1], got {probability}"
+                    )
+            if abs(mode_probability_sum - 1.0) > 1e-6:
+                raise ValueError(
+                    "Residual previous-chunk noisy/clean/dropout probabilities must sum to 1; "
+                    f"got {mode_probability_sum}"
+                )
+        config.model.g1_spatial_previous_noise_temporal_kernel = env_int(
+            "G1_SPATIAL_PREVIOUS_NOISE_TEMPORAL_KERNEL", 7
+        )
+        if config.model.g1_spatial_previous_noise_temporal_kernel <= 0:
+            raise ValueError("G1_SPATIAL_PREVIOUS_NOISE_TEMPORAL_KERNEL must be positive")
+        for field_name, env_name, default in (
+            (
+                "g1_spatial_previous_position_noise_std_m",
+                "G1_SPATIAL_PREVIOUS_POSITION_NOISE_STD_M",
+                0.0,
+            ),
+            (
+                "g1_spatial_previous_position_noise_clip_m",
+                "G1_SPATIAL_PREVIOUS_POSITION_NOISE_CLIP_M",
+                0.0,
+            ),
+            (
+                "g1_spatial_previous_rotation_noise_std_rad",
+                "G1_SPATIAL_PREVIOUS_ROTATION_NOISE_STD_RAD",
+                0.0,
+            ),
+            (
+                "g1_spatial_previous_rotation_noise_clip_rad",
+                "G1_SPATIAL_PREVIOUS_ROTATION_NOISE_CLIP_RAD",
+                0.0,
+            ),
+            (
+                "g1_spatial_previous_wrist_noise_std_rad",
+                "G1_SPATIAL_PREVIOUS_WRIST_NOISE_STD_RAD",
+                0.0,
+            ),
+            (
+                "g1_spatial_previous_wrist_noise_clip_rad",
+                "G1_SPATIAL_PREVIOUS_WRIST_NOISE_CLIP_RAD",
+                0.0,
+            ),
+            (
+                "g1_spatial_previous_hand_joint_noise_std_rad",
+                "G1_SPATIAL_PREVIOUS_HAND_JOINT_NOISE_STD_RAD",
+                0.0,
+            ),
+            (
+                "g1_spatial_previous_hand_joint_noise_clip_rad",
+                "G1_SPATIAL_PREVIOUS_HAND_JOINT_NOISE_CLIP_RAD",
+                0.0,
+            ),
+        ):
+            value = env_float(env_name, default)
+            if value < 0.0:
+                raise ValueError(f"{env_name} must be non-negative, got {value}")
+            setattr(config.model, field_name, value)
+        if (
+            use_g1_spatial_residual_previous40
+            and config.model.g1_spatial_previous_chunk_noise_probability > 0.0
+        ):
+            for quantity_name, std, clip in (
+                (
+                    "position",
+                    config.model.g1_spatial_previous_position_noise_std_m,
+                    config.model.g1_spatial_previous_position_noise_clip_m,
+                ),
+                (
+                    "rotation",
+                    config.model.g1_spatial_previous_rotation_noise_std_rad,
+                    config.model.g1_spatial_previous_rotation_noise_clip_rad,
+                ),
+                (
+                    "wrist",
+                    config.model.g1_spatial_previous_wrist_noise_std_rad,
+                    config.model.g1_spatial_previous_wrist_noise_clip_rad,
+                ),
+                (
+                    "hand_joint",
+                    config.model.g1_spatial_previous_hand_joint_noise_std_rad,
+                    config.model.g1_spatial_previous_hand_joint_noise_clip_rad,
+                ),
+            ):
+                if std <= 0.0 or clip <= 0.0:
+                    raise ValueError(
+                        f"Residual previous40 {quantity_name} noise std/clip must be positive "
+                        "when noisy conditioning is enabled"
+                    )
+                if clip < std:
+                    raise ValueError(
+                        f"Residual previous40 {quantity_name} noise clip ({clip}) must be "
+                        f"at least its std ({std})"
+                    )
         config.model.g1_spatial_visual_history_frames = (
             g1_spatial_visual_history_frames
         )
@@ -383,6 +542,61 @@ if __name__ == "__main__":
             "G1_SPATIAL_CONSISTENCY_DECAY_S",
             0.5,
         )
+        config.model.g1_spatial_consistency_activation_step = env_int(
+            "G1_SPATIAL_CONSISTENCY_ACTIVATION_STEP",
+            20 if use_g1_spatial_residual_previous40 else -1,
+        )
+        config.model.g1_spatial_consistency_pre_activation_weight = env_float(
+            "G1_SPATIAL_CONSISTENCY_PRE_ACTIVATION_WEIGHT",
+            0.25 if use_g1_spatial_residual_previous40 else 1.0,
+        )
+        if not 0.0 <= config.model.g1_spatial_consistency_pre_activation_weight <= 1.0:
+            raise ValueError("G1_SPATIAL_CONSISTENCY_PRE_ACTIVATION_WEIGHT must be in [0,1]")
+        if (
+            use_g1_spatial_residual_previous40
+            and config.model.g1_spatial_consistency_activation_step != 20
+        ):
+            raise ValueError(
+                "Residual previous40 uses rows old[20:60] <-> current[0:40], so "
+                "G1_SPATIAL_CONSISTENCY_ACTIVATION_STEP must be 20"
+            )
+        derivative_consistency_fields = (
+            (
+                "g1_spatial_consistency_position_velocity_tolerance_m_s",
+                "G1_SPATIAL_CONSISTENCY_POSITION_VELOCITY_TOLERANCE_M_S",
+                0.10,
+            ),
+            (
+                "g1_spatial_consistency_position_acceleration_tolerance_m_s2",
+                "G1_SPATIAL_CONSISTENCY_POSITION_ACCELERATION_TOLERANCE_M_S2",
+                1.0,
+            ),
+            (
+                "g1_spatial_consistency_rotation_velocity_tolerance_rad_s",
+                "G1_SPATIAL_CONSISTENCY_ROTATION_VELOCITY_TOLERANCE_RAD_S",
+                0.35,
+            ),
+            (
+                "g1_spatial_consistency_position_velocity_loss_weight",
+                "G1_SPATIAL_CONSISTENCY_POSITION_VELOCITY_LOSS_WEIGHT",
+                0.002 if use_g1_spatial_residual_previous40 else 0.0,
+            ),
+            (
+                "g1_spatial_consistency_position_acceleration_loss_weight",
+                "G1_SPATIAL_CONSISTENCY_POSITION_ACCELERATION_LOSS_WEIGHT",
+                0.001 if use_g1_spatial_residual_previous40 else 0.0,
+            ),
+            (
+                "g1_spatial_consistency_rotation_velocity_loss_weight",
+                "G1_SPATIAL_CONSISTENCY_ROTATION_VELOCITY_LOSS_WEIGHT",
+                0.002 if use_g1_spatial_residual_previous40 else 0.0,
+            ),
+        )
+        for field_name, env_name, default in derivative_consistency_fields:
+            value = env_float(env_name, default)
+            if value < 0.0:
+                raise ValueError(f"{env_name} must be non-negative, got {value}")
+            setattr(config.model, field_name, value)
         config.model.g1_spatial_consistency_position_loss_weight = env_float(
             "G1_SPATIAL_CONSISTENCY_POSITION_LOSS_WEIGHT",
             0.05,

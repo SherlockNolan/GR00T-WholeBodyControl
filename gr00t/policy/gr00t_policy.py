@@ -405,10 +405,18 @@ class Gr00tPolicy(BasePolicy):
                 )
 
         previous_key = "g1_spatial_previous_chunk_aligned_action"
+        residual_previous_key = "g1_spatial_residual_previous_chunk_aligned_action"
         metadata_keys = set(
             getattr(self.modality_configs["action"], "metadata_keys", None) or []
         )
-        if previous_key in metadata_keys:
+        configured_previous_keys = metadata_keys.intersection(
+            {previous_key, residual_previous_key}
+        )
+        if len(configured_previous_keys) > 1:
+            raise ValueError(
+                "Spatial v2 modality mixes legacy and residual previous-chunk ABIs"
+            )
+        if configured_previous_keys:
             assert isinstance(observation.get("metadata"), dict), (
                 "Previous-chunk conditioned Spatial v2 requires observation.metadata"
             )
@@ -417,10 +425,27 @@ class Gr00tPolicy(BasePolicy):
             )
             if action_horizon <= 0:
                 raise ValueError("Spatial v2 action_chunk_horizon must be positive")
+            residual = residual_previous_key in configured_previous_keys
+            conditioned_horizon = 40 if residual else action_horizon
+            if residual and action_horizon != 60:
+                raise ValueError(
+                    "Residual previous40 policy input is valid only for action_horizon=60"
+                )
+            conditioned_key = residual_previous_key if residual else previous_key
+            mask_key = (
+                "g1_spatial_residual_previous_chunk_valid_mask"
+                if residual
+                else "g1_spatial_previous_chunk_valid_mask"
+            )
+            available_key = (
+                "g1_spatial_residual_previous_chunk_available"
+                if residual
+                else "g1_spatial_previous_chunk_available"
+            )
             expected_shapes = {
-                previous_key: (bs, action_horizon, 62),
-                "g1_spatial_previous_chunk_valid_mask": (bs, action_horizon),
-                "g1_spatial_previous_chunk_available": (bs, 1),
+                conditioned_key: (bs, conditioned_horizon, 62),
+                mask_key: (bs, conditioned_horizon),
+                available_key: (bs, 1),
             }
             for key, expected_shape in expected_shapes.items():
                 assert key in observation["metadata"], f"Missing conditioned metadata {key!r}"

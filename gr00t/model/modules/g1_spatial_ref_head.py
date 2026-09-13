@@ -382,6 +382,107 @@ def _quat_multiply_xyzw(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.cat((vector, scalar), dim=-1)
 
 
+def so3_right_relative_quat_xyzw(
+    base: torch.Tensor,
+    target: torch.Tensor,
+) -> torch.Tensor:
+    """Return the right/body-frame rotation taking ``base`` to ``target``.
+
+    Quaternions use the ``xyzw`` convention and represent active rotations.
+    The returned relative rotation satisfies, up to the quaternion sign gauge,
+
+    ``target == base * relative``.
+
+    In matrix notation this is ``R_relative = R_base.T @ R_target``.  The
+    representative is chosen in the identity hemisphere (non-negative scalar
+    component), making the result invariant to independently replacing either
+    input quaternion by its antipode away from the unavoidable pi-rotation
+    gauge boundary.
+    """
+
+    base = normalize_quat_xyzw(base)
+    target = normalize_quat_xyzw(target)
+    relative = normalize_quat_xyzw(
+        _quat_multiply_xyzw(_quat_conjugate_xyzw(base), target)
+    )
+    return torch.where(relative[..., 3:4] < 0.0, -relative, relative)
+
+
+def so3_right_compose_quat_xyzw(
+    base: torch.Tensor,
+    relative: torch.Tensor,
+) -> torch.Tensor:
+    """Apply a right/body-frame ``relative`` rotation to ``base``.
+
+    Both inputs and the returned quaternion use ``xyzw``.  In matrix notation
+    this computes ``R_result = R_base @ R_relative``.  The output is normalized
+    but its quaternion sign is intentionally not fixed: callers handling a
+    trajectory should choose the sign continuously with
+    :func:`canonicalize_quat_sequence_to_anchor_xyzw`.
+    """
+
+    base = normalize_quat_xyzw(base)
+    relative = normalize_quat_xyzw(relative)
+    return normalize_quat_xyzw(_quat_multiply_xyzw(base, relative))
+
+
+def canonicalize_quat_sequence_to_anchor_xyzw(
+    quat: torch.Tensor,
+    anchor: torch.Tensor,
+) -> torch.Tensor:
+    """Normalize and sign-canonicalize an ``[..., T, K, 4]`` trajectory.
+
+    The first row of every keypoint is aligned to the corresponding
+    ``[..., K, 4]`` anchor, then each later row is aligned to its preceding
+    canonicalized row.  This removes the otherwise arbitrary first-row sign
+    left by ordinary temporal hemisphere canonicalization.  It is important
+    when quaternion coordinates are passed through a Euclidean conditioner,
+    even though downstream SO(3) metrics themselves are sign invariant.
+
+    No physical rotation is changed; only unit projection and the ``q/-q``
+    representative are selected.  ``anchor`` may use any leading dimensions
+    broadcastable to the sequence's leading dimensions.
+    """
+
+    if quat.ndim < 3 or quat.shape[-1] != 4:
+        raise ValueError(
+            "Quaternion sequence must have shape [..., T, K, 4], got "
+            f"{tuple(quat.shape)}"
+        )
+    if quat.shape[-3] <= 0:
+        raise ValueError("Quaternion sequence must contain at least one timestep")
+    if anchor.shape[-1] != 4:
+        raise ValueError(f"Quaternion anchor must end in width 4, got {tuple(anchor.shape)}")
+
+    quat = normalize_quat_xyzw(quat)
+    anchor = normalize_quat_xyzw(anchor).to(device=quat.device, dtype=quat.dtype)
+    first = quat[..., 0, :, :]
+    try:
+        anchor = torch.broadcast_to(anchor, first.shape)
+    except RuntimeError as exc:
+        raise ValueError(
+            f"Quaternion anchor shape {tuple(anchor.shape)} is not broadcastable "
+            f"to first-row shape {tuple(first.shape)}"
+        ) from exc
+    first = torch.where(
+        (first * anchor).sum(dim=-1, keepdim=True) < 0.0,
+        -first,
+        first,
+    )
+    chunks = [first.unsqueeze(-3)]
+    previous = first
+    for index in range(1, quat.shape[-3]):
+        current = quat[..., index, :, :]
+        current = torch.where(
+            (current * previous).sum(dim=-1, keepdim=True) < 0.0,
+            -current,
+            current,
+        )
+        chunks.append(current.unsqueeze(-3))
+        previous = current
+    return torch.cat(chunks, dim=-3)
+
+
 def so3_sample_uniform_quat_xyzw(shape: tuple[int, ...], *, device, dtype) -> torch.Tensor:
     """Sample Haar-uniform SO(3) rotations through normalized S^3 samples."""
 
@@ -523,6 +624,11 @@ def g1_spatial_async_overlap_consistency_losses(
     wrist_tolerance_rad: float = 0.03,
     hand_joint_tolerance_rad: float = 0.10,
     decay_s: float = 0.5,
+    activation_step: int | None = None,
+    pre_activation_weight: float = 0.25,
+    position_velocity_tolerance_m_s: float = 0.10,
+    position_acceleration_tolerance_m_s2: float = 1.0,
+    rotation_velocity_tolerance_rad_s: float = 0.5,
 ) -> dict[str, torch.Tensor]:
     """Match adjacent asynchronous chunks over their world-frame overlap.
 
@@ -550,6 +656,9 @@ def g1_spatial_async_overlap_consistency_losses(
         or rotation_tolerance_rad <= 0.0
         or wrist_tolerance_rad <= 0.0
         or hand_joint_tolerance_rad <= 0.0
+        or position_velocity_tolerance_m_s <= 0.0
+        or position_acceleration_tolerance_m_s2 <= 0.0
+        or rotation_velocity_tolerance_rad_s <= 0.0
     ):
         raise ValueError("Consistency tolerances must be positive")
 
@@ -597,10 +706,28 @@ def g1_spatial_async_overlap_consistency_losses(
     valid_time = current_sample_indices <= float(horizon - 1) + 1e-6
     left_index = current_sample_indices.floor().long().clamp(0, horizon - 1)
     right_index = (left_index + 1).clamp(0, horizon - 1)
-    decay = max(float(decay_s), 1e-6)
-    horizon_weight = torch.exp(
-        -following_indices * float(reference_step_s) / decay
-    ).view(1, horizon)
+    if activation_step is None:
+        decay = max(float(decay_s), 1e-6)
+        horizon_weight = torch.exp(
+            -following_indices * float(reference_step_s) / decay
+        ).view(1, horizon)
+    else:
+        activation_step = int(activation_step)
+        if activation_step < 0 or activation_step >= horizon:
+            raise ValueError(
+                f"Consistency activation step {activation_step} is outside horizon {horizon}"
+            )
+        if not 0.0 <= float(pre_activation_weight) <= 1.0:
+            raise ValueError("pre_activation_weight must be in [0,1]")
+        # Rows before activation describe inference time that has already
+        # elapsed when this chunk reaches the controller.  Keep a weak semantic
+        # constraint there, but put the main budget on rows that can actually
+        # be executed (new[activation_step:overlap]).
+        horizon_weight = torch.where(
+            following_indices < activation_step,
+            torch.full_like(following_indices, float(pre_activation_weight)),
+            torch.ones_like(following_indices),
+        ).view(1, horizon)
 
     losses: dict[str, torch.Tensor] = {
         "delta_s_mean": delta_s.mean(),
@@ -632,13 +759,13 @@ def g1_spatial_async_overlap_consistency_losses(
         right_mask = torch.gather(current_position_mask, 1, right_index[:, :, None].expand(
             pair_count, horizon, width // 3
         ))
-        position_valid = (
+        position_valid_unweighted = (
             valid_time[:, :, None].float()
             * left_mask
             * right_mask
             * position_mask[pair_count:]
-            * horizon_weight[:, :, None]
         )
+        position_valid = position_valid_unweighted * horizon_weight[:, :, None]
         position_error_m = (current_position - following_position).norm(dim=-1)
         position_normalized_huber = F.smooth_l1_loss(
             position_error_m / float(position_tolerance_m),
@@ -652,6 +779,66 @@ def g1_spatial_async_overlap_consistency_losses(
             (position_error_m.square() * position_valid).sum()
             / (position_valid.sum() + 1e-6)
         )
+        if horizon > 1:
+            current_velocity = (
+                current_position[:, 1:] - current_position[:, :-1]
+            ) / float(reference_step_s)
+            following_velocity = (
+                following_position[:, 1:] - following_position[:, :-1]
+            ) / float(reference_step_s)
+            velocity_error = (current_velocity - following_velocity).norm(dim=-1)
+            velocity_valid = (
+                position_valid_unweighted[:, 1:]
+                * position_valid_unweighted[:, :-1]
+                * torch.minimum(horizon_weight[:, 1:], horizon_weight[:, :-1])[:, :, None]
+            )
+            velocity_huber = F.smooth_l1_loss(
+                velocity_error / float(position_velocity_tolerance_m_s),
+                torch.zeros_like(velocity_error),
+                reduction="none",
+            )
+            losses["position_velocity_normalized_huber"] = (
+                velocity_huber * velocity_valid
+            ).sum() / (velocity_valid.sum() + 1e-6)
+            losses["position_velocity_rmse_m_s"] = torch.sqrt(
+                (velocity_error.square() * velocity_valid).sum()
+                / (velocity_valid.sum() + 1e-6)
+            )
+        if horizon > 2:
+            current_acceleration = (
+                current_position[:, 2:]
+                - 2.0 * current_position[:, 1:-1]
+                + current_position[:, :-2]
+            ) / float(reference_step_s) ** 2
+            following_acceleration = (
+                following_position[:, 2:]
+                - 2.0 * following_position[:, 1:-1]
+                + following_position[:, :-2]
+            ) / float(reference_step_s) ** 2
+            acceleration_error = (
+                current_acceleration - following_acceleration
+            ).norm(dim=-1)
+            acceleration_valid = (
+                position_valid_unweighted[:, 2:]
+                * position_valid_unweighted[:, 1:-1]
+                * position_valid_unweighted[:, :-2]
+                * torch.minimum(
+                    torch.minimum(horizon_weight[:, 2:], horizon_weight[:, 1:-1]),
+                    horizon_weight[:, :-2],
+                )[:, :, None]
+            )
+            acceleration_huber = F.smooth_l1_loss(
+                acceleration_error / float(position_acceleration_tolerance_m_s2),
+                torch.zeros_like(acceleration_error),
+                reduction="none",
+            )
+            losses["position_acceleration_normalized_huber"] = (
+                acceleration_huber * acceleration_valid
+            ).sum() / (acceleration_valid.sum() + 1e-6)
+            losses["position_acceleration_rmse_m_s2"] = torch.sqrt(
+                (acceleration_error.square() * acceleration_valid).sum()
+                / (acceleration_valid.sum() + 1e-6)
+            )
 
     rotation_name = "future_heading_key_rot"
     if rotation_name in groups:
@@ -678,13 +865,13 @@ def g1_spatial_async_overlap_consistency_losses(
         right_mask = torch.gather(current_rotation_mask, 1, right_index[:, :, None].expand(
             pair_count, horizon, width // 4
         ))
-        rotation_valid = (
+        rotation_valid_unweighted = (
             valid_time[:, :, None].float()
             * left_mask
             * right_mask
             * rotation_mask[pair_count:]
-            * horizon_weight[:, :, None]
         )
+        rotation_valid = rotation_valid_unweighted * horizon_weight[:, :, None]
         rotation_error_rad = so3_relative_log_xyzw(
             current_rotation, following_rotation
         ).norm(dim=-1)
@@ -699,6 +886,40 @@ def g1_spatial_async_overlap_consistency_losses(
         losses["rotation_mean_deg"] = (
             rotation_error_rad * rotation_valid
         ).sum() / (rotation_valid.sum() + 1e-6) * (180.0 / torch.pi)
+        if horizon > 1:
+            current_rotation_increment = so3_right_relative_quat_xyzw(
+                current_rotation[:, :-1], current_rotation[:, 1:]
+            )
+            following_rotation_increment = so3_right_relative_quat_xyzw(
+                following_rotation[:, :-1], following_rotation[:, 1:]
+            )
+            # Compare finite SO(3) increments as group elements before taking
+            # the logarithm.  Directly subtracting two log vectors is only a
+            # small-angle approximation and gives the wrong answer for
+            # non-commuting increments.  This is the geodesic discrepancy
+            # between the two right/body-frame per-tick rotations, expressed
+            # as an angular-rate magnitude.
+            angular_velocity_error = so3_relative_log_xyzw(
+                current_rotation_increment,
+                following_rotation_increment,
+            ).norm(dim=-1) / float(reference_step_s)
+            angular_velocity_valid = (
+                rotation_valid_unweighted[:, 1:]
+                * rotation_valid_unweighted[:, :-1]
+                * torch.minimum(horizon_weight[:, 1:], horizon_weight[:, :-1])[:, :, None]
+            )
+            angular_velocity_huber = F.smooth_l1_loss(
+                angular_velocity_error / float(rotation_velocity_tolerance_rad_s),
+                torch.zeros_like(angular_velocity_error),
+                reduction="none",
+            )
+            losses["rotation_velocity_normalized_huber"] = (
+                angular_velocity_huber * angular_velocity_valid
+            ).sum() / (angular_velocity_valid.sum() + 1e-6)
+            losses["rotation_velocity_rmse_rad_s"] = torch.sqrt(
+                (angular_velocity_error.square() * angular_velocity_valid).sum()
+                / (angular_velocity_valid.sum() + 1e-6)
+            )
 
     # Wrist and absolute hand joints are part of the same noised action trajectory
     # as body references. Deployment samples both on the absolute request clock,
