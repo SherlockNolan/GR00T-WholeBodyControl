@@ -217,6 +217,32 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 ):
                     model.action_head.action_encoder.W1.reset_parameters()
                     logging.info("Initialized mismatched G1 action encoder input parameters")
+                if any(
+                    name.startswith(
+                        "action_head.g1_spatial_previous_chunk_segment_embedding"
+                    )
+                    for name in missing_names + mismatched_names
+                ):
+                    segment_embedding = (
+                        model.action_head.g1_spatial_previous_chunk_segment_embedding
+                    )
+                    if segment_embedding is None:
+                        raise RuntimeError(
+                            "checkpoint expects previous-chunk conditioning but the "
+                            "action head has no previous-chunk segment embedding"
+                        )
+                    # ``from_pretrained`` constructs missing parameters under
+                    # ``no_init_weights``.  Unlike the conditioner/decoder this
+                    # standalone parameter has no reset_parameters() hook, so
+                    # leaving it untouched can feed uninitialised (and in bf16,
+                    # often non-finite) values into every DiT token.
+                    with torch.no_grad():
+                        torch.nn.init.normal_(
+                            segment_embedding, mean=0.0, std=0.02
+                        )
+                    logging.info(
+                        "Initialized missing G1 previous-chunk segment embedding"
+                    )
 
             # from_pretrained materialization can reset requires_grad. Reapply
             # the requested finetuning policy after all checkpoint weights exist.

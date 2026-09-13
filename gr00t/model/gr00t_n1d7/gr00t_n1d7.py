@@ -670,6 +670,10 @@ class Gr00tN1d7ActionHead(nn.Module):
             prepared_previous, embodiment_id
         )
         if previous_chunk_features is not None:
+            if self.g1_spatial_action_groups is not None:
+                _require_finite_g1_tensor(
+                    "previous_chunk_features", previous_chunk_features
+                )
             state_features = torch.cat((state_features, previous_chunk_features), dim=1)
 
         # Embed noised action trajectory.
@@ -776,6 +780,8 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         # Join vision, language, state and action embedding along sequence dimension.
         sa_embs = torch.cat((state_features, action_features), dim=1)
+        if self.g1_spatial_action_groups is not None:
+            _require_finite_g1_tensor("state_action_embeddings", sa_embs)
         vl_attn_mask = backbone_output.backbone_attention_mask
 
         if self.config.use_alternate_vl_dit:
