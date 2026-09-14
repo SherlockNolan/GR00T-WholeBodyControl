@@ -1122,6 +1122,10 @@ class Gr00tN1d7ActionHead(nn.Module):
         rotation_flow_weight = float(
             getattr(self.config, "g1_spatial_rotation_flow_loss_weight", 1.0)
         )
+        if residual_previous40:
+            # Residual flow is only an internal parameterization. The endpoint
+            # is reconstructed to absolute actions before all physical losses.
+            rotation_flow_weight = 0.0
         if (
             self.g1_spatial_action_groups is not None
             and (rotation_geodesic_weight > 0.0 or rotation_flow_weight > 0.0)
@@ -1155,27 +1159,27 @@ class Gr00tN1d7ActionHead(nn.Module):
                 + relative_weight * rotation_terms["relative_geodesic_rad2"]
                 + norm_weight * rotation_terms["quat_norm"]
             )
-            rotation_slice = g1_slices["future_heading_key_rot"]
-            rotation_mask = action_mask[..., rotation_slice].reshape(
-                *action_mask.shape[:-1], -1, 4
-            ).to(dtype=torch.float32).mean(dim=-1)
-            rotation_flow_error = (
-                pred["future_heading_key_rot"].float() - rotation_velocity.float()
-            ).square().sum(dim=-1)
-            rotation_flow_loss = (
-                rotation_flow_error * rotation_mask
-            ).sum() / (rotation_mask.sum() * 3.0 + 1e-6)
-            rotation_loss = (
-                rotation_flow_weight * rotation_flow_loss
-                + rotation_geodesic_weight * rotation_aux_loss
-            )
+            rotation_loss = rotation_geodesic_weight * rotation_aux_loss
+            if rotation_flow_weight > 0.0:
+                rotation_slice = g1_slices["future_heading_key_rot"]
+                rotation_mask = action_mask[..., rotation_slice].reshape(
+                    *action_mask.shape[:-1], -1, 4
+                ).to(dtype=torch.float32).mean(dim=-1)
+                rotation_flow_error = (
+                    pred["future_heading_key_rot"].float() - rotation_velocity.float()
+                ).square().sum(dim=-1)
+                rotation_flow_loss = (
+                    rotation_flow_error * rotation_mask
+                ).sum() / (rotation_mask.sum() * 3.0 + 1e-6)
+                rotation_loss = rotation_loss + rotation_flow_weight * rotation_flow_loss
             for name, term in rotation_terms.items():
                 _require_finite_g1_tensor(f"rotation_{name}", term)
                 loss_metrics[f"loss/rotation/{name}"] = term.detach()
-            loss_metrics["loss/rotation/so3_flow_mse"] = rotation_flow_loss.detach()
-            loss_metrics["loss/rotation/so3_flow_weighted"] = (
-                rotation_flow_weight * rotation_flow_loss
-            ).detach()
+            if rotation_flow_weight > 0.0:
+                loss_metrics["loss/rotation/so3_flow_mse"] = rotation_flow_loss.detach()
+                loss_metrics["loss/rotation/so3_flow_weighted"] = (
+                    rotation_flow_weight * rotation_flow_loss
+                ).detach()
             loss_metrics["loss/rotation/geodesic_weighted"] = (
                 rotation_geodesic_weight * rotation_aux_loss
             ).detach()

@@ -90,7 +90,7 @@ def main() -> None:
         g1_spatial_physics_loss_weight=0.05,
         g1_spatial_temporal_accel_loss_weight=1e-6,
         g1_spatial_keypoint_position_loss_weight=1.0,
-        g1_spatial_rotation_flow_loss_weight=1.0,
+        g1_spatial_rotation_flow_loss_weight=(0.0 if residual_previous40 else 1.0),
         g1_spatial_rotation_geodesic_loss_weight=0.1,
         g1_spatial_extra_control_loss_weight=1.0,
         state_dropout_prob=0.0,
@@ -184,6 +184,8 @@ def main() -> None:
     assert output["action_mask"][:, valid_rows:].sum().item() == 0
     if residual_previous40:
         assert metrics["metric/previous/noisy_fraction"].item() == 1.0
+        assert "loss/rotation/so3_flow_mse" not in metrics
+        assert "loss/rotation/so3_flow_weighted" not in metrics
     head.eval()
     inference_backbone = BatchFeature(
         data={

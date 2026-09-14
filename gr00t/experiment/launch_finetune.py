@@ -493,8 +493,16 @@ if __name__ == "__main__":
         )
         config.model.g1_spatial_rotation_flow_loss_weight = env_float(
             "G1_SPATIAL_ROTATION_FLOW_LOSS_WEIGHT",
-            1.0,
+            0.0 if use_g1_spatial_residual_previous40 else 1.0,
         )
+        if (
+            use_g1_spatial_residual_previous40
+            and config.model.g1_spatial_rotation_flow_loss_weight != 0.0
+        ):
+            raise ValueError(
+                "Residual Spatial v2 uses physical-space SO(3) supervision; "
+                "G1_SPATIAL_ROTATION_FLOW_LOSS_WEIGHT must be 0"
+            )
         config.model.g1_spatial_rotation_relative_loss_weight = env_float(
             "G1_SPATIAL_ROTATION_RELATIVE_LOSS_WEIGHT",
             0.05,

@@ -57,6 +57,9 @@ export G1_SPATIAL_CONSISTENCY_ROTATION_VELOCITY_LOSS_WEIGHT="${G1_SPATIAL_CONSIS
 export G1_SPATIAL_CONSISTENCY_WARMUP_STEPS="${G1_SPATIAL_CONSISTENCY_WARMUP_STEPS:-2000}"
 export G1_SPATIAL_CONSISTENCY_RAMP_STEPS="${G1_SPATIAL_CONSISTENCY_RAMP_STEPS:-8000}"
 export G1_SPATIAL_CONSISTENCY_MAX_PRIMARY_FRACTION="${G1_SPATIAL_CONSISTENCY_MAX_PRIMARY_FRACTION:-0.20}"
+# Residual diffusion velocity is an internal parameterization. All optimized
+# action terms are evaluated after absolute, physical-space reconstruction.
+export G1_SPATIAL_ROTATION_FLOW_LOSS_WEIGHT=0.0
 
 echo "[g1-spatial-v2-residual] previous=40x62, base=hold-last-to-60, rotation=right-multiplicative-SO3"
 echo "[g1-spatial-v2-residual] previous modes: noisy=${G1_SPATIAL_PREVIOUS_CHUNK_NOISE_PROBABILITY}, clean=${G1_SPATIAL_PREVIOUS_CHUNK_CLEAN_PROB}, dropout=${G1_SPATIAL_PREVIOUS_CHUNK_DROPOUT_PROB}"
