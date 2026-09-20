@@ -216,6 +216,24 @@ class Gr00tN1d7DataCollator:
             # independent diffusion noise, matching separate deployment calls.
             flattened = [value[0] for value in paired] + [value[1] for value in paired]
             collated = self(flattened)
+            # DeepSpeed may cast every floating input to BF16 before the model
+            # sees it.  Absolute episode times above 64 s then lose enough
+            # precision that adjacent 0.4 s queries can become identical.  The
+            # overlap loss only uses each pair's time difference, so rebase
+            # both halves against their own current-query origin while values
+            # are still FP32: current -> 0, following -> positive delta.
+            origin_key = "g1_spatial_trajectory_origin_time_s"
+            origin = collated["inputs"].get(origin_key)
+            if origin is not None:
+                if origin.shape[0] != 2 * pair_count:
+                    raise ValueError(
+                        f"Paired trajectory origins need {2 * pair_count} rows, "
+                        f"got shape {tuple(origin.shape)}"
+                    )
+                current_origin = origin[:pair_count]
+                collated["inputs"][origin_key] = origin - torch.cat(
+                    (current_origin, current_origin), dim=0
+                )
             collated["inputs"]["g1_spatial_consistency_pair_count"] = torch.tensor(
                 pair_count, dtype=torch.int64
             )
@@ -603,7 +621,6 @@ class Gr00tN1d7Processor(BaseProcessor):
         # window. Packed G1 rows deliberately use delta_indices=[0] while the
         # action cell itself stores a complete [15, D] chunk, so resolve the
         # explicit action_chunk_horizon instead of mistaking this for H=1.
-        action_config = modality_config["action"]
         action_horizon = self._action_horizon_for_embodiment(embodiment_tag)
         assert action_horizon <= self.max_action_horizon, (
             f"Action horizon {action_horizon} (from delta_indices) exceeds"

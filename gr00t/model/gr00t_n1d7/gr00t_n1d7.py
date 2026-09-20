@@ -31,23 +31,6 @@ from gr00t.model.modules.embodiment_conditioned_mlp import (
     CategorySpecificMLP,
     MultiEmbodimentActionEncoder,
 )
-from gr00t.model.modules.g1_spatial_ref_head import (
-    G1SpatialActionDecoder,
-    G1SpatialConditioner,
-    action_group_slices,
-    build_group_loss_weight,
-    g1_spatial_async_overlap_consistency_losses,
-    g1_spatial_extra_control_losses,
-    g1_spatial_keypoint_position_losses,
-    g1_spatial_physics_losses,
-    g1_spatial_rotation_losses,
-    parse_action_groups,
-    project_quat_group_in_action,
-    rectified_flow_endpoint,
-    normalize_quat_xyzw,
-    so3_integrate_quat_xyzw,
-    so3_relative_log_xyzw,
-)
 from gr00t.model.modules.g1_spatial_receding_v2_head import (
     G1SpatialRecedingV2ActionDecoder,
     G1SpatialRecedingV2Conditioner,
@@ -60,8 +43,23 @@ from gr00t.model.modules.g1_spatial_receding_v2_head import (
     receding_v2_previous_overlap_horizon,
     reconstruct_receding_v2_absolute_action,
 )
-
-
+from gr00t.model.modules.g1_spatial_ref_head import (
+    G1SpatialActionDecoder,
+    G1SpatialConditioner,
+    action_group_slices,
+    build_group_loss_weight,
+    g1_spatial_async_overlap_consistency_losses,
+    g1_spatial_extra_control_losses,
+    g1_spatial_keypoint_position_losses,
+    g1_spatial_physics_losses,
+    g1_spatial_rotation_losses,
+    normalize_quat_xyzw,
+    parse_action_groups,
+    project_quat_group_in_action,
+    rectified_flow_endpoint,
+    so3_integrate_quat_xyzw,
+    so3_relative_log_xyzw,
+)
 def _require_finite_g1_tensor(name: str, tensor: torch.Tensor) -> None:
     """Fail before an invalid G1 batch can corrupt optimizer state."""
 
@@ -76,6 +74,23 @@ def _require_finite_g1_tensor(name: str, tensor: torch.Tensor) -> None:
 
 
 logger = logging.getLogger(__name__)
+
+
+# These values are loss-only physical metadata, not network activations.  In
+# particular, adjacent 0.4 s query times become identical after BF16 rounding
+# once an episode exceeds 64 s (for example, 64.8 and 65.2 both round to 65).
+# Preserve their source FP32 values across model input device placement.
+_G1_SPATIAL_FP32_METADATA_KEYS = frozenset(
+    {
+        "g1_spatial_query_anchor_xy_yaw",
+        "g1_spatial_trajectory_origin_time_s",
+        "g1_spatial_v2_query_control_step",
+        "g1_spatial_v2_query_root_heading_yaw",
+        "g1_spatial_v2_query_root_xyz",
+        "g1_spatial_v2_query_time_s",
+        "g1_spatial_v2_row_time_s",
+    }
+)
 
 
 def sample_g1_spatial_training_noise(
@@ -2130,6 +2145,12 @@ class Gr00tN1d7(PreTrainedModel):
         backbone_inputs = self.backbone.prepare_input(inputs)
         action_inputs = self.action_head.prepare_input(inputs)
 
+        fp32_action_metadata = {
+            key: action_inputs[key]
+            for key in _G1_SPATIAL_FP32_METADATA_KEYS
+            if key in action_inputs and torch.is_floating_point(action_inputs[key])
+        }
+
         # Move to device and dtype
         def to_device_with_dtype(x):
             if torch.is_floating_point(x):
@@ -2139,6 +2160,8 @@ class Gr00tN1d7(PreTrainedModel):
 
         backbone_inputs = tree.map_structure(to_device_with_dtype, backbone_inputs)
         action_inputs = tree.map_structure(to_device_with_dtype, action_inputs)
+        for key, value in fp32_action_metadata.items():
+            action_inputs[key] = value.to(self.device, dtype=torch.float32)
 
         return backbone_inputs, action_inputs
 
