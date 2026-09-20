@@ -17,17 +17,26 @@ def main() -> None:
     # numerical smoke test should not depend on optional Albumentations or
     # LeRobot runtime packages.
     Gr00tN1d7Config, Gr00tN1d7ActionHead = load_action_head_classes()
+    from gr00t.model.modules.g1_spatial_receding_v2_head import (
+        finalize_receding_v2_action_output,
+    )
     residual_previous40 = os.environ.get(
         "G1_SPATIAL_RESIDUAL_PREVIOUS40", "0"
     ).strip().lower() in {"1", "true", "yes", "on"}
+    absolute_previous40 = os.environ.get(
+        "G1_SPATIAL_ABSOLUTE_PREVIOUS40", "0"
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    if residual_previous40 and absolute_previous40:
+        raise ValueError("residual and absolute previous40 modes are mutually exclusive")
+    overlap40_condition = residual_previous40 or absolute_previous40
     tracker_horizon = int(
         os.environ.get("G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON", "10")
     )
     if tracker_horizon not in (10, 20, 30):
         raise ValueError("tracker horizon must be 10, 20 or 30")
     action_horizon = 60 + tracker_horizon - 10
-    if residual_previous40 and action_horizon != 60:
-        raise ValueError("residual previous40 smoke test requires H60/tracker10")
+    if overlap40_condition and action_horizon != 60:
+        raise ValueError("previous40 smoke test requires H60/tracker10")
     valid_rows = action_horizon - 8
     config = Gr00tN1d7Config(
         max_state_dim=80,
@@ -41,31 +50,36 @@ def main() -> None:
         use_g1_spatial_receding_v2_head=True,
         g1_spatial_previous_chunk_conditioning=True,
         g1_spatial_previous_chunk_dropout_prob=0.0,
-        g1_spatial_previous_chunk_noise_probability=(1.0 if residual_previous40 else 0.0),
-        g1_spatial_previous_chunk_clean_prob=(0.0 if residual_previous40 else 1.0),
-        g1_spatial_previous_position_noise_std_m=(0.01 if residual_previous40 else 0.0),
-        g1_spatial_previous_position_noise_clip_m=(0.03 if residual_previous40 else 0.0),
-        g1_spatial_previous_rotation_noise_std_rad=(0.03 if residual_previous40 else 0.0),
-        g1_spatial_previous_rotation_noise_clip_rad=(0.08 if residual_previous40 else 0.0),
-        g1_spatial_previous_wrist_noise_std_rad=(0.01 if residual_previous40 else 0.0),
-        g1_spatial_previous_wrist_noise_clip_rad=(0.03 if residual_previous40 else 0.0),
+        g1_spatial_previous_chunk_noise_probability=(1.0 if overlap40_condition else 0.0),
+        g1_spatial_previous_chunk_clean_prob=(0.0 if overlap40_condition else 1.0),
+        g1_spatial_previous_position_noise_std_m=(0.02 if overlap40_condition else 0.0),
+        g1_spatial_previous_position_noise_clip_m=(0.06 if overlap40_condition else 0.0),
+        g1_spatial_previous_rotation_noise_std_rad=(0.05 if overlap40_condition else 0.0),
+        g1_spatial_previous_rotation_noise_clip_rad=(0.15 if overlap40_condition else 0.0),
+        g1_spatial_previous_wrist_noise_std_rad=(0.02 if overlap40_condition else 0.0),
+        g1_spatial_previous_wrist_noise_clip_rad=(0.06 if overlap40_condition else 0.0),
         g1_spatial_previous_hand_joint_noise_std_rad=(
-            0.02 if residual_previous40 else 0.0
+            0.03 if overlap40_condition else 0.0
         ),
         g1_spatial_previous_hand_joint_noise_clip_rad=(
-            0.06 if residual_previous40 else 0.0
+            0.10 if overlap40_condition else 0.0
         ),
         g1_spatial_residual_previous40=residual_previous40,
-        g1_spatial_previous_chunk_horizon=40 if residual_previous40 else 0,
+        g1_spatial_absolute_previous40=absolute_previous40,
+        g1_spatial_previous_chunk_horizon=40 if overlap40_condition else 0,
         g1_spatial_previous_chunk_abi=(
             "aligned_overlap40_right_trivialized_so3_residual_v2"
             if residual_previous40
-            else ""
+            else (
+                "aligned_overlap40_absolute_output_v1"
+                if absolute_previous40
+                else ""
+            )
         ),
         g1_spatial_rotation_residual_convention=(
             "right_trivialized_xyzw" if residual_previous40 else ""
         ),
-        g1_spatial_absolute_action_output=residual_previous40,
+        g1_spatial_absolute_action_output=overlap40_condition,
         g1_spatial_condition_dim=79,
         g1_spatial_condition_state_start=0,
         g1_spatial_condition_state_end=79,
@@ -109,24 +123,25 @@ def main() -> None:
             "interleave_self_attention": True,
         },
     )
-    head = Gr00tN1d7ActionHead(config).train()
-    state = torch.zeros(2, 5, 80)
+    device = torch.device(os.environ.get("G1_SPATIAL_SMOKE_DEVICE", "cpu"))
+    head = Gr00tN1d7ActionHead(config).to(device).train()
+    state = torch.zeros(2, 5, 80, device=device)
     state[..., 50:71:4] = 1.0
-    action = torch.zeros(2, action_horizon, 62)
+    action = torch.zeros(2, action_horizon, 62, device=device)
     action[..., 21:42:4] = 1.0
-    time = torch.arange(action_horizon, dtype=torch.float32) * 0.02
+    time = torch.arange(action_horizon, dtype=torch.float32, device=device) * 0.02
     action[:, :, 0] = 0.1 * time
     action[:, 30:, 49] = 1.0
     mask = torch.ones_like(action)
     mask[:, valid_rows:] = 0.0
     backbone = BatchFeature(
         data={
-            "backbone_features": torch.randn(2, 32, 256),
-            "backbone_attention_mask": torch.ones(2, 32, dtype=torch.bool),
-            "image_mask": torch.zeros(2, 32, dtype=torch.bool),
+            "backbone_features": torch.randn(2, 32, 256, device=device),
+            "backbone_attention_mask": torch.ones(2, 32, dtype=torch.bool, device=device),
+            "image_mask": torch.zeros(2, 32, dtype=torch.bool, device=device),
         }
     )
-    previous_horizon = 40 if residual_previous40 else action_horizon
+    previous_horizon = 40 if overlap40_condition else action_horizon
     previous_key = (
         "g1_spatial_residual_previous_chunk_aligned_action"
         if residual_previous40
@@ -144,12 +159,12 @@ def main() -> None:
     )
     previous_action = action[:, :previous_horizon].clone()
     previous_valid = (
-        torch.ones(2, previous_horizon)
-        if residual_previous40
+        torch.ones(2, previous_horizon, device=device)
+        if overlap40_condition
         else torch.cat(
             (
-                torch.ones(2, action_horizon - 20),
-                torch.zeros(2, 20),
+                torch.ones(2, action_horizon - 20, device=device),
+                torch.zeros(2, 20, device=device),
             ),
             dim=1,
         )
@@ -159,13 +174,13 @@ def main() -> None:
             "state": state,
             "action": action,
             "action_mask": mask,
-            "embodiment_id": torch.zeros(2, dtype=torch.long),
+            "embodiment_id": torch.zeros(2, dtype=torch.long, device=device),
             "g1_spatial_action_target": action.clone(),
             "g1_spatial_action_offset": torch.zeros(2, 62),
             "g1_spatial_action_scale": torch.ones(2, 62),
             previous_key: previous_action,
             previous_mask_key: previous_valid,
-            previous_available_key: torch.ones(2, 1),
+            previous_available_key: torch.ones(2, 1, device=device),
         }
     )
     output = head(backbone, inputs)
@@ -182,25 +197,26 @@ def main() -> None:
     metrics = output["loss_metrics"]
     assert metrics["mask/g1_supervised_horizon_steps"].item() == action_horizon
     assert output["action_mask"][:, valid_rows:].sum().item() == 0
-    if residual_previous40:
+    if overlap40_condition:
         assert metrics["metric/previous/noisy_fraction"].item() == 1.0
+    if residual_previous40:
         assert "loss/rotation/so3_flow_mse" not in metrics
         assert "loss/rotation/so3_flow_weighted" not in metrics
     head.eval()
     inference_backbone = BatchFeature(
         data={
-            "backbone_features": torch.randn(2, 32, 256),
-            "backbone_attention_mask": torch.ones(2, 32, dtype=torch.bool),
-            "image_mask": torch.zeros(2, 32, dtype=torch.bool),
+            "backbone_features": torch.randn(2, 32, 256, device=device),
+            "backbone_attention_mask": torch.ones(2, 32, dtype=torch.bool, device=device),
+            "image_mask": torch.zeros(2, 32, dtype=torch.bool, device=device),
         }
     )
     inference_inputs = BatchFeature(
         data={
             "state": state,
-            "embodiment_id": torch.zeros(2, dtype=torch.long),
+            "embodiment_id": torch.zeros(2, dtype=torch.long, device=device),
             previous_key: previous_action,
             previous_mask_key: previous_valid,
-            previous_available_key: torch.ones(2, 1),
+            previous_available_key: torch.ones(2, 1, device=device),
         }
     )
     action_pred = head.get_action(inference_backbone, inference_inputs)["action_pred"]
@@ -215,20 +231,40 @@ def main() -> None:
         atol=1e-5,
         rtol=1e-5,
     )
+    direct_prediction = action_pred.detach().clone()
+    deliberately_shifted_base = direct_prediction.detach().clone()
+    deliberately_shifted_base[..., :18] += 0.05
+    finalized_absolute = finalize_receding_v2_action_output(
+        direct_prediction,
+        deliberately_shifted_base,
+        residual_previous40=False,
+    )
+    assert finalized_absolute is direct_prediction
+    hard_previous_identity_gain = float(
+        (finalized_absolute[..., :18] - direct_prediction[..., :18])
+        .abs()
+        .max()
+        .item()
+        / 0.05
+    )
+    assert hard_previous_identity_gain == 0.0
     print(
         json.dumps(
             {
                 "status": "ok",
+                "device": str(device),
                 "loss": float(loss.detach()),
                 "action_horizon": action_horizon,
                 "previous_horizon": previous_horizon,
                 "residual_previous40": residual_previous40,
+                "absolute_previous40": absolute_previous40,
                 "valid_rows_per_sample": valid_rows,
                 "finite_gradients": finite_gradients,
                 "inference_absolute_action_shape": list(action_pred.shape),
                 "inference_quaternion_norm_max_error": float(
                     (quaternion_norm - 1.0).abs().max()
                 ),
+                "hard_previous_identity_gain": hard_previous_identity_gain,
                 "metric_keys": sorted(metrics),
             },
             indent=2,

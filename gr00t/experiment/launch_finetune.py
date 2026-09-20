@@ -171,6 +171,17 @@ if __name__ == "__main__":
     use_g1_spatial_residual_previous40 = env_bool(
         "G1_SPATIAL_RESIDUAL_PREVIOUS40", False
     )
+    use_g1_spatial_absolute_previous40 = env_bool(
+        "G1_SPATIAL_ABSOLUTE_PREVIOUS40", False
+    )
+    if use_g1_spatial_residual_previous40 and use_g1_spatial_absolute_previous40:
+        raise ValueError(
+            "G1_SPATIAL_RESIDUAL_PREVIOUS40 and G1_SPATIAL_ABSOLUTE_PREVIOUS40 "
+            "are mutually exclusive"
+        )
+    use_g1_spatial_overlap40_condition = (
+        use_g1_spatial_residual_previous40 or use_g1_spatial_absolute_previous40
+    )
     g1_spatial_visual_history_frames = env_int(
         "G1_SPATIAL_VISUAL_HISTORY_FRAMES", 1
     )
@@ -179,22 +190,21 @@ if __name__ == "__main__":
             "G1_SPATIAL_VISUAL_HISTORY_FRAMES must be 1 or 3; "
             f"got {g1_spatial_visual_history_frames}"
         )
-    if g1_spatial_visual_history_frames > 1 and not use_g1_spatial_previous_chunk:
-        raise ValueError(
-            "Temporal Spatial v2 requires previous-chunk conditioning"
-        )
+    # Temporal visual observations and previous-action conditioning are
+    # independent inputs.  In particular, the no-previous ABI deliberately
+    # keeps three image frames while removing the previous trajectory tokens.
     if use_g1_spatial_previous_chunk and not use_g1_spatial_receding_v2:
         raise ValueError(
             "G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING requires the receding-v2 head"
         )
-    if use_g1_spatial_residual_previous40:
+    if use_g1_spatial_overlap40_condition:
         if not use_g1_spatial_previous_chunk or not use_g1_spatial_receding_v2:
             raise ValueError(
-                "G1_SPATIAL_RESIDUAL_PREVIOUS40 requires receding-v2 previous-chunk conditioning"
+                "The previous40 ABI requires receding-v2 previous-chunk conditioning"
             )
         if g1_spatial_tracker_window_horizon != 10:
             raise ValueError(
-                "Residual previous40 is an H60/tracker10-only ABI; "
+                "Previous40 is an H60/tracker10-only ABI; "
                 f"got tracker horizon {g1_spatial_tracker_window_horizon}"
             )
     if env_bool("G1_SPATIAL_REF_HEAD", False) or use_g1_spatial_receding_v2:
@@ -207,41 +217,46 @@ if __name__ == "__main__":
             "G1_SPATIAL_PREVIOUS_CHUNK_DROPOUT_PROB", 0.10
         )
         config.model.g1_spatial_residual_previous40 = use_g1_spatial_residual_previous40
+        config.model.g1_spatial_absolute_previous40 = use_g1_spatial_absolute_previous40
         config.model.g1_spatial_previous_chunk_horizon = env_int(
             "G1_SPATIAL_PREVIOUS_CHUNK_HORIZON",
-            40 if use_g1_spatial_residual_previous40 else 0,
+            40 if use_g1_spatial_overlap40_condition else 0,
         )
         config.model.g1_spatial_previous_chunk_abi = (
             "aligned_overlap40_right_trivialized_so3_residual_v2"
             if use_g1_spatial_residual_previous40
-            else ""
+            else (
+                "aligned_overlap40_absolute_output_v1"
+                if use_g1_spatial_absolute_previous40
+                else ""
+            )
         )
         config.model.g1_spatial_rotation_residual_convention = (
             "right_trivialized_xyzw" if use_g1_spatial_residual_previous40 else ""
         )
         config.model.g1_spatial_absolute_action_output = bool(
-            use_g1_spatial_residual_previous40
+            use_g1_spatial_overlap40_condition
         )
-        if use_g1_spatial_residual_previous40 and (
+        if use_g1_spatial_overlap40_condition and (
             config.model.g1_spatial_previous_chunk_horizon != 40
         ):
             raise ValueError(
-                "Residual previous40 requires G1_SPATIAL_PREVIOUS_CHUNK_HORIZON=40"
+                "Previous40 requires G1_SPATIAL_PREVIOUS_CHUNK_HORIZON=40"
             )
         config.model.g1_spatial_previous_chunk_noise_probability = env_float(
             "G1_SPATIAL_PREVIOUS_CHUNK_NOISE_PROBABILITY",
-            0.70 if use_g1_spatial_residual_previous40 else 0.0,
+            0.70 if use_g1_spatial_overlap40_condition else 0.0,
         )
         config.model.g1_spatial_previous_chunk_clean_prob = env_float(
             "G1_SPATIAL_PREVIOUS_CHUNK_CLEAN_PROB",
-            0.20 if use_g1_spatial_residual_previous40 else 1.0,
+            0.20 if use_g1_spatial_overlap40_condition else 1.0,
         )
         mode_probability_sum = (
             config.model.g1_spatial_previous_chunk_noise_probability
             + config.model.g1_spatial_previous_chunk_clean_prob
             + config.model.g1_spatial_previous_chunk_dropout_prob
         )
-        if use_g1_spatial_residual_previous40:
+        if use_g1_spatial_overlap40_condition:
             for probability_name, probability in (
                 (
                     "G1_SPATIAL_PREVIOUS_CHUNK_NOISE_PROBABILITY",
@@ -262,7 +277,7 @@ if __name__ == "__main__":
                     )
             if abs(mode_probability_sum - 1.0) > 1e-6:
                 raise ValueError(
-                    "Residual previous-chunk noisy/clean/dropout probabilities must sum to 1; "
+                    "Previous40 noisy/clean/dropout probabilities must sum to 1; "
                     f"got {mode_probability_sum}"
                 )
         config.model.g1_spatial_previous_noise_temporal_kernel = env_int(
@@ -317,7 +332,7 @@ if __name__ == "__main__":
                 raise ValueError(f"{env_name} must be non-negative, got {value}")
             setattr(config.model, field_name, value)
         if (
-            use_g1_spatial_residual_previous40
+            use_g1_spatial_overlap40_condition
             and config.model.g1_spatial_previous_chunk_noise_probability > 0.0
         ):
             for quantity_name, std, clip in (
@@ -344,12 +359,12 @@ if __name__ == "__main__":
             ):
                 if std <= 0.0 or clip <= 0.0:
                     raise ValueError(
-                        f"Residual previous40 {quantity_name} noise std/clip must be positive "
+                        f"Previous40 {quantity_name} noise std/clip must be positive "
                         "when noisy conditioning is enabled"
                     )
                 if clip < std:
                     raise ValueError(
-                        f"Residual previous40 {quantity_name} noise clip ({clip}) must be "
+                        f"Previous40 {quantity_name} noise clip ({clip}) must be "
                         f"at least its std ({std})"
                     )
         config.model.g1_spatial_visual_history_frames = (

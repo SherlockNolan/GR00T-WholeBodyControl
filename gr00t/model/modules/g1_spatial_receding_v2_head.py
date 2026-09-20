@@ -345,6 +345,29 @@ def reconstruct_receding_v2_absolute_action(
     return absolute
 
 
+def finalize_receding_v2_action_output(
+    predicted_action: torch.Tensor,
+    residual_base: torch.Tensor | None,
+    *,
+    residual_previous40: bool,
+    groups: OrderedDict[str, int] = V2_ACTION_GROUPS,
+) -> torch.Tensor:
+    """Apply the previous-plan base only for the explicit residual ABI.
+
+    Absolute-previous40 uses the previous plan as a learned condition, never
+    as a hard identity skip. Centralizing this decision makes that invariant
+    directly testable and prevents an overlap40 refactor from restoring unit
+    closed-loop feedback by accident.
+    """
+    if not residual_previous40:
+        return predicted_action
+    if residual_base is None:
+        raise ValueError("residual previous40 output requires a residual base")
+    return reconstruct_receding_v2_absolute_action(
+        predicted_action, residual_base, groups
+    )
+
+
 def parse_receding_v2_action_groups(
     groups: dict[str, Any] | None,
     action_dim: int,

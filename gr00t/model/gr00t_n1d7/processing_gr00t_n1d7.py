@@ -911,11 +911,20 @@ class Gr00tN1d7Processor(BaseProcessor):
                     "Residual previous40 is a [40,62] ABI; action modality "
                     f"width is {expected_width}"
                 )
-            previous_horizon = (
-                40
-                if previous_chunk_key == residual_previous_chunk_key
-                else self.max_action_horizon
-            )
+            if previous_chunk_key == residual_previous_chunk_key:
+                previous_horizon = 40
+            elif raw_previous.shape[0] in (40, self.max_action_horizon):
+                # Direct-absolute previous40 datasets use the generic previous
+                # keys and carry only the useful overlap. Legacy recurrent-v2
+                # datasets retain the full action horizon.
+                previous_horizon = int(raw_previous.shape[0])
+            else:
+                previous_horizon = self.max_action_horizon
+            if previous_horizon == 40 and expected_width != 62:
+                raise ValueError(
+                    "Previous40 is a [40,62] ABI; action modality width is "
+                    f"{expected_width}"
+                )
             if raw_previous.shape != (previous_horizon, expected_width):
                 raise ValueError(
                     f"Previous Spatial chunk has shape {raw_previous.shape}; expected "

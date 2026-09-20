@@ -30,7 +30,10 @@ pipeline is bottlenecked by data loading or by the model's computation.
 from __future__ import annotations
 
 import logging
+import json
+import math
 import os
+from pathlib import Path
 import queue
 import threading
 from typing import Any, Optional
@@ -176,6 +179,148 @@ class Gr00tTrainer(Trainer):
             accelerate_other.is_deepspeed_available = lambda: False
             logging.info("Disabled unused DeepSpeed detection for this Trainer")
         super().__init__(*args, **kwargs)
+        self._importance_enabled = os.environ.get(
+            "G1_SPATIAL_ADAPTIVE_IMPORTANCE_SAMPLING", "0"
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        self._importance_state_path = os.environ.get(
+            "G1_SPATIAL_IMPORTANCE_STATE_PATH", ""
+        ).strip()
+        self._importance_update_steps = int(
+            os.environ.get("G1_SPATIAL_IMPORTANCE_UPDATE_STEPS", "500")
+        )
+        self._importance_ema = float(
+            os.environ.get("G1_SPATIAL_IMPORTANCE_EMA", "0.90")
+        )
+        self._importance_eta = float(
+            os.environ.get("G1_SPATIAL_IMPORTANCE_ETA", "0.70")
+        )
+        self._importance_min_weight = float(
+            os.environ.get("G1_SPATIAL_IMPORTANCE_MIN_WEIGHT", "0.50")
+        )
+        self._importance_max_weight = float(
+            os.environ.get("G1_SPATIAL_IMPORTANCE_MAX_WEIGHT", "4.00")
+        )
+        self._importance_interval_stats: dict[int, list[float]] = {}
+        self._importance_ema_scores: dict[int, float] = {}
+        self._importance_last_update_step = -1
+        if self._importance_enabled:
+            if not self._importance_state_path:
+                raise ValueError(
+                    "G1_SPATIAL_IMPORTANCE_STATE_PATH is required when adaptive sampling is enabled"
+                )
+            if self._importance_update_steps <= 0:
+                raise ValueError("importance update steps must be positive")
+            if not 0.0 <= self._importance_ema < 1.0:
+                raise ValueError("importance EMA must be in [0,1)")
+            if not 0.0 < self._importance_min_weight <= self._importance_max_weight:
+                raise ValueError("invalid importance weight bounds")
+
+    def _record_importance_feedback(self, outputs: dict[str, Any], loss: torch.Tensor) -> None:
+        """Update task/progress sampling weights from detached physical errors."""
+
+        if not self._importance_enabled:
+            return
+        group_ids = outputs.get("importance_group_ids")
+        scores = outputs.get("importance_quality_scores")
+        if group_ids is None or scores is None:
+            raise KeyError("Adaptive importance training did not return group feedback")
+        group_ids = group_ids.detach().reshape(-1).to(device="cpu", dtype=torch.int64)
+        scores = scores.detach().reshape(-1).to(device="cpu", dtype=torch.float64)
+        if group_ids.numel() != scores.numel():
+            raise ValueError("Importance group/score lengths differ")
+        for group_id, score in zip(group_ids.tolist(), scores.tolist()):
+            if not math.isfinite(score):
+                raise FloatingPointError(f"Non-finite importance score for group {group_id}")
+            accumulator = self._importance_interval_stats.setdefault(
+                int(group_id), [0.0, 0.0]
+            )
+            accumulator[0] += float(score)
+            accumulator[1] += 1.0
+
+        step = int(self.state.global_step)
+        if (
+            step <= 0
+            or step % self._importance_update_steps != 0
+            or step == self._importance_last_update_step
+        ):
+            return
+        self._importance_last_update_step = step
+        local_stats = self._importance_interval_stats
+        self._importance_interval_stats = {}
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            gathered: list[dict[int, list[float]] | None] = [
+                None for _ in range(torch.distributed.get_world_size())
+            ]
+            torch.distributed.all_gather_object(gathered, local_stats)
+        else:
+            gathered = [local_stats]
+
+        merged: dict[int, list[float]] = {}
+        for rank_stats in gathered:
+            if rank_stats is None:
+                continue
+            for group_id, (score_sum, count) in rank_stats.items():
+                total = merged.setdefault(int(group_id), [0.0, 0.0])
+                total[0] += float(score_sum)
+                total[1] += float(count)
+        for group_id, (score_sum, count) in merged.items():
+            if count <= 0:
+                continue
+            current = score_sum / count
+            previous = self._importance_ema_scores.get(group_id)
+            self._importance_ema_scores[group_id] = (
+                current
+                if previous is None
+                else self._importance_ema * previous
+                + (1.0 - self._importance_ema) * current
+            )
+
+        if self.args.process_index != 0 or not self._importance_ema_scores:
+            return
+        sorted_scores = sorted(self._importance_ema_scores.values())
+        middle = len(sorted_scores) // 2
+        if len(sorted_scores) % 2:
+            median = sorted_scores[middle]
+        else:
+            median = 0.5 * (sorted_scores[middle - 1] + sorted_scores[middle])
+        median = max(float(median), 1e-6)
+        weights = {
+            group_id: min(
+                self._importance_max_weight,
+                max(
+                    self._importance_min_weight,
+                    math.exp(self._importance_eta * (score / median - 1.0)),
+                ),
+            )
+            for group_id, score in self._importance_ema_scores.items()
+        }
+        state_path = Path(self._importance_state_path)
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema": "g1_spatial_adaptive_importance_v1",
+            "global_step": step,
+            "update_steps": self._importance_update_steps,
+            "ema": self._importance_ema,
+            "eta": self._importance_eta,
+            "median_quality_score": median,
+            "ema_quality_scores": {
+                str(key): value for key, value in sorted(self._importance_ema_scores.items())
+            },
+            "weights": {str(key): value for key, value in sorted(weights.items())},
+        }
+        temporary = state_path.with_suffix(state_path.suffix + f".tmp.{os.getpid()}")
+        temporary.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        os.replace(temporary, state_path)
+        self.log(
+            {
+                "adaptive_sampling/groups": float(len(weights)),
+                "adaptive_sampling/quality_median": median,
+                "adaptive_sampling/weight_min": min(weights.values()),
+                "adaptive_sampling/weight_max": max(weights.values()),
+            }
+        )
 
     def log(self, logs: dict[str, float], start_time: Optional[float] = None) -> None:
         # Hide epoch from logged metrics as it's misleading for Iterable datasets.
@@ -313,6 +458,8 @@ class Gr00tTrainer(Trainer):
 
         # Record last loss for testing purposes.
         self.loss = loss
+        if isinstance(outputs, dict):
+            self._record_importance_feedback(outputs, loss)
 
         # --------------------------------------------------------------
         # Component loss logging

@@ -13,6 +13,7 @@ USE_WANDB="${USE_WANDB:-0}"
 SKIP_WEIGHT_LOADING="${SKIP_WEIGHT_LOADING:-0}"
 TUNE_VISUAL="${TUNE_VISUAL:-0}"
 TUNE_LLM="${TUNE_LLM:-0}"
+RESUME_FROM_CHECKPOINT="${RESUME_FROM_CHECKPOINT:-0}"
 
 usage() {
     cat <<'EOF'
@@ -141,6 +142,9 @@ if [ "$SKIP_WEIGHT_LOADING" = 1 ]; then extra_args+=(--skip-weight-loading); fi
 if [ "$TUNE_VISUAL" = 1 ]; then extra_args+=(--tune-visual); fi
 if [ "$TUNE_LLM" = 1 ]; then extra_args+=(--tune-llm); fi
 if [ "${#extra_args[@]}" -gt 0 ]; then finetune_cmd+=(-- "${extra_args[@]}"); fi
+if [ "$RESUME_FROM_CHECKPOINT" = 1 ]; then
+    finetune_cmd+=(--resume-from-checkpoint)
+fi
 
 echo "[g1-spatial-v2] ABI: ${G1_SPATIAL_ACTION_HORIZON}x62 -> tracker ${G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON} at 0.02 s; five 79-D state frames"
 echo "[g1-spatial-v2] dataset: $DATASET_PATH"

@@ -59,6 +59,10 @@ RESIDUAL_PREVIOUS_SCHEMA = (
     "g1_groot_spatial_receding_horizon_v2_hand_joints_previous_chunk_residual_v2"
 )
 RESIDUAL_PREVIOUS_ABI = "aligned_overlap40_right_trivialized_so3_residual_v2"
+ABSOLUTE_PREVIOUS40_SCHEMA = (
+    "g1_groot_spatial_receding_horizon_v2_hand_joints_previous40_absolute_v1"
+)
+ABSOLUTE_PREVIOUS40_ABI = "aligned_overlap40_absolute_output_v1"
 RESIDUAL_PREVIOUS_KEYS = (
     "g1_spatial_residual_previous_chunk_aligned_action",
     "g1_spatial_residual_previous_chunk_valid_mask",
@@ -135,6 +139,7 @@ def validate_dataset(
     *,
     previous_chunk_conditioning: bool = False,
     residual_previous40: bool = False,
+    absolute_previous40: bool = False,
 ) -> dict:
     dataset = dataset.expanduser().resolve()
     manifest_path = dataset / "meta" / "g1_spatial_receding_v2_manifest.json"
@@ -144,14 +149,41 @@ def validate_dataset(
         )
     manifest = _read_json(manifest_path)
     expected_contract = dict(EXPECTED)
-    if residual_previous40:
+    allow_unused_previous_superset = (
+        os.environ.get("G1_SPATIAL_ALLOW_UNUSED_PREVIOUS_DATASET_FIELDS", "0")
+        .strip()
+        .lower()
+        in {"1", "true", "yes", "on"}
+    )
+    if residual_previous40 and absolute_previous40:
+        raise ValueError("residual and absolute previous40 modes are mutually exclusive")
+    overlap40_condition = residual_previous40 or absolute_previous40
+    legacy_absolute_storage = bool(
+        absolute_previous40
+        and manifest.get("schema") == RESIDUAL_PREVIOUS_SCHEMA
+    )
+    if overlap40_condition:
         if not previous_chunk_conditioning:
-            raise ValueError("residual previous40 requires previous-chunk conditioning")
+            raise ValueError("previous40 requires previous-chunk conditioning")
         if TRACKER_WINDOW_HORIZON != 10 or ACTION_HORIZON != 60:
-            raise ValueError("residual previous40 is an H60/tracker10-only dataset ABI")
-        expected_contract["schema"] = RESIDUAL_PREVIOUS_SCHEMA
+            raise ValueError("previous40 is an H60/tracker10-only dataset ABI")
+        expected_contract["schema"] = (
+            RESIDUAL_PREVIOUS_SCHEMA
+            if residual_previous40 or legacy_absolute_storage
+            else ABSOLUTE_PREVIOUS40_SCHEMA
+        )
     elif previous_chunk_conditioning:
         expected_contract["schema"] = PREVIOUS_SCHEMA
+    if (
+        allow_unused_previous_superset
+        and not previous_chunk_conditioning
+        and manifest.get("schema") == ABSOLUTE_PREVIOUS40_SCHEMA
+    ):
+        # The physical state/action tensors are byte-identical across these
+        # dataset ABIs.  A no-previous model may read the existing absolute
+        # previous40 dataset as a strict storage superset; its modality config
+        # does not request or collate any previous-chunk columns.
+        expected_contract.pop("schema")
     for key, expected in expected_contract.items():
         actual = manifest.get(key)
         if isinstance(expected, float):
@@ -162,7 +194,7 @@ def validate_dataset(
             raise ValueError(
                 f"dataset {key}={actual!r}; expected {expected!r}"
             )
-    if residual_previous40:
+    if residual_previous40 or legacy_absolute_storage:
         previous_checks = {
             "previous_chunk_conditioning": True,
             "g1_spatial_residual_previous40": True,
@@ -188,6 +220,36 @@ def validate_dataset(
                 raise ValueError(
                     f"dataset {key}={manifest.get(key)!r}; expected {expected!r}"
                 )
+    elif absolute_previous40:
+        previous_checks = {
+            "previous_chunk_conditioning": True,
+            "g1_spatial_residual_previous40": False,
+            "g1_spatial_absolute_previous40": True,
+            "previous_chunk_abi": ABSOLUTE_PREVIOUS40_ABI,
+            "previous_chunk_alignment": "previous_rows_20_59_to_current_rows_0_39",
+            "previous_chunk_frame": "current_query_pelvis_heading_xy_world_z",
+            "previous_chunk_shape": [40, 62],
+            "previous_chunk_valid_prefix_steps": 40,
+            "action_output_semantics": "absolute_direct_prediction",
+        }
+        for key, expected in previous_checks.items():
+            if manifest.get(key) != expected:
+                raise ValueError(
+                    f"dataset {key}={manifest.get(key)!r}; expected {expected!r}"
+                )
+        residual_only = {
+            "residual_base_shape",
+            "residual_base_extension",
+            "position_residual_composition",
+            "extra_control_residual_composition",
+            "rotation_residual_composition",
+            "rotation_residual_target",
+        }
+        present = sorted(residual_only.intersection(manifest))
+        if present:
+            raise ValueError(
+                f"absolute previous40 dataset contains residual-only fields: {present}"
+            )
     elif previous_chunk_conditioning:
         previous_checks = {
             "previous_chunk_conditioning": True,
@@ -265,8 +327,12 @@ def validate_dataset(
             raise ValueError(f"Spatial v2 action stats {key!r} must have width 62")
     _validate_query_anchored_timeline(dataset)
     if previous_chunk_conditioning:
-        previous_keys = RESIDUAL_PREVIOUS_KEYS if residual_previous40 else PREVIOUS_KEYS
-        previous_horizon = 40 if residual_previous40 else ACTION_HORIZON
+        previous_keys = (
+            RESIDUAL_PREVIOUS_KEYS
+            if residual_previous40 or legacy_absolute_storage
+            else PREVIOUS_KEYS
+        )
+        previous_horizon = 40 if overlap40_condition else ACTION_HORIZON
         parquet = next(iter(sorted((dataset / "data").glob("chunk-*/episode_*.parquet"))))
         sample = pd.read_parquet(parquet, columns=list(previous_keys))
         for _, row in sample.iterrows():
@@ -276,7 +342,7 @@ def validate_dataset(
             if previous.shape != (previous_horizon, 62) or mask.shape != (previous_horizon,):
                 raise ValueError(f"invalid previous-chunk tensors in {parquet}")
             if (
-                (not residual_previous40 and mask[ACTION_HORIZON - 20 :].any())
+                (not overlap40_condition and mask[ACTION_HORIZON - 20 :].any())
                 or available != bool(mask.any())
             ):
                 raise ValueError(f"invalid previous-chunk mask/availability in {parquet}")
@@ -316,11 +382,20 @@ def main() -> None:
         .lower()
         in {"1", "true", "yes", "on"},
     )
+    parser.add_argument(
+        "--absolute-previous40",
+        action="store_true",
+        default=os.environ.get("G1_SPATIAL_ABSOLUTE_PREVIOUS40", "0")
+        .strip()
+        .lower()
+        in {"1", "true", "yes", "on"},
+    )
     args = parser.parse_args()
     manifest = validate_dataset(
         args.dataset_path,
         previous_chunk_conditioning=args.previous_chunk_conditioning,
         residual_previous40=args.residual_previous40,
+        absolute_previous40=args.absolute_previous40,
     )
     if args.base_model_path is not None:
         validate_base_model(args.base_model_path)

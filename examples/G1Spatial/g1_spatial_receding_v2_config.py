@@ -35,6 +35,10 @@ G1_PREVIOUS_CHUNK_CONDITIONING = _env_bool(
     "G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING", False
 )
 G1_RESIDUAL_PREVIOUS40 = _env_bool("G1_SPATIAL_RESIDUAL_PREVIOUS40", False)
+G1_ABSOLUTE_PREVIOUS40 = _env_bool("G1_SPATIAL_ABSOLUTE_PREVIOUS40", False)
+if G1_RESIDUAL_PREVIOUS40 and G1_ABSOLUTE_PREVIOUS40:
+    raise ValueError("Residual and absolute previous40 modes are mutually exclusive")
+G1_OVERLAP40_CONDITION = G1_RESIDUAL_PREVIOUS40 or G1_ABSOLUTE_PREVIOUS40
 G1_VISUAL_HISTORY_FRAMES = int(
     os.environ.get("G1_SPATIAL_VISUAL_HISTORY_FRAMES", "1")
 )
@@ -52,24 +56,26 @@ if G1_VISUAL_HISTORY_FRAMES not in (1, 3):
         "G1_SPATIAL_VISUAL_HISTORY_FRAMES must be 1 or 3; "
         f"got {G1_VISUAL_HISTORY_FRAMES}"
     )
-if G1_VISUAL_HISTORY_FRAMES > 1 and not G1_PREVIOUS_CHUNK_CONDITIONING:
-    raise ValueError(
-        "Temporal Spatial v2 is a previous-chunk-conditioned ABI; set "
-        "G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING=1"
-    )
-if G1_RESIDUAL_PREVIOUS40:
+# Visual history is an observation choice, not a previous-action ABI.  The
+# no-previous model keeps three images while omitting previous trajectory data.
+if G1_OVERLAP40_CONDITION:
     if not G1_PREVIOUS_CHUNK_CONDITIONING:
         raise ValueError(
-            "G1_SPATIAL_RESIDUAL_PREVIOUS40 requires previous-chunk conditioning"
+            "The previous40 ABI requires previous-chunk conditioning"
         )
     if G1_TRACKER_WINDOW_HORIZON != 10 or G1_ACTION_HORIZON != 60:
-        raise ValueError("Residual previous40 is an H60/tracker10-only ABI")
+        raise ValueError("Previous40 is an H60/tracker10-only ABI")
 G1_PREVIOUS_METADATA_KEYS = (
     [
         "g1_spatial_residual_previous_chunk_aligned_action",
         "g1_spatial_residual_previous_chunk_valid_mask",
         "g1_spatial_residual_previous_chunk_available",
     ]
+    # Only the legacy residual ABI uses residual-prefixed storage columns.
+    # Direct-absolute previous40 keeps the previous plan as conditioning but
+    # stores it under the generic previous-chunk keys.  Branching on the
+    # union (G1_OVERLAP40_CONDITION) made absolute training request columns
+    # that the matching exporter intentionally does not write.
     if G1_RESIDUAL_PREVIOUS40
     else [
         "g1_spatial_previous_chunk_aligned_action",

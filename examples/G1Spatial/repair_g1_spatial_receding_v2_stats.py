@@ -19,7 +19,11 @@ from gr00t.data.stats import (
 
 
 MASK_AUDIT_KEY = "g1_spatial_v2_action_mask_statistics"
-EXPECTED_SCHEMA = "g1_groot_spatial_receding_horizon_v2_hand_joints"
+SUPPORTED_SCHEMAS = {
+    "g1_groot_spatial_receding_horizon_v2_hand_joints",
+    "g1_groot_spatial_receding_horizon_v2_hand_joints_previous40_absolute_v1",
+    "g1_groot_spatial_receding_horizon_v2_hand_joints_previous40_residual_v1",
+}
 
 
 def _cell_array(values: pd.Series, *, dtype: np.dtype) -> np.ndarray:
@@ -33,8 +37,12 @@ def repair(dataset: Path) -> dict[str, object]:
     stats_path = dataset / "meta" / "stats.json"
     info = json.loads(info_path.read_text(encoding="utf-8"))
     manifest = info.get("g1_spatial_receding_v2", {})
-    if manifest.get("schema") != EXPECTED_SCHEMA:
-        raise ValueError(f"Not a hand-joint Spatial-v2 dataset: {dataset}")
+    schema = manifest.get("schema")
+    if schema not in SUPPORTED_SCHEMAS:
+        raise ValueError(
+            f"Unsupported hand-joint Spatial-v2 schema {schema!r} in {dataset}; "
+            f"expected one of {sorted(SUPPORTED_SCHEMAS)}"
+        )
     if info["features"]["action"]["shape"] != [60, 62]:
         raise ValueError("Spatial-v2 action feature must be [60,62]")
 
@@ -76,9 +84,12 @@ def repair(dataset: Path) -> dict[str, object]:
                 f"padded={padded}/{expected_padded}"
             )
         valid_rows.flush()
-        mean = np.asarray(valid_rows.mean(axis=0), dtype=np.float64)
+        # The full collection has tens of millions of float32 rows.  NumPy
+        # otherwise accumulates in float32 and drifts badly on near-constant
+        # channels, potentially producing a mean outside [min,max].
+        mean = np.asarray(valid_rows.mean(axis=0, dtype=np.float64), dtype=np.float64)
         std = np.maximum(
-            np.asarray(valid_rows.std(axis=0), dtype=np.float64), 1e-6
+            np.asarray(valid_rows.std(axis=0, dtype=np.float64), dtype=np.float64), 1e-6
         )
         minimum = np.asarray(valid_rows.min(axis=0), dtype=np.float64)
         maximum = np.asarray(valid_rows.max(axis=0), dtype=np.float64)

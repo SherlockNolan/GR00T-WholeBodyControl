@@ -54,6 +54,7 @@ from gr00t.model.modules.g1_spatial_receding_v2_head import (
     add_calibrated_receding_v2_previous_noise,
     build_receding_v2_residual_base,
     encode_receding_v2_action_residual,
+    finalize_receding_v2_action_output,
     g1_spatial_receding_v2_physics_losses,
     parse_receding_v2_action_groups,
     receding_v2_previous_overlap_horizon,
@@ -117,6 +118,82 @@ def _g1_spatial_consistency_schedule_scale(
     return progress * progress * (3.0 - 2.0 * progress)
 
 
+@torch.no_grad()
+def _g1_spatial_importance_quality_score(
+    action_estimate: torch.Tensor,
+    action_target: torch.Tensor,
+    action_offset: torch.Tensor,
+    action_scale: torch.Tensor,
+    action_mask: torch.Tensor,
+    groups: dict[str, int],
+) -> torch.Tensor:
+    """Return one dimensionless physical-error score per query.
+
+    A value near one means that the query is around the deployment tolerance.
+    The score deliberately contains no task-specific phase rule: task/progress
+    grouping happens in the dataset and this physical score only measures how
+    well the current model completes each group.
+    """
+
+    slices = action_group_slices(groups)
+    offset = action_offset.float().view(-1, 1, action_estimate.shape[-1])
+    scale = action_scale.float().view(-1, 1, action_estimate.shape[-1])
+    predicted = action_estimate.float() * scale + offset
+    target = action_target.float()
+    mask = action_mask.float()
+
+    def masked_rms(error_squared: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        reduce_dims = tuple(range(1, error_squared.ndim))
+        numerator = (error_squared * valid).sum(dim=reduce_dims)
+        denominator = valid.sum(dim=reduce_dims).clamp_min(1.0)
+        return (numerator / denominator).clamp_min(0.0).sqrt()
+
+    position_slice = slices["future_heading_xy_world_z_key_pos"]
+    position_error_squared = (
+        predicted[..., position_slice]
+        - target[..., position_slice]
+    ).reshape(predicted.shape[0], predicted.shape[1], 6, 3).square().sum(dim=-1)
+    position_valid = mask[..., position_slice].reshape(
+        predicted.shape[0], predicted.shape[1], 6, 3
+    ).amin(dim=-1)
+    position_score = masked_rms(position_error_squared, position_valid) / 0.03
+
+    rotation_slice = slices["future_heading_key_rot"]
+    predicted_rotation = normalize_quat_xyzw(
+        action_estimate[..., rotation_slice].reshape(
+            action_estimate.shape[0], action_estimate.shape[1], 6, 4
+        ).float()
+    )
+    target_rotation = normalize_quat_xyzw(
+        target[..., rotation_slice].reshape(target.shape[0], target.shape[1], 6, 4)
+    )
+    dot = (predicted_rotation * target_rotation).sum(dim=-1).abs().clamp(0.0, 1.0)
+    rotation_angle_squared = (2.0 * torch.acos(dot)).square()
+    rotation_valid = mask[..., rotation_slice].reshape(
+        mask.shape[0], mask.shape[1], 6, 4
+    ).amin(dim=-1)
+    rotation_score = masked_rms(rotation_angle_squared, rotation_valid) / math.radians(5.0)
+
+    control_slice = slices["extra_control_target"]
+    control_error_squared = (
+        predicted[..., control_slice] - target[..., control_slice]
+    ).square()
+    control_valid = mask[..., control_slice]
+    wrist_score = masked_rms(
+        control_error_squared[..., :6], control_valid[..., :6]
+    ) / 0.05
+    hand_score = masked_rms(
+        control_error_squared[..., 6:], control_valid[..., 6:]
+    ) / 0.10
+
+    # A capped mean is robust to one corrupt row while still prioritizing any
+    # segment whose position, rotation, wrist or hand prediction is weak.
+    components = torch.stack(
+        (position_score, rotation_score, wrist_score, hand_score), dim=-1
+    ).clamp(max=10.0)
+    return components.mean(dim=-1)
+
+
 class Gr00tN1d7ActionHead(nn.Module):
     """Action head component for flow matching diffusion policy."""
 
@@ -160,31 +237,44 @@ class Gr00tN1d7ActionHead(nn.Module):
             num_embodiments=config.max_num_embodiments,
         )
         self.g1_spatial_previous_chunk_segment_embedding = None
-        if bool(getattr(config, "g1_spatial_residual_previous40", False)) and not bool(
+        residual_previous40 = bool(
+            getattr(config, "g1_spatial_residual_previous40", False)
+        )
+        absolute_previous40 = bool(
+            getattr(config, "g1_spatial_absolute_previous40", False)
+        )
+        if residual_previous40 and absolute_previous40:
+            raise ValueError("Residual and absolute Spatial previous40 modes are mutually exclusive")
+        overlap40_condition = residual_previous40 or absolute_previous40
+        if overlap40_condition and not bool(
             getattr(config, "g1_spatial_previous_chunk_conditioning", False)
         ):
             raise ValueError(
-                "Residual Spatial v2 requires previous-chunk conditioning"
+                "Spatial previous40 requires previous-chunk conditioning"
             )
         if bool(getattr(config, "g1_spatial_previous_chunk_conditioning", False)):
             if not bool(getattr(config, "use_g1_spatial_receding_v2_head", False)):
                 raise ValueError("Previous-chunk conditioning is only valid for Spatial v2")
-            if bool(getattr(config, "g1_spatial_residual_previous40", False)):
+            if overlap40_condition:
                 residual_contract = {
                     "action_horizon": 60,
                     "max_action_dim": 62,
                     "g1_spatial_previous_chunk_horizon": 40,
                     "g1_spatial_previous_chunk_abi": (
                         "aligned_overlap40_right_trivialized_so3_residual_v2"
+                        if residual_previous40
+                        else "aligned_overlap40_absolute_output_v1"
                     ),
-                    "g1_spatial_rotation_residual_convention": "right_trivialized_xyzw",
+                    "g1_spatial_rotation_residual_convention": (
+                        "right_trivialized_xyzw" if residual_previous40 else ""
+                    ),
                     "g1_spatial_absolute_action_output": True,
                 }
                 for field, expected in residual_contract.items():
                     actual = getattr(config, field, None)
                     if actual != expected:
                         raise ValueError(
-                            f"Residual Spatial v2 config {field}={actual!r}; "
+                            f"Spatial previous40 config {field}={actual!r}; "
                             f"expected {expected!r}"
                         )
             self.g1_spatial_previous_chunk_segment_embedding = nn.Parameter(
@@ -411,12 +501,34 @@ class Gr00tN1d7ActionHead(nn.Module):
         residual_previous40 = bool(
             getattr(self.config, "g1_spatial_residual_previous40", False)
         )
+        absolute_previous40 = bool(
+            getattr(self.config, "g1_spatial_absolute_previous40", False)
+        )
+        overlap40_condition = residual_previous40 or absolute_previous40
         if residual_previous40:
             keys = (
                 "g1_spatial_residual_previous_chunk_aligned_action",
                 "g1_spatial_residual_previous_chunk_valid_mask",
                 "g1_spatial_residual_previous_chunk_available",
             )
+        elif absolute_previous40:
+            absolute_keys = (
+                "g1_spatial_previous_chunk_aligned_action",
+                "g1_spatial_previous_chunk_valid_mask",
+                "g1_spatial_previous_chunk_available",
+            )
+            legacy_keys = (
+                "g1_spatial_residual_previous_chunk_aligned_action",
+                "g1_spatial_residual_previous_chunk_valid_mask",
+                "g1_spatial_residual_previous_chunk_available",
+            )
+            has_absolute = any(key in action_input for key in absolute_keys)
+            has_legacy = any(key in action_input for key in legacy_keys)
+            if has_absolute and has_legacy:
+                raise KeyError(
+                    "Absolute previous40 input mixes generic and legacy residual-named keys"
+                )
+            keys = absolute_keys if has_absolute else legacy_keys
         else:
             keys = (
                 "g1_spatial_previous_chunk_aligned_action",
@@ -431,7 +543,7 @@ class Gr00tN1d7ActionHead(nn.Module):
         available = action_input[keys[2]].reshape(previous.shape[0], -1)[:, :1]
         expected_horizon = (
             int(getattr(self.config, "g1_spatial_previous_chunk_horizon", 0))
-            if residual_previous40
+            if overlap40_condition
             else int(self.config.action_horizon)
         )
         expected = (previous.shape[0], expected_horizon, int(self.config.max_action_dim))
@@ -450,7 +562,7 @@ class Gr00tN1d7ActionHead(nn.Module):
             previous.shape[0], device=previous.device, dtype=torch.bool
         )
         dropped_samples = torch.zeros_like(noisy_samples)
-        if residual_previous40 and self.training:
+        if overlap40_condition and self.training:
             dropout_probability = float(
                 getattr(self.config, "g1_spatial_previous_chunk_dropout_prob", 0.10)
             )
@@ -470,7 +582,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                 > 1e-6
             ):
                 raise ValueError(
-                    "Residual previous dropout/noise/clean probabilities must be "
+                    "Previous40 dropout/noise/clean probabilities must be "
                     "non-negative and sum to one"
                 )
             draw = torch.rand(previous.shape[0], device=previous.device)
@@ -484,7 +596,7 @@ class Gr00tN1d7ActionHead(nn.Module):
             if bool(noisy_samples.any()):
                 if "g1_spatial_action_scale" not in action_input:
                     raise KeyError(
-                        "Residual previous noise requires physical action scale metadata"
+                        "Previous40 noise requires physical action scale metadata"
                     )
                 previous = add_calibrated_receding_v2_previous_noise(
                     previous,
@@ -577,8 +689,9 @@ class Gr00tN1d7ActionHead(nn.Module):
         )
         features = self.action_encoder(previous, clean_timestep, embodiment_id)
         mask = (valid > 0.5).to(features.dtype) * (available > 0.5).to(features.dtype)
-        if self.training and not bool(
-            getattr(self.config, "g1_spatial_residual_previous40", False)
+        if self.training and not (
+            bool(getattr(self.config, "g1_spatial_residual_previous40", False))
+            or bool(getattr(self.config, "g1_spatial_absolute_previous40", False))
         ):
             dropout_prob = float(
                 getattr(self.config, "g1_spatial_previous_chunk_dropout_prob", 0.10)
@@ -904,7 +1017,10 @@ class Gr00tN1d7ActionHead(nn.Module):
             "mask/action_count": action_mask.sum().detach(),
             "mask/action_fraction": action_mask.to(dtype=torch.float32).mean().detach(),
         }
-        if prepared_previous is not None and residual_previous40:
+        if prepared_previous is not None and (
+            residual_previous40
+            or bool(getattr(self.config, "g1_spatial_absolute_previous40", False))
+        ):
             loss_metrics["metric/previous/noisy_fraction"] = prepared_previous[
                 "noisy_samples"
             ].float().mean().detach()
@@ -1540,6 +1656,51 @@ class Gr00tN1d7ActionHead(nn.Module):
             _require_finite_g1_tensor("total_loss_with_async_consistency", loss)
         loss_metrics["loss/total"] = loss.detach()
 
+        importance_group_ids = None
+        importance_quality_scores = None
+        if (
+            self.g1_spatial_action_groups is not None
+            and "g1_spatial_importance_group_id" in action_input
+        ):
+            if action_estimate is None:
+                raise RuntimeError("Adaptive importance feedback requires an endpoint estimate")
+            required = (
+                "g1_spatial_action_target",
+                "g1_spatial_action_offset",
+                "g1_spatial_action_scale",
+            )
+            missing = [name for name in required if name not in action_input]
+            if missing:
+                raise KeyError(f"Adaptive importance feedback is missing {missing}")
+            importance_group_ids = action_input.g1_spatial_importance_group_id.reshape(-1).long()
+            importance_quality_scores = _g1_spatial_importance_quality_score(
+                action_estimate,
+                action_input.g1_spatial_action_target,
+                action_input.g1_spatial_action_offset,
+                action_input.g1_spatial_action_scale,
+                action_mask,
+                self.g1_spatial_action_groups,
+            )
+            if pair_count > 0:
+                if importance_quality_scores.shape[0] != 2 * pair_count:
+                    raise ValueError("Importance feedback pair batch has an invalid length")
+                if not torch.equal(
+                    importance_group_ids[:pair_count],
+                    importance_group_ids[pair_count:],
+                ):
+                    raise ValueError("Adjacent-query importance pair changed its group id")
+                importance_quality_scores = 0.5 * (
+                    importance_quality_scores[:pair_count]
+                    + importance_quality_scores[pair_count:]
+                )
+                importance_group_ids = importance_group_ids[:pair_count]
+            _require_finite_g1_tensor(
+                "importance_quality_scores", importance_quality_scores
+            )
+            loss_metrics["metric/importance/quality_mean"] = (
+                importance_quality_scores.mean().detach()
+            )
+
         return {
             "loss": loss,
             "action_loss": action_loss,
@@ -1555,6 +1716,8 @@ class Gr00tN1d7ActionHead(nn.Module):
             "extra_control_terms": extra_control_terms,
             "async_consistency_loss": async_consistency_loss,
             "async_consistency_terms": async_consistency_terms,
+            "importance_group_ids": importance_group_ids,
+            "importance_quality_scores": importance_quality_scores,
             "loss_metrics": loss_metrics,
         }
 
@@ -1802,12 +1965,14 @@ class Gr00tN1d7ActionHead(nn.Module):
                 batch_size, self.action_horizon, rotation_width
             )
 
-        if residual_previous40:
-            actions = reconstruct_receding_v2_absolute_action(
-                actions,
-                residual_base.to(device=actions.device, dtype=actions.dtype),
-                self.g1_spatial_action_groups,
-            )
+        actions = finalize_receding_v2_action_output(
+            actions,
+            None
+            if residual_base is None
+            else residual_base.to(device=actions.device, dtype=actions.dtype),
+            residual_previous40=residual_previous40,
+            groups=self.g1_spatial_action_groups,
+        )
 
         # Canonicalize quaternion signs across the returned horizon. The SO(3)
         # group integrator already guarantees unit norm at every step.

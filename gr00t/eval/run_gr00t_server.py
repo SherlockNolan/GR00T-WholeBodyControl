@@ -25,6 +25,7 @@ from gr00t.data.types import ModalityConfig
 from gr00t.policy.gr00t_policy import Gr00tPolicy
 from gr00t.policy.replay_policy import ReplayPolicy
 from gr00t.policy.server_client import PolicyServer
+from gr00t.utils.determinism import seed_everything
 import tyro
 
 
@@ -67,6 +68,9 @@ class ServerConfig:
     denoising_steps: int | None = None
     """Override action diffusion steps; lower values reduce single-GPU latency."""
 
+    seed: int | None = None
+    """Optional seed for deterministic inference sampling."""
+
     # Replay policy configs
     dataset_path: str | None = None
     """Path to the dataset for replay trajectory"""
@@ -92,6 +96,7 @@ class ServerConfig:
 
 
 def main(config: ServerConfig):
+    effective_seed = seed_everything(config.seed)
     config.embodiment_tag = EmbodimentTag.resolve(config.embodiment_tag)
     print("Starting GR00T inference server...")
     print(f"  Embodiment tag: {config.embodiment_tag}")
@@ -99,6 +104,7 @@ def main(config: ServerConfig):
     print(f"  Device: {config.device}")
     print(f"  Host: {config.host}")
     print(f"  Port: {config.port}")
+    print(f"  Inference seed: {effective_seed}")
 
     # Create and start the server
     if config.model_path is not None:

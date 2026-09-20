@@ -139,6 +139,12 @@ class Gr00tN1d7Config(PretrainedConfig):
     # absolute 60-row action internally.  Defaults keep every existing native,
     # v1 and previous_chunk_v1 checkpoint on its original contract.
     g1_spatial_residual_previous40: bool = False
+    # Clean ablation of the residual-recurrent ABI: consume the exact same
+    # aligned 40-row preceding plan, but diffuse the public absolute 60-row
+    # action directly.  This must never be enabled together with the residual
+    # flag; keeping it explicit prevents an accidental fallback to the legacy
+    # padded 60-token previous_chunk_v1 contract.
+    g1_spatial_absolute_previous40: bool = False
     g1_spatial_previous_chunk_horizon: int = 0
     g1_spatial_previous_chunk_abi: str = ""
     g1_spatial_rotation_residual_convention: str = ""

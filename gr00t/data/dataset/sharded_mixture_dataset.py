@@ -14,6 +14,9 @@
 # limitations under the License.
 
 from concurrent.futures import Future, ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
 import time
 
 import numpy as np
@@ -234,6 +237,22 @@ class ShardedMixtureDataset(IterableDataset):
         self.epoch = 0
         self.processor = processor
         self.override_pretraining_statistics = override_pretraining_statistics
+        self.adaptive_importance_sampling = os.environ.get(
+            "G1_SPATIAL_ADAPTIVE_IMPORTANCE_SAMPLING", "0"
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        self.importance_state_path = os.environ.get(
+            "G1_SPATIAL_IMPORTANCE_STATE_PATH", ""
+        ).strip()
+        self.importance_uniform_fraction = float(
+            os.environ.get("G1_SPATIAL_IMPORTANCE_UNIFORM_FRACTION", "0.30")
+        )
+        if self.adaptive_importance_sampling:
+            if not self.importance_state_path:
+                raise ValueError(
+                    "G1_SPATIAL_IMPORTANCE_STATE_PATH is required when adaptive sampling is enabled"
+                )
+            if not 0.0 < self.importance_uniform_fraction <= 1.0:
+                raise ValueError("importance uniform fraction must be in (0,1]")
 
         # Generate initial shard sampling schedule
         self.shard_sampling_schedule = self.generate_shard_sampling_schedule()
@@ -257,6 +276,96 @@ class ShardedMixtureDataset(IterableDataset):
         self._cache_job: Future | None = None
 
         self._assert_seed_rank_symmetric(self.seed)
+        self._write_importance_catalog()
+
+    def _write_importance_catalog(self) -> None:
+        if not self.adaptive_importance_sampling or self.rank != 0:
+            return
+        catalog: dict[int, dict[str, object]] = {}
+        for dataset in self.datasets:
+            getter = getattr(dataset, "get_importance_group_catalog", None)
+            if not callable(getter):
+                continue
+            for group_id, entry in getter().items():
+                previous = catalog.get(int(group_id))
+                if previous is not None and previous != entry:
+                    raise ValueError(f"Conflicting importance group {group_id}: {previous} vs {entry}")
+                catalog[int(group_id)] = entry
+        path = Path(self.importance_state_path + ".catalog.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+        temporary.write_text(
+            json.dumps(
+                {"schema": "g1_spatial_task_progress_groups_v1", "groups": catalog},
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+
+    def _importance_weights(self) -> dict[int, float]:
+        if not self.adaptive_importance_sampling:
+            return {}
+        path = Path(self.importance_state_path)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            return {
+                int(group_id): float(weight)
+                for group_id, weight in payload.get("weights", {}).items()
+                if np.isfinite(float(weight)) and float(weight) > 0.0
+            }
+        except FileNotFoundError:
+            return {}
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            print(f"Ignoring invalid adaptive importance state {path}: {exc}")
+            return {}
+
+    @staticmethod
+    def _sample_importance_group_id(sample: dict) -> int:
+        pair = sample.get("g1_spatial_consistency_pair")
+        source = pair[0] if pair is not None else sample
+        value = np.asarray(source["g1_spatial_importance_group_id"]).reshape(-1)
+        if value.size != 1:
+            raise ValueError(f"Importance group id must be scalar, got {value.shape}")
+        return int(value[0])
+
+    def _sample_shard_indices(
+        self, rng: np.random.Generator, shard: list
+    ) -> np.ndarray:
+        count = len(shard)
+        if not self.adaptive_importance_sampling or count <= 1:
+            result = np.arange(count)
+            rng.shuffle(result)
+            return result
+        state_weights = self._importance_weights()
+        group_ids = np.asarray(
+            [self._sample_importance_group_id(sample) for sample in shard],
+            dtype=np.int64,
+        )
+        adaptive_weights = np.asarray(
+            [state_weights.get(int(group_id), 1.0) for group_id in group_ids],
+            dtype=np.float64,
+        )
+        adaptive_weights = np.maximum(adaptive_weights, 1e-8)
+        adaptive_weights /= adaptive_weights.sum()
+        uniform_count = min(
+            count,
+            max(1, int(round(count * self.importance_uniform_fraction))),
+        )
+        adaptive_count = count - uniform_count
+        uniform = rng.choice(count, size=uniform_count, replace=False)
+        if adaptive_count:
+            adaptive = rng.choice(
+                count, size=adaptive_count, replace=True, p=adaptive_weights
+            )
+            result = np.concatenate((uniform, adaptive))
+        else:
+            result = uniform
+        rng.shuffle(result)
+        return result
 
     def merge_statistics(self):
         """
@@ -442,8 +551,7 @@ class ShardedMixtureDataset(IterableDataset):
 
             # Yield shuffled timesteps from current shard
             assert self.curr_shard is not None
-            indices_in_shard = np.arange(len(self.curr_shard))
-            rng.shuffle(indices_in_shard)
+            indices_in_shard = self._sample_shard_indices(rng, self.curr_shard)
             for index in indices_in_shard:
                 yield self.curr_shard[index]
 

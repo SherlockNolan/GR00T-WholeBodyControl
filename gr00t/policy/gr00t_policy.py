@@ -426,10 +426,23 @@ class Gr00tPolicy(BasePolicy):
             if action_horizon <= 0:
                 raise ValueError("Spatial v2 action_chunk_horizon must be positive")
             residual = residual_previous_key in configured_previous_keys
-            conditioned_horizon = 40 if residual else action_horizon
-            if residual and action_horizon != 60:
+            model_config = getattr(
+                getattr(self.model, "action_head", None),
+                "config",
+                getattr(self.model, "config", None),
+            )
+            absolute_previous40 = bool(
+                getattr(
+                    model_config,
+                    "g1_spatial_absolute_previous40",
+                    False,
+                )
+            )
+            previous40 = residual or absolute_previous40
+            conditioned_horizon = 40 if previous40 else action_horizon
+            if previous40 and action_horizon != 60:
                 raise ValueError(
-                    "Residual previous40 policy input is valid only for action_horizon=60"
+                    "Previous40 policy input is valid only for action_horizon=60"
                 )
             conditioned_key = residual_previous_key if residual else previous_key
             mask_key = (

@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
+import os
 from pathlib import Path
 
 import numpy as np
@@ -154,6 +156,14 @@ class ShardedSingleStepDataset(ShardedDataset):
         self.episode_sampling_rate = episode_sampling_rate
         self.seed = seed
         self.allow_padding = allow_padding
+        self.adaptive_importance_sampling = os.environ.get(
+            "G1_SPATIAL_ADAPTIVE_IMPORTANCE_SAMPLING", "0"
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        self.importance_progress_bins = int(
+            os.environ.get("G1_SPATIAL_IMPORTANCE_PROGRESS_BINS", "20")
+        )
+        if self.adaptive_importance_sampling and self.importance_progress_bins < 2:
+            raise ValueError("G1 spatial importance sampling needs at least two progress bins")
         self.processor = None
         self.rng = np.random.default_rng(seed)
         action_delta_indices = modality_configs["action"].delta_indices
@@ -200,6 +210,48 @@ class ShardedSingleStepDataset(ShardedDataset):
         # Create balanced shards from episode timesteps
         self.shard_dataset()
 
+    @staticmethod
+    def _importance_task_code(task_text: str) -> int:
+        """Return a stable, compact task code that stays exact in float32 logs."""
+
+        digest = hashlib.blake2s(task_text.encode("utf-8"), digest_size=2).digest()
+        return int.from_bytes(digest, byteorder="big", signed=False)
+
+    def _importance_group(self, task_text: str, step_index: int, length: int) -> int:
+        denominator = max(1, int(length) - 1)
+        progress = min(1.0, max(0.0, float(step_index) / float(denominator)))
+        progress_bin = min(
+            self.importance_progress_bins - 1,
+            int(progress * self.importance_progress_bins),
+        )
+        return self._importance_task_code(task_text) * self.importance_progress_bins + progress_bin
+
+    def get_importance_group_catalog(self) -> dict[int, dict[str, object]]:
+        """Describe task/progress groups without adding task semantics to the model."""
+
+        if not self.adaptive_importance_sampling:
+            return {}
+        catalog: dict[int, dict[str, object]] = {}
+        for task_text in sorted(set(self.episode_loader.tasks_map.values())):
+            task_code = self._importance_task_code(str(task_text))
+            for progress_bin in range(self.importance_progress_bins):
+                group_id = task_code * self.importance_progress_bins + progress_bin
+                entry = {
+                    "task": str(task_text),
+                    "task_code": task_code,
+                    "progress_bin": progress_bin,
+                    "progress_start": progress_bin / self.importance_progress_bins,
+                    "progress_stop": (progress_bin + 1) / self.importance_progress_bins,
+                }
+                previous = catalog.get(group_id)
+                if previous is not None and previous != entry:
+                    raise ValueError(
+                        "Importance task-code collision; increase the digest width: "
+                        f"{previous} vs {entry}"
+                    )
+                catalog[group_id] = entry
+        return catalog
+
     def _focused_pair_step_indices(
         self, episode_index: int, effective_length: int
     ) -> np.ndarray:
@@ -212,7 +264,10 @@ class ShardedSingleStepDataset(ShardedDataset):
             or effective_length <= 0
         ):
             return np.empty((0,), dtype=np.int64)
-        episode = self.episode_loader[episode_index]
+        # Index construction needs only parquet action columns.  Calling the
+        # full episode loader here also decodes every video frame, turning a
+        # one-time metadata pass into minutes of unnecessary MP4 I/O.
+        episode = self.episode_loader._load_parquet_data(episode_index)
         column = f"action.{self.paired_focus_action_key}"
         if column not in episode.columns:
             raise KeyError(
@@ -280,7 +335,9 @@ class ShardedSingleStepDataset(ShardedDataset):
         indices = np.arange(0, effective_length, dtype=np.int64)
         if self.paired_step_offset is None or self.paired_validity_key is None:
             return indices
-        episode = self.episode_loader[episode_index]
+        # Pair validity is parquet metadata; never decode video while building
+        # the sharded timestep index.
+        episode = self.episode_loader._load_parquet_data(episode_index)
         column = str(self.paired_validity_key)
         if column not in episode.columns:
             raise KeyError(
@@ -415,8 +472,25 @@ class ShardedSingleStepDataset(ShardedDataset):
         )
         # Apply processor to convert to model inputs
         messages = [{"type": MessageType.EPISODE_STEP.value, "content": vla_step_data}]
+        importance_group = None
+        if self.adaptive_importance_sampling:
+            effective_length = max(
+                1,
+                len(episode_data)
+                - self.action_horizon
+                + 1
+                - int(self.paired_step_offset or 0),
+            )
+            importance_group = self._importance_group(
+                str(vla_step_data.text), int(step_index), effective_length
+            )
         if self.paired_step_offset is None:
-            return self.processor(messages)
+            current = self.processor(messages)
+            if importance_group is not None:
+                current["g1_spatial_importance_group_id"] = np.asarray(
+                    importance_group, dtype=np.int64
+                )
+            return current
 
         paired_vla_step_data = extract_step_data(
             episode_data,
@@ -434,6 +508,14 @@ class ShardedSingleStepDataset(ShardedDataset):
                 f"Processor {type(self.processor).__name__} does not support paired-step data"
             )
         current, following = process_pair(messages, paired_messages)
+        if importance_group is not None:
+            # Sampling operates on the adjacent-query pair as one unit.  Give
+            # both rows the current pair's group so the feedback score can be
+            # averaged without moving the pair across a progress boundary.
+            for item in (current, following):
+                item["g1_spatial_importance_group_id"] = np.asarray(
+                    importance_group, dtype=np.int64
+                )
         return {
             "g1_spatial_consistency_pair": (current, following),
         }
