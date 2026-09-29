@@ -11,11 +11,16 @@ import numpy as np
 ROOT=Path(__file__).resolve().parents[3];sys.path.insert(0,str(ROOT))
 from gr00t.data.query_adaptive import atomic_json, query_id
 from gr00t.data.rolling_previous import commit_episode
-from gr00t.data.demand_previous import publish_demand, requested_jobs, LateFeedback
+from gr00t.data.demand_previous import publish_demand, requested_jobs, LateFeedback, feedback_target_fraction
 
 class Tests(unittest.TestCase):
     def test_requests_only_upcoming_and_expired_slots_ignored(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,G1_SPATIAL_FEEDBACK_REQUESTS=tmp):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{
+            'G1_SPATIAL_FEEDBACK_REQUESTS':tmp,
+            'G1_SPATIAL_FEEDBACK_FRACTION':'.10',
+            'G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_STEPS':'0',
+            'G1_SPATIAL_FEEDBACK_PREFETCH_MARGIN':'0',
+        }):
             source=SimpleNamespace(get_shard_length=lambda i:[100,10,10][i],query_fingerprint='fp',sharded_episodes=[[(i,list(range(10))) for i in range(10)],[(10,list(range(10)))],[(11,list(range(10)))]])
             mix=SimpleNamespace(seed=42,epoch=0,rank=0,worker_id=0,curr_shard_index=-1,importance_uniform_fraction=.3,datasets=[source],worker_shard_sampling_schedule=[(0,0),(0,1),(0,2)])
             publish_demand(mix)
@@ -36,9 +41,56 @@ class Tests(unittest.TestCase):
             advanced=json.loads(next(Path(tmp).glob('*.json')).read_text())
             self.assertEqual(set(r['episode'] for r in advanced['requests']),set(episodes)|{11})
 
+    def test_demand_tracks_training_ramp_with_bounded_prefetch(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{
+            'G1_SPATIAL_FEEDBACK_REQUESTS':tmp,
+            'G1_SPATIAL_IMPORTANCE_STATE_PATH':str(Path(tmp)/'importance.json'),
+            'G1_SPATIAL_FEEDBACK_FRACTION':'.18',
+            'G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_STEPS':'5000',
+            'G1_SPATIAL_FEEDBACK_LOOKAHEAD_STEPS':'500',
+            'G1_SPATIAL_FEEDBACK_PREFETCH_MARGIN':'.10',
+        }):
+            source=SimpleNamespace(get_shard_length=lambda _:100,query_fingerprint='fp',
+                                   sharded_episodes=[[(i,list(range(10))) for i in range(10)]])
+            mix=SimpleNamespace(seed=42,epoch=0,rank=0,worker_id=0,curr_shard_index=-1,
+                                importance_uniform_fraction=.3,datasets=[source],
+                                worker_shard_sampling_schedule=[(0,0)])
+            publish_demand(mix)
+            path=next(Path(tmp).glob('rank*.json'))
+            early=json.loads(path.read_text())
+            self.assertAlmostEqual(early['target_fraction'],0)
+            self.assertAlmostEqual(early['prefetch_fraction'],.118)
+            self.assertLess(len(early['requests']),10)
+            atomic_json(Path(tmp)/'importance.json',{'global_step':5000})
+            publish_demand(mix)
+            mature=json.loads(path.read_text())
+            self.assertAlmostEqual(mature['target_fraction'],.18)
+            self.assertAlmostEqual(mature['prefetch_fraction'],.28)
+            self.assertGreater(len(mature['requests']),len(early['requests']))
+            self.assertAlmostEqual(feedback_target_fraction(2500),.09)
+
+    def test_large_catalog_only_requests_the_upcoming_window(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{
+            'G1_SPATIAL_FEEDBACK_REQUESTS':tmp,
+            'G1_SPATIAL_FEEDBACK_FRACTION':'.18',
+            'G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_STEPS':'0',
+        }):
+            source=SimpleNamespace(query_fingerprint='fp',
+                sharded_episodes=[[(i*10+j,list(range(10))) for j in range(10)]
+                                  for i in range(3000)],
+                get_shard_length=lambda _:100)
+            mix=SimpleNamespace(seed=42,epoch=0,rank=0,worker_id=0,
+                curr_shard_index=-1,importance_uniform_fraction=.3,
+                datasets=[source],worker_shard_sampling_schedule=[(0,i) for i in range(3000)])
+            publish_demand(mix)
+            requests=json.loads(next(Path(tmp).glob('rank*.json')).read_text())['requests']
+            self.assertLess(len(requests),20)
+            self.assertTrue(all(item['episode']<20 for item in requests))
+            self.assertEqual(len(mix._feedback_query_plans),2)
+
     def test_late_commits_pairs_normalization_and_age_fallback(self):
         import torch
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,G1_SPATIAL_PREDICTED_PREVIOUS_CACHE=tmp,G1_SPATIAL_FEEDBACK_FRACTION='1'):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,G1_SPATIAL_PREDICTED_PREVIOUS_CACHE=tmp,G1_SPATIAL_FEEDBACK_FRACTION='1',G1_SPATIAL_FEEDBACK_MAX_AGE='3000'):
             fp='fp';identity=query_id(fp,-1,-1)
             source=SimpleNamespace(query_fingerprint=fp,episode_loader=SimpleNamespace(episode_lengths=[3]))
             manifest={'schema':'g1_predicted_previous_v2','datasets':{fp:{'episodes':[],'entries':{},'total_episodes':1}},'denoising_steps':4,'feedback_policy':{'latest_checkpoint_step':48000}}
@@ -57,6 +109,14 @@ class Tests(unittest.TestCase):
             manifest['feedback_policy']['latest_checkpoint_step']=51000
             atomic_json(Path(tmp)/'manifest.json',manifest)
             b=batch();feedback.apply(b,51026);self.assertEqual(b['g1_spatial_predicted_previous'].sum(),0)
+            # One checkpoint of grace avoids dropping the whole branch while
+            # requested prefixes from the new checkpoint are being generated.
+            with patch.dict(os.environ,G1_SPATIAL_FEEDBACK_MAX_AGE='6500'):
+                graceful=LateFeedback(SimpleNamespace(datasets=[source]))
+                b=batch();graceful.apply(b,51026)
+                self.assertEqual(b['g1_spatial_predicted_previous'].sum(),2)
+                b=batch();graceful.apply(b,55026)
+                self.assertEqual(b['g1_spatial_predicted_previous'].sum(),0)
             # A newly committed version becomes visible after shard preprocessing.
             raw[:]=9
             commit_episode(tmp,manifest,{'step':51000},'latest',fp,0,raw,mask,available)

@@ -26,9 +26,54 @@ Caches store physical FP32 actions, availability, validity masks and dataset ide
 
 Both members of a training pair select the same cached/teacher branch. Predictions are constant tensors, so gradients do not propagate through generation. Cached predictions are not subjected to additional synthetic noise/dropout. The teacher branch retains its clean/noise/dropout mix.
 
-The maximum predicted-previous branch probability is 0.35, ramped from 0 over 5,000 optimizer steps using the importance-state step. Its actual fraction also depends on cache coverage, which is logged alongside the observed predicted/noisy/dropout fractions. Missing uncommitted episodes use teacher previous; a committed but missing, malformed or mismatched episode raises an error.
+The maximum predicted-previous branch probability is 0.18, ramped from 0 over 5,000 optimizer steps using the importance-state step. Its actual fraction also depends on cache coverage, which is logged alongside the observed predicted/noisy/dropout fractions. Missing uncommitted episodes use teacher previous; a committed but missing, malformed or mismatched episode raises an error.
 
 The generator optionally watches an output directory for completed newer checkpoints. It checks trainer state, indexed weight files and processor presence before refreshing. It is an independent inference workload: it consumes compute/storage, and throughput alongside training has not been benchmarked. Resource admission must follow the server guard and existing GPU ownership rules.
+
+## Training-demand mode for larger datasets
+
+Full-episode coverage is not required when the training set grows. Opt into
+demand mode by setting `G1_SPATIAL_FEEDBACK_REQUESTS` to a run-specific shared
+directory in the training process and passing the same directory as
+`--requests-path` to the rolling generator. Data-loader workers publish their
+*actual frozen upcoming query draws* (current and next shards). The generator
+prioritizes requested episode prefixes by deadline and sampled-query mass;
+it does not walk the full dataset. The two adjacent queries of a pair use one
+cache/teacher decision.
+
+```bash
+export G1_SPATIAL_FEEDBACK_REQUESTS="$RUN_DIR/feedback_requests"
+export G1_SPATIAL_FEEDBACK_FRACTION=0.18
+export G1_SPATIAL_FEEDBACK_PREFETCH_MARGIN=0.10
+export G1_SPATIAL_FEEDBACK_LOOKAHEAD_STEPS=500
+export G1_SPATIAL_FEEDBACK_MAX_AGE=6500
+# Then launch finetune_g1_spatial_receding_v2_temporal3_absolute_previous40_query_feedback.sh.
+
+python examples/G1Spatial/build_predicted_previous_cache.py \
+  --rolling --bootstrap-step-zero --requests-path "$G1_SPATIAL_FEEDBACK_REQUESTS" \
+  --model-path "$BOOTSTRAP_CHECKPOINT" --watch-checkpoints "$TRAIN_OUTPUT" \
+  --dataset-path "$DATASET_A" --dataset-path "$DATASET_B" \
+  --output "$FEEDBACK_CACHE" --batch-size 64 --refresh-episodes 64
+```
+
+Supply *all* training datasets as `--dataset-path`. Start the generator before
+training and wait for its manifest, which may initially contain no episodes;
+the trainer can fall back to teacher previous until requested prefixes arrive.
+When requests are enabled, the training entry disables shard-time cache
+injection and uses only trainer-side late binding. This is necessary because a
+partially generated episode is valid only through its committed query index.
+
+The actual predicted-previous target ramps from zero to 0.18 over 5,000
+optimizer steps. Workers prefetch the target 500 steps ahead plus a 0.10
+query-mass margin, capped at one, to absorb generation latency and per-batch
+sampling variation. Entries from the preceding checkpoint remain usable for
+at most 6,500 training steps while a new checkpoint's requested prefixes are
+generated; older entries fall back to teacher previous. These defaults are
+configurable. Track `metric/previous/cache_coverage`,
+`metric/previous/predicted_fraction`, and `metric/previous/cache_age_steps`:
+generation is keeping up only if predicted fraction follows its ramped target
+and cache age stays within the configured limit. Raw generator query/s need
+not equal training query exposures/s, because cached queries are reused.
 
 ## Previous noise
 

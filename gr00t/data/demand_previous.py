@@ -6,6 +6,17 @@ import numpy as np
 from .query_adaptive import atomic_json, query_id, PredictedPreviousCache
 
 
+def feedback_target_fraction(step):
+    """The late-bound branch uses the same optimizer-step ramp as full-cache mode."""
+    maximum = float(os.environ.get("G1_SPATIAL_FEEDBACK_FRACTION", ".18"))
+    ramp = int(os.environ.get("G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_STEPS", "5000"))
+    start = int(os.environ.get("G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_START_STEP", "0"))
+    if not 0 <= maximum <= 1 or ramp < 0:
+        raise ValueError("Invalid predicted-previous target fraction or ramp")
+    progress = max(0, int(step) - start)
+    return maximum * (min(1.0, progress / ramp) if ramp else 1.0)
+
+
 def planned_indices(mixture, position):
     """Freeze the actual next query draws, keeping the existing probability law."""
     dataset_index, shard_index = mixture.worker_shard_sampling_schedule[position]
@@ -31,9 +42,21 @@ def publish_demand(mixture):
     directory = os.environ.get("G1_SPATIAL_FEEDBACK_REQUESTS")
     if not directory:
         return
-    fraction = float(os.environ.get("G1_SPATIAL_FEEDBACK_FRACTION", ".10"))
-    if not 0 <= fraction <= .35:
-        raise ValueError("Feedback fraction must be in [0, .35]")
+    state_path = os.environ.get("G1_SPATIAL_IMPORTANCE_STATE_PATH")
+    try:
+        import json
+        step = int(json.loads(Path(state_path).read_text())["global_step"]) if state_path else 0
+    except FileNotFoundError:
+        step = 0
+    # Reserve some additional query mass for per-batch sampling variance and
+    # the time needed to generate a causal prefix before its deadline.  This
+    # is still bounded by the actual upcoming shard draws, never by the size
+    # of the complete training dataset.
+    lookahead = int(os.environ.get("G1_SPATIAL_FEEDBACK_LOOKAHEAD_STEPS", "500"))
+    margin = float(os.environ.get("G1_SPATIAL_FEEDBACK_PREFETCH_MARGIN", ".10"))
+    if lookahead < 0 or not 0 <= margin <= 1:
+        raise ValueError("Invalid feedback lookahead or prefetch margin")
+    fraction = min(1.0, feedback_target_fraction(step + lookahead) + margin)
     now = time.time()
     # Request selection is separate from the frozen query draw.
     requests = []
@@ -70,7 +93,9 @@ def publish_demand(mixture):
             if covered >= fraction*mass.sum():
                 break
     atomic_json(Path(directory)/f"rank{mixture.rank}_worker{mixture.worker_id}.json",
-                dict(created_at=now, expires_at=now+900, requests=requests))
+                dict(created_at=now, expires_at=now+900, optimizer_step=step,
+                     target_fraction=feedback_target_fraction(step),
+                     prefetch_fraction=fraction, requests=requests))
 
 
 def requested_jobs(directory, jobs, manifest, checkpoint_step, now=None, details=False):
@@ -113,10 +138,10 @@ class LateFeedback:
             self.readers[identity] = PredictedPreviousCache(
                 os.environ["G1_SPATIAL_PREDICTED_PREVIOUS_CACHE"], fp)
             self.lengths[identity] = source.episode_loader.episode_lengths
-        self.fraction = float(os.environ.get("G1_SPATIAL_FEEDBACK_FRACTION", ".10"))
-        if not 0 <= self.fraction <= 1:
-            raise ValueError("Invalid feedback fraction")
-        self.max_age = int(os.environ.get("G1_SPATIAL_FEEDBACK_MAX_AGE", "3000"))
+        feedback_target_fraction(0)
+        self.max_age = int(os.environ.get("G1_SPATIAL_FEEDBACK_MAX_AGE", "6500"))
+        if self.max_age < 0:
+            raise ValueError("Invalid feedback maximum age")
         self.last_refresh = -100
         self.rng = np.random.default_rng(9142+int(os.environ.get("RANK", "0")))
 
@@ -138,14 +163,14 @@ class LateFeedback:
             reader = self.readers[int(ids[i])]
             ep = int(episodes[i])
             version = reader.episode_steps.get(ep, -1)
-            if (ep in reader.available_episodes and version == reader.latest_step and 0 <= step-version <= self.max_age
+            if (ep in reader.available_episodes and version <= reader.latest_step and 0 <= step-version <= self.max_age
                     and all(1 <= int(queries[j]) <= reader.episode_limits.get(ep,10**12) for j in (i,i+n))):
                 eligible[i] = eligible[i+n] = 1
                 candidates.append(i)
         flag = torch.zeros_like(batch["g1_spatial_predicted_previous"])
         ages = torch.zeros_like(flag)
         batch["g1_spatial_predicted_previous_eligible"] = torch.as_tensor(eligible, device=flag.device).reshape_as(flag)
-        desired = n*self.fraction
+        desired = n*feedback_target_fraction(step)
         count = min(len(candidates), int(desired)+int(self.rng.random() < desired-int(desired)))
         selected = self.rng.choice(candidates, count, replace=False) if count else []
         for i in selected:

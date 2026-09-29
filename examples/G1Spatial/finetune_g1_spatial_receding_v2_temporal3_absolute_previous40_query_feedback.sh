@@ -4,8 +4,16 @@ set -euo pipefail
 : "${G1_SPATIAL_IMPORTANCE_STATE_PATH:?use a new run-specific query importance state path}"
 export G1_SPATIAL_IMPORTANCE_GRANULARITY=query
 export G1_SPATIAL_IMPORTANCE_SCHEDULE_SHARDS="${G1_SPATIAL_IMPORTANCE_SCHEDULE_SHARDS:-128}"
-export G1_SPATIAL_PREDICTED_PREVIOUS_PROBABILITY="${G1_SPATIAL_PREDICTED_PREVIOUS_PROBABILITY:-0.35}"
+export G1_SPATIAL_PREDICTED_PREVIOUS_PROBABILITY="${G1_SPATIAL_PREDICTED_PREVIOUS_PROBABILITY:-0.18}"
 export G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_STEPS="${G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_STEPS:-5000}"
+if [[ -n "${G1_SPATIAL_FEEDBACK_REQUESTS:-}" ]]; then
+    # Partially generated episode prefixes are only safe with trainer-side
+    # late binding. Shard-time injection cannot check the requested prefix or
+    # checkpoint age, so never run both paths in the same training process.
+    export G1_SPATIAL_PREDICTED_PREVIOUS_PROBABILITY=0
+    export G1_SPATIAL_FEEDBACK_FRACTION="${G1_SPATIAL_FEEDBACK_FRACTION:-0.18}"
+    export G1_SPATIAL_FEEDBACK_MAX_AGE="${G1_SPATIAL_FEEDBACK_MAX_AGE:-6500}"
+fi
 # 1.5x teacher-previous noise; generated previous is a separate, unperturbed branch.
 export G1_SPATIAL_PREVIOUS_POSITION_NOISE_STD_M="${G1_SPATIAL_PREVIOUS_POSITION_NOISE_STD_M:-0.03}"
 export G1_SPATIAL_PREVIOUS_POSITION_NOISE_CLIP_M="${G1_SPATIAL_PREVIOUS_POSITION_NOISE_CLIP_M:-0.09}"
@@ -17,6 +25,6 @@ export G1_SPATIAL_PREVIOUS_HAND_JOINT_NOISE_STD_RAD="${G1_SPATIAL_PREVIOUS_HAND_
 export G1_SPATIAL_PREVIOUS_HAND_JOINT_NOISE_CLIP_RAD="${G1_SPATIAL_PREVIOUS_HAND_JOINT_NOISE_CLIP_RAD:-0.15}"
 echo "[g1-query-feedback] granularity=query cache=$G1_SPATIAL_PREDICTED_PREVIOUS_CACHE probability=$G1_SPATIAL_PREDICTED_PREVIOUS_PROBABILITY ramp=$G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_STEPS"
 if [[ -n "${G1_SPATIAL_FEEDBACK_REQUESTS:-}" ]]; then
-    echo "[g1-demand-feedback] late_injection=true target_fraction=${G1_SPATIAL_FEEDBACK_FRACTION:-0.10} max_age_steps=${G1_SPATIAL_FEEDBACK_MAX_AGE:-3000} requests=$G1_SPATIAL_FEEDBACK_REQUESTS"
+    echo "[g1-demand-feedback] late_injection=true target_fraction=$G1_SPATIAL_FEEDBACK_FRACTION ramp_steps=$G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_STEPS prefetch_margin=${G1_SPATIAL_FEEDBACK_PREFETCH_MARGIN:-0.10} max_age_steps=$G1_SPATIAL_FEEDBACK_MAX_AGE requests=$G1_SPATIAL_FEEDBACK_REQUESTS"
 fi
 exec bash "$(dirname "${BASH_SOURCE[0]}")/finetune_g1_spatial_receding_v2_temporal3_absolute_previous40_adaptive.sh" "$@"
