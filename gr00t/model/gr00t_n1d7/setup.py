@@ -78,6 +78,23 @@ class Gr00tN1d7Pipeline(ModelPipeline):
 
     def _create_model(self):
         """Setup model with proper vocabulary expansion."""
+        # Optional shared-host admission: serialize checkpoint materialization.
+        # Release before any distributed collective so other ranks can enter.
+        initialization_lock = None
+        lock_path = os.environ.get("GROOT_MODEL_INITIALIZATION_LOCK")
+        if lock_path:
+            import fcntl
+            import subprocess
+            import time
+            initialization_lock = open(lock_path, "a")
+            fcntl.flock(initialization_lock.fileno(), fcntl.LOCK_EX)
+            healthy = 0
+            while healthy < 3:
+                row = subprocess.check_output(["vmstat", "1", "2"], text=True).splitlines()[-1].split()
+                ok = 100-int(row[14]) < 60 and int(row[0]) < os.cpu_count() and int(row[1]) < 8 and os.getloadavg()[0] < os.cpu_count()
+                healthy = healthy+1 if ok else 0
+                if not ok:
+                    time.sleep(5)
         skip_weight_loading = getattr(self.config.training, "skip_weight_loading", False)
         if self.config.training.start_from_checkpoint is not None and not skip_weight_loading:
             allow_g1_spatial_mismatch = bool(
@@ -284,6 +301,8 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 raise RuntimeError("GR00T action-head-only comparison selected no trainable parameters")
             logging.info("GR00T action-head-only audit passed with %d tensors", len(trainable))
 
+        if initialization_lock is not None:
+            initialization_lock.close()
         logging.debug(f"Model Config: {model.config}")
         with run_or_wait_on_rank0(label="final_model_config.json write") as is_rank0:
             if is_rank0:

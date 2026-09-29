@@ -19,6 +19,6 @@ export G1_SPATIAL_IMPORTANCE_MAX_WEIGHT="${G1_SPATIAL_IMPORTANCE_MAX_WEIGHT:-4.0
 # follows measured model quality.
 export G1_SPATIAL_GRASP_PAIR_REPEAT=1
 
-echo "[g1-spatial-adaptive] groups=task_x_progress20 uniform=0.30 weight=[0.5,4.0] update=500"
+echo "[g1-spatial-adaptive] granularity=${G1_SPATIAL_IMPORTANCE_GRANULARITY:-progress} uniform=$G1_SPATIAL_IMPORTANCE_UNIFORM_FRACTION weight=[$G1_SPATIAL_IMPORTANCE_MIN_WEIGHT,$G1_SPATIAL_IMPORTANCE_MAX_WEIGHT] update=$G1_SPATIAL_IMPORTANCE_UPDATE_STEPS"
 
 exec bash "$(dirname "${BASH_SOURCE[0]}")/finetune_g1_spatial_receding_v2_temporal3_absolute_previous40.sh" "$@"

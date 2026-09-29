@@ -1,0 +1,70 @@
+"""Upcoming-only admission, paired late binding and checkpoint freshness."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import numpy as np
+ROOT=Path(__file__).resolve().parents[3];sys.path.insert(0,str(ROOT))
+from gr00t.data.query_adaptive import atomic_json, query_id
+from gr00t.data.rolling_previous import commit_episode
+from gr00t.data.demand_previous import publish_demand, requested_jobs, LateFeedback
+
+class Tests(unittest.TestCase):
+    def test_requests_only_upcoming_and_expired_slots_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,G1_SPATIAL_FEEDBACK_REQUESTS=tmp):
+            source=SimpleNamespace(get_shard_length=lambda i:[100,10,10][i],query_fingerprint='fp',sharded_episodes=[[(i,list(range(10))) for i in range(10)],[(10,list(range(10)))],[(11,list(range(10)))]])
+            mix=SimpleNamespace(seed=42,epoch=0,rank=0,worker_id=0,curr_shard_index=-1,importance_uniform_fraction=.3,datasets=[source],worker_shard_sampling_schedule=[(0,0),(0,1),(0,2)])
+            publish_demand(mix)
+            slot=json.loads(next(Path(tmp).glob('*.json')).read_text())
+            episodes=[r['episode'] for r in slot['requests']]
+            self.assertEqual(len(episodes),2);self.assertIn(10,episodes);self.assertNotIn(11,episodes)
+            manifest={'datasets':{'fp':{'entries':{}}}}
+            jobs={'fp':(None,12)}
+            pending=requested_jobs(tmp,jobs,manifest,48000,slot['created_at'])
+            self.assertEqual(set(pending),{('fp',e) for e in episodes})
+            self.assertEqual(requested_jobs(tmp,jobs,manifest,48000,slot['expires_at']+1),[])
+            manifest['datasets']['fp']['entries'][str(episodes[0])]={'checkpoint_step':48000}
+            self.assertEqual(len(requested_jobs(tmp,jobs,manifest,48000,slot['created_at'])),1)
+            # Prefetching the next shard must retain the current shard's
+            # selected episodes, with stable selection in the overlapping window.
+            mix.curr_shard_index=0
+            publish_demand(mix)
+            advanced=json.loads(next(Path(tmp).glob('*.json')).read_text())
+            self.assertEqual(set(r['episode'] for r in advanced['requests']),set(episodes)|{11})
+
+    def test_late_commits_pairs_normalization_and_age_fallback(self):
+        import torch
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,G1_SPATIAL_PREDICTED_PREVIOUS_CACHE=tmp,G1_SPATIAL_FEEDBACK_FRACTION='1'):
+            fp='fp';identity=query_id(fp,-1,-1)
+            source=SimpleNamespace(query_fingerprint=fp,episode_loader=SimpleNamespace(episode_lengths=[3]))
+            manifest={'schema':'g1_predicted_previous_v2','datasets':{fp:{'episodes':[],'entries':{},'total_episodes':1}},'denoising_steps':4,'feedback_policy':{'latest_checkpoint_step':48000}}
+            raw=np.ones((3,40,62),np.float32)*7
+            mask=np.ones((3,40),np.float32);available=np.ones((3,1),np.float32)
+            commit_episode(tmp,manifest,{'step':48000},'new',fp,0,raw,mask,available)
+            feedback=LateFeedback(SimpleNamespace(datasets=[source]))
+            def batch():
+                return {'g1_spatial_consistency_pair_count':torch.tensor(1),'g1_spatial_feedback_dataset_id':torch.tensor([identity,identity]),'g1_spatial_feedback_episode_index':torch.tensor([0,0]),'g1_spatial_feedback_query_index':torch.tensor([1,2]),'g1_spatial_previous_chunk_aligned_action':torch.zeros(2,40,128),'g1_spatial_previous_chunk_valid_mask':torch.zeros(2,40),'g1_spatial_previous_chunk_available':torch.zeros(2,1),'g1_spatial_action_offset':torch.ones(2,128)*3,'g1_spatial_action_scale':torch.ones(2,128)*2,'g1_spatial_predicted_previous':torch.zeros(2),'g1_spatial_predicted_previous_eligible':torch.zeros(2)}
+            b=batch();feedback.apply(b,49000)
+            self.assertEqual(b['g1_spatial_predicted_previous'].tolist(),[1,1])
+            torch.testing.assert_close(b['g1_spatial_previous_chunk_aligned_action'][:,:,:62],torch.ones(2,40,62)*2)
+            self.assertEqual(b['g1_spatial_previous_chunk_aligned_action'][:,:,62:].count_nonzero(),0)
+            self.assertEqual(b['g1_spatial_feedback_age_steps'].tolist(),[1000,1000])
+            b=batch();feedback.apply(b,51001);self.assertEqual(b['g1_spatial_predicted_previous'].sum(),0)
+            manifest['feedback_policy']['latest_checkpoint_step']=51000
+            atomic_json(Path(tmp)/'manifest.json',manifest)
+            b=batch();feedback.apply(b,51026);self.assertEqual(b['g1_spatial_predicted_previous'].sum(),0)
+            # A newly committed version becomes visible after shard preprocessing.
+            raw[:]=9
+            commit_episode(tmp,manifest,{'step':51000},'latest',fp,0,raw,mask,available)
+            b=batch();feedback.apply(b,51051)
+            self.assertEqual(b['g1_spatial_predicted_previous'].sum(),2)
+            self.assertEqual(b['g1_spatial_previous_chunk_aligned_action'][0,0,0],3)
+            available[1]=0;mask[1]=0
+            commit_episode(tmp,manifest,{'step':51000},'unavailable',fp,0,raw,mask,available)
+            b=batch();feedback.apply(b,51076);self.assertEqual(b['g1_spatial_predicted_previous'].sum(),0)
+
+if __name__=='__main__':unittest.main()

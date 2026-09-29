@@ -21,6 +21,10 @@ import math
 import os
 from pathlib import Path
 
+if os.environ.get("GROOT_RANK_STARTUP_STAGGER_SECONDS"):
+    import time
+    time.sleep(int(os.environ.get("LOCAL_RANK", "0")) * float(os.environ["GROOT_RANK_STARTUP_STAGGER_SECONDS"]))
+
 import tyro
 
 from gr00t.configs.base_config import get_default_config

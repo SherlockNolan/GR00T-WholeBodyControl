@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import logging
+import os
 import math
 from typing import Any, Tuple
 
@@ -26,6 +27,7 @@ from transformers.feature_extraction_utils import BatchFeature
 import tree
 
 from gr00t.configs.model.gr00t_n1d7 import Gr00tN1d7Config
+from gr00t.model.modules.g1_query_loss_priority import query_loss_priority
 from gr00t.model.modules.dit import AlternateVLDiT, DiT, SelfAttentionTransformer
 from gr00t.model.modules.embodiment_conditioned_mlp import (
     CategorySpecificMLP,
@@ -602,9 +604,15 @@ class Gr00tN1d7ActionHead(nn.Module):
                 )
             draw = torch.rand(previous.shape[0], device=previous.device)
             dropped_samples = draw < dropout_probability
+            predicted_samples = action_input.get("g1_spatial_predicted_previous", torch.zeros(previous.shape[0], device=previous.device)).reshape(-1) > .5
             noisy_samples = (draw >= dropout_probability) & (
                 draw < dropout_probability + noise_probability
             )
+            # Cached predictions already contain structured model errors. Preserve
+            # them as an explicit training branch; synthetic noise/dropout apply
+            # to teacher previous only.
+            noisy_samples = noisy_samples & ~predicted_samples
+            dropped_samples = dropped_samples & ~predicted_samples
             effective_keep = (~dropped_samples).to(previous.dtype).view(-1, 1)
             valid = valid * effective_keep
             available = available * effective_keep
@@ -1036,6 +1044,15 @@ class Gr00tN1d7ActionHead(nn.Module):
             residual_previous40
             or bool(getattr(self.config, "g1_spatial_absolute_previous40", False))
         ):
+            if "g1_spatial_predicted_previous_eligible" in action_input:
+                loss_metrics["metric/previous/cache_coverage"] = action_input.g1_spatial_predicted_previous_eligible.float().mean().detach()
+            if "g1_spatial_predicted_previous" in action_input:
+                loss_metrics["metric/previous/predicted_fraction"] = action_input.g1_spatial_predicted_previous.float().mean().detach()
+            if "g1_spatial_feedback_age_steps" in action_input:
+                used = action_input.g1_spatial_predicted_previous.float()
+                ages = action_input.g1_spatial_feedback_age_steps.float()
+                loss_metrics["metric/previous/cache_age_steps"] = (ages*used).sum().detach()/used.sum().clamp_min(1)
+                loss_metrics["metric/previous/cache_max_age_steps"] = ages.max().detach()
             loss_metrics["metric/previous/noisy_fraction"] = prepared_previous[
                 "noisy_samples"
             ].float().mean().detach()
@@ -1696,6 +1713,12 @@ class Gr00tN1d7ActionHead(nn.Module):
                 action_mask,
                 self.g1_spatial_action_groups,
             )
+            if os.environ.get("G1_SPATIAL_IMPORTANCE_GRANULARITY", "progress") == "query":
+                importance_quality_scores = query_loss_priority(
+                    action_estimate, action_input.g1_spatial_action_target,
+                    action_input.g1_spatial_action_offset, action_input.g1_spatial_action_scale,
+                    action_mask, t,
+                )
             if pair_count > 0:
                 if importance_quality_scores.shape[0] != 2 * pair_count:
                     raise ValueError("Importance feedback pair batch has an invalid length")

@@ -15,6 +15,7 @@
 
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
+import hashlib
 import os
 from pathlib import Path
 import time
@@ -25,6 +26,7 @@ import torch.distributed as dist
 from torch.utils.data import IterableDataset, get_worker_info
 
 from gr00t.data.interfaces import BaseProcessor, ShardedDataset
+from gr00t.data.query_adaptive import schedule_weights
 
 
 def _get_default_pg_tensor_device() -> torch.device:
@@ -254,6 +256,10 @@ class ShardedMixtureDataset(IterableDataset):
             if not 0.0 < self.importance_uniform_fraction <= 1.0:
                 raise ValueError("importance uniform fraction must be in (0,1]")
 
+        self.importance_granularity = os.environ.get("G1_SPATIAL_IMPORTANCE_GRANULARITY", "progress")
+        if self.adaptive_importance_sampling and self.importance_granularity == "query":
+            self.num_shards_per_epoch = min(self.num_shards_per_epoch, int(os.environ.get("G1_SPATIAL_IMPORTANCE_SCHEDULE_SHARDS", "128")))
+            if self.num_shards_per_epoch < 1: raise ValueError("Invalid importance schedule length")
         # Generate initial shard sampling schedule
         self.shard_sampling_schedule = self.generate_shard_sampling_schedule()
 
@@ -296,7 +302,7 @@ class ShardedMixtureDataset(IterableDataset):
         temporary = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
         temporary.write_text(
             json.dumps(
-                {"schema": "g1_spatial_task_progress_groups_v1", "groups": catalog},
+                {"schema": "g1_spatial_importance_catalog_v2", "granularity": self.importance_granularity, "groups": catalog},
                 ensure_ascii=False,
                 indent=2,
                 sort_keys=True,
@@ -340,6 +346,11 @@ class ShardedMixtureDataset(IterableDataset):
             result = np.arange(count)
             rng.shuffle(result)
             return result
+        if getattr(self, "importance_granularity", "progress") == "query":
+            group_ids = np.asarray([self._sample_importance_group_id(sample) for sample in shard], dtype=np.int64)
+            raw = np.asarray([self._query_schedule_weights.get(int(i),1.0) for i in group_ids])
+            effective = self.importance_uniform_fraction + (1-self.importance_uniform_fraction)*raw/self._query_weight_mean
+            return rng.choice(count, size=count, replace=True, p=effective/effective.sum())
         state_weights = self._importance_weights()
         group_ids = np.asarray(
             [self._sample_importance_group_id(sample) for sample in shard],
@@ -431,6 +442,23 @@ class ShardedMixtureDataset(IterableDataset):
         if self.training:
             rng = np.random.default_rng(self.seed + self.epoch)
 
+            if self.adaptive_importance_sampling and self.importance_granularity == "query":
+                shard_ids = [ds.get_query_shard_ids() for ds in self.datasets]
+                digest = hashlib.sha256("|".join(ds.query_fingerprint for ds in self.datasets).encode()).hexdigest()[:16]
+                weights = schedule_weights(self.importance_state_path, self.seed, self.epoch, digest)
+                self._query_schedule_weights = weights
+                mean = sum(float(base)*sum(weights.get(i,1.0) for ids in shards for i in ids)/sum(map(len,shards))
+                           for base,shards in zip(self.weights,shard_ids))/sum(self.weights)
+                self._query_weight_mean = mean
+                candidates=[]; probabilities=[]
+                for d,(base,shards) in enumerate(zip(self.weights,shard_ids)):
+                    total=sum(map(len,shards))
+                    for sh,ids in enumerate(shards):
+                        effective=sum(self.importance_uniform_fraction+(1-self.importance_uniform_fraction)*weights.get(i,1.0)/mean for i in ids)
+                        candidates.append((d,sh));probabilities.append(float(base)/total*effective/len(ids))
+                probabilities=np.asarray(probabilities);probabilities/=probabilities.sum()
+                choices=rng.choice(len(candidates),size=self.num_shards_per_epoch,p=probabilities)
+                return [candidates[i] for i in choices]
             # Compute average shard sizes for normalization
             average_shard_sizes = []
             for dataset in self.datasets:
@@ -510,6 +538,8 @@ class ShardedMixtureDataset(IterableDataset):
         for i, shard in enumerate(self.shard_sampling_schedule):
             if i % (self.world_size * num_workers) == self.rank * num_workers + worker_id:
                 filtered_schedule.append(shard)
+        if not filtered_schedule:
+            raise ValueError("Shard schedule is shorter than world_size * dataloader workers; increase G1_SPATIAL_IMPORTANCE_SCHEDULE_SHARDS")
         return filtered_schedule
 
     def __iter__(self):
@@ -546,12 +576,16 @@ class ShardedMixtureDataset(IterableDataset):
                 f"Rank {self.rank}, Worker {self.worker_id}: Wait for shard {shard_index} in dataset {dataset_index} in {wait_end - wait_start:.2f} seconds"
             )
 
-            # Start caching next shard immediately
-            self.cache_next_shard()
-
-            # Yield shuffled timesteps from current shard
             assert self.curr_shard is not None
-            indices_in_shard = self._sample_shard_indices(rng, self.curr_shard)
+            if os.environ.get("G1_SPATIAL_FEEDBACK_REQUESTS"):
+                from gr00t.data.demand_previous import planned_indices
+                indices_in_shard = planned_indices(self, self.curr_shard_index)
+                if len(indices_in_shard) != len(self.curr_shard):
+                    raise ValueError("Upcoming query plan disagrees with processed shard")
+                self.cache_next_shard()
+            else:
+                self.cache_next_shard()
+                indices_in_shard = self._sample_shard_indices(rng, self.curr_shard)
             for index in indices_in_shard:
                 yield self.curr_shard[index]
 
@@ -577,6 +611,8 @@ class ShardedMixtureDataset(IterableDataset):
         next_dataset_idx, next_shard_idx = self.worker_shard_sampling_schedule[
             self.curr_shard_index + 1
         ]
+        from gr00t.data.demand_previous import publish_demand
+        publish_demand(self)
         # Submit background loading job
         self._cache_job = self._executor.submit(
             self.datasets[next_dataset_idx].get_shard, next_shard_idx

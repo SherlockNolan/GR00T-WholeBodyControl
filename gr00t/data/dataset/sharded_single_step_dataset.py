@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from gr00t.data.types import EmbodimentTag, MessageType, ModalityConfig, VLAStep
 from gr00t.data.utils import as_float32_array
 
 from .lerobot_episode_loader import LeRobotEpisodeLoader
+from gr00t.data.query_adaptive import dataset_fingerprint, query_id, PredictedPreviousCache
 
 
 def extract_step_data(
@@ -159,6 +161,18 @@ class ShardedSingleStepDataset(ShardedDataset):
         self.adaptive_importance_sampling = os.environ.get(
             "G1_SPATIAL_ADAPTIVE_IMPORTANCE_SAMPLING", "0"
         ).strip().lower() in {"1", "true", "yes", "on"}
+        self.importance_granularity = os.environ.get("G1_SPATIAL_IMPORTANCE_GRANULARITY", "progress")
+        if self.importance_granularity not in {"progress", "query"}:
+            raise ValueError("Unknown importance granularity")
+        self.query_fingerprint = dataset_fingerprint(dataset_path) if self.importance_granularity == "query" else None
+        self.predicted_previous_probability = float(os.environ.get("G1_SPATIAL_PREDICTED_PREVIOUS_PROBABILITY", "0"))
+        if not 0 <= self.predicted_previous_probability <= 1:
+            raise ValueError("Invalid predicted previous probability")
+        cache_root = os.environ.get("G1_SPATIAL_PREDICTED_PREVIOUS_CACHE", "")
+        self.predicted_previous_cache = None
+        if self.predicted_previous_probability:
+            if not cache_root: raise ValueError("Predicted previous requires a committed cache")
+            self.predicted_previous_cache = PredictedPreviousCache(cache_root, dataset_fingerprint(dataset_path))
         self.importance_progress_bins = int(
             os.environ.get("G1_SPATIAL_IMPORTANCE_PROGRESS_BINS", "20")
         )
@@ -226,11 +240,19 @@ class ShardedSingleStepDataset(ShardedDataset):
         )
         return self._importance_task_code(task_text) * self.importance_progress_bins + progress_bin
 
+    def get_query_shard_ids(self):
+        return [[query_id(self.query_fingerprint, ep, step) for ep, steps in shard for step in steps]
+                for shard in self.sharded_episodes]
+
     def get_importance_group_catalog(self) -> dict[int, dict[str, object]]:
         """Describe task/progress groups without adding task semantics to the model."""
 
         if not self.adaptive_importance_sampling:
             return {}
+        if getattr(self, "importance_granularity", "progress") == "query":
+            return {query_id(self.query_fingerprint, ep, step):
+                    {"dataset": self.query_fingerprint, "episode": int(ep), "query": int(step)}
+                    for shard in self.sharded_episodes for ep, steps in shard for step in steps}
         catalog: dict[int, dict[str, object]] = {}
         for task_text in sorted(set(self.episode_loader.tasks_map.values())):
             task_code = self._importance_task_code(str(task_text))
@@ -445,7 +467,7 @@ class ShardedSingleStepDataset(ShardedDataset):
         """Return the number of shards in the dataset."""
         return len(self.shard_lengths)
 
-    def get_datapoint(self, episode_data: pd.DataFrame, step_index: int) -> dict:
+    def get_datapoint(self, episode_data: pd.DataFrame, step_index: int, episode_index: int | None = None) -> dict:
         """
         Extract and process a single timestep from episode data.
 
@@ -470,6 +492,21 @@ class ShardedSingleStepDataset(ShardedDataset):
             self.embodiment_tag,
             self.allow_padding,
         )
+        if episode_index is None:
+            if "episode_index" in episode_data.columns:
+                episode_index = int(episode_data["episode_index"].iloc[0])
+            elif self.importance_granularity == "query" or self.predicted_previous_cache is not None:
+                raise ValueError("Query sampling/feedback requires the loader episode index")
+            else:
+                episode_index = 0
+        episode_index = int(episode_index)
+        vla_step_data.metadata["g1_spatial_predicted_previous"] = np.asarray(0, dtype=np.int64)
+        probability = getattr(self, "_predicted_previous_current_probability", self.predicted_previous_probability)
+        eligible = self.predicted_previous_cache is not None and episode_index in self.predicted_previous_cache.available_episodes
+        vla_step_data.metadata["g1_spatial_predicted_previous_eligible"] = np.asarray(int(eligible),dtype=np.int64)
+        use_prediction = eligible and self.rng.random() < probability
+        if use_prediction:
+            self.predicted_previous_cache.apply(vla_step_data, episode_index, int(step_index), len(episode_data))
         # Apply processor to convert to model inputs
         messages = [{"type": MessageType.EPISODE_STEP.value, "content": vla_step_data}]
         importance_group = None
@@ -481,9 +518,9 @@ class ShardedSingleStepDataset(ShardedDataset):
                 + 1
                 - int(self.paired_step_offset or 0),
             )
-            importance_group = self._importance_group(
-                str(vla_step_data.text), int(step_index), effective_length
-            )
+            importance_group = (query_id(self.query_fingerprint, episode_index, step_index)
+                                if self.importance_granularity == "query" else
+                                self._importance_group(str(vla_step_data.text), int(step_index), effective_length))
         if self.paired_step_offset is None:
             current = self.processor(messages)
             if importance_group is not None:
@@ -499,6 +536,11 @@ class ShardedSingleStepDataset(ShardedDataset):
             self.embodiment_tag,
             self.allow_padding,
         )
+        paired_vla_step_data.metadata["g1_spatial_predicted_previous"] = np.asarray(0, dtype=np.int64)
+        paired_vla_step_data.metadata["g1_spatial_predicted_previous_eligible"] = np.asarray(int(eligible),dtype=np.int64)
+        if use_prediction:
+            self.predicted_previous_cache.apply(paired_vla_step_data, episode_index,
+                                               int(step_index)+self.paired_step_offset, len(episode_data))
         paired_messages = [
             {"type": MessageType.EPISODE_STEP.value, "content": paired_vla_step_data}
         ]
@@ -508,6 +550,11 @@ class ShardedSingleStepDataset(ShardedDataset):
                 f"Processor {type(self.processor).__name__} does not support paired-step data"
             )
         current, following = process_pair(messages, paired_messages)
+        if os.environ.get("G1_SPATIAL_FEEDBACK_REQUESTS"):
+            for item, query in ((current, step_index), (following, step_index+self.paired_step_offset)):
+                item["g1_spatial_feedback_dataset_id"] = np.asarray(query_id(self.query_fingerprint, -1, -1), dtype=np.int64)
+                item["g1_spatial_feedback_episode_index"] = np.asarray(episode_index, dtype=np.int64)
+                item["g1_spatial_feedback_query_index"] = np.asarray(query, dtype=np.int64)
         if importance_group is not None:
             # Sampling operates on the adjacent-query pair as one unit.  Give
             # both rows the current pair's group so the feedback score can be
@@ -537,13 +584,20 @@ class ShardedSingleStepDataset(ShardedDataset):
         Returns:
             List of processed timesteps ready for model training
         """
+        if getattr(self, "predicted_previous_cache", None) is not None:
+            self.predicted_previous_cache.refresh()
+            ramp = int(os.environ.get("G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_STEPS", "5000"))
+            state_path = os.environ.get("G1_SPATIAL_IMPORTANCE_STATE_PATH", "")
+            step = json.loads(Path(state_path).read_text()).get("global_step",0) if state_path and Path(state_path).exists() else 0
+            step = max(0, step - int(os.environ.get("G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_START_STEP", "0")))
+            self._predicted_previous_current_probability = self.predicted_previous_probability * (min(1.0,step/ramp) if ramp>0 else 1.0)
         episodes = self.sharded_episodes[idx]
         datapoints = []
         for ep_idx, step_indices in episodes:
             # Load episode data once per episode in shard
             episode_data = self.episode_loader[ep_idx]
             for step_index in step_indices:
-                datapoints.append(self.get_datapoint(episode_data, step_index))
+                datapoints.append(self.get_datapoint(episode_data, step_index, episode_index=int(ep_idx)))
         return datapoints
 
     def get_dataset_statistics(self) -> dict:

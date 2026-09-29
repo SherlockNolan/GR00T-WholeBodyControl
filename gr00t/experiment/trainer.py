@@ -152,6 +152,47 @@ def _batch_accuracy(
     return accuracy
 
 
+class ImportanceFlushCallback(TrainerCallback):
+    def __init__(self, trainer):
+        self.trainer = trainer
+
+    def on_train_end(self, args, state, control, **kwargs):
+        self.trainer._flush_importance_feedback()
+        return control
+
+
+class ResumeTailLearningRateCallback(TrainerCallback):
+    """Restore optimizer moments while explicitly restarting the cosine tail."""
+
+    def __init__(self, learning_rate, expected_step, origin_step=None):
+        self.learning_rate = learning_rate
+        self.expected_step = expected_step
+        self.origin_step = expected_step if origin_step is None else origin_step
+
+    def on_train_begin(self, args, state, control, optimizer=None, lr_scheduler=None, **kwargs):
+        if state.global_step != self.expected_step:
+            raise ValueError(f"Expected resume step {self.expected_step}, got {state.global_step}")
+        if optimizer is None or lr_scheduler is None:
+            raise ValueError("Resume LR override requires restored optimizer and scheduler")
+        minimum_lr = float(os.environ.get("GROOT_RESUME_TAIL_MIN_LR", "1e-6"))
+        if not 0 <= minimum_lr <= self.learning_rate or not self.origin_step <= self.expected_step < args.max_steps:
+            raise ValueError("Invalid continuation LR floor or final step")
+        ratio = minimum_lr / self.learning_rate
+        def tail_factor(step):
+            progress = min(1.0, max(0.0, (step-self.origin_step)/(args.max_steps-self.origin_step)))
+            return ratio + (1-ratio) * 0.5 * (1+math.cos(math.pi*progress))
+        lr_scheduler.lr_lambdas = [tail_factor] * len(optimizer.param_groups)
+        current_lr = self.learning_rate * tail_factor(state.global_step)
+        for group in optimizer.param_groups:
+            group['lr'] = current_lr
+            group['initial_lr'] = self.learning_rate
+        lr_scheduler.base_lrs = [self.learning_rate] * len(optimizer.param_groups)
+        lr_scheduler._last_lr = [current_lr] * len(optimizer.param_groups)
+        state.save_steps = args.save_steps
+        logging.info("Restored step %s; preserved cosine origin=%s, current LR=%s, floor=%s at step %s; save_steps=%s", state.global_step, self.origin_step, current_lr, minimum_lr, args.max_steps, state.save_steps)
+        return control
+
+
 class Gr00tTrainer(Trainer):
     """Trainer that bypasses torch dataloader and makes data collator async."""
 
@@ -203,6 +244,14 @@ class Gr00tTrainer(Trainer):
         self._importance_interval_stats: dict[int, list[float]] = {}
         self._importance_ema_scores: dict[int, float] = {}
         self._importance_last_update_step = -1
+        self._importance_granularity = os.environ.get("G1_SPATIAL_IMPORTANCE_GRANULARITY", "progress")
+        self._importance_exposure_counts: dict[int,int] = {}
+        if self._importance_state_path and Path(self._importance_state_path).exists():
+            saved = json.loads(Path(self._importance_state_path).read_text())
+            if saved.get("granularity", "progress") != self._importance_granularity:
+                raise ValueError("Importance state granularity mismatch; use a new state path")
+            self._importance_ema_scores = {int(k):float(v) for k,v in saved.get("ema_quality_scores",{}).items()}
+            self._importance_exposure_counts = {int(k):int(v) for k,v in saved.get("exposure_counts",{}).items()}
         if self._importance_enabled:
             if not self._importance_state_path:
                 raise ValueError(
@@ -214,9 +263,27 @@ class Gr00tTrainer(Trainer):
                 raise ValueError("importance EMA must be in [0,1)")
             if not 0.0 < self._importance_min_weight <= self._importance_max_weight:
                 raise ValueError("invalid importance weight bounds")
+            if self._importance_granularity == "query":
+                catalog_path = Path(self._importance_state_path+".catalog.json")
+                catalog_ids = {int(k) for k in json.loads(catalog_path.read_text())["groups"]}
+                if not set(self._importance_ema_scores).issubset(catalog_ids):
+                    raise ValueError("Query importance state belongs to another training dataset")
+            self.add_callback(ImportanceFlushCallback(self))
+
+    def _flush_importance_feedback(self):
+        if not self._importance_enabled:
+            return
+        self._importance_force_flush = True
+        try:
+            self._record_importance_feedback({
+                "importance_group_ids": torch.empty(0,dtype=torch.int64),
+                "importance_quality_scores": torch.empty(0),
+            }, torch.tensor(0.0))
+        finally:
+            self._importance_force_flush = False
 
     def _record_importance_feedback(self, outputs: dict[str, Any], loss: torch.Tensor) -> None:
-        """Update task/progress sampling weights from detached physical errors."""
+        """Update query or progress priorities and cumulative realized exposure."""
 
         if not self._importance_enabled:
             return
@@ -240,8 +307,10 @@ class Gr00tTrainer(Trainer):
         step = int(self.state.global_step)
         if (
             step <= 0
-            or step % self._importance_update_steps != 0
-            or step == self._importance_last_update_step
+            or (not getattr(self, "_importance_force_flush", False) and (
+                step % self._importance_update_steps != 0
+                or step == self._importance_last_update_step
+            ))
         ):
             return
         self._importance_last_update_step = step
@@ -267,6 +336,7 @@ class Gr00tTrainer(Trainer):
             if count <= 0:
                 continue
             current = score_sum / count
+            self._importance_exposure_counts[group_id] = self._importance_exposure_counts.get(group_id,0)+int(count)
             previous = self._importance_ema_scores.get(group_id)
             self._importance_ema_scores[group_id] = (
                 current
@@ -289,7 +359,7 @@ class Gr00tTrainer(Trainer):
                 self._importance_max_weight,
                 max(
                     self._importance_min_weight,
-                    math.exp(self._importance_eta * (score / median - 1.0)),
+                    math.exp(min(50.0, self._importance_eta * (score / median - 1.0))),
                 ),
             )
             for group_id, score in self._importance_ema_scores.items()
@@ -297,7 +367,10 @@ class Gr00tTrainer(Trainer):
         state_path = Path(self._importance_state_path)
         state_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "schema": "g1_spatial_adaptive_importance_v1",
+            "schema": "g1_spatial_adaptive_importance_v2",
+            "granularity": self._importance_granularity,
+            "score": "noise_corrected_normalized_reconstruction_loss_mean_and_top10pct" if self._importance_granularity == "query" else "physical_quality",
+            "exposure_counts": {str(k):v for k,v in sorted(self._importance_exposure_counts.items())},
             "global_step": step,
             "update_steps": self._importance_update_steps,
             "ema": self._importance_ema,
@@ -359,7 +432,14 @@ class Gr00tTrainer(Trainer):
         # Use persistent workers for sharded dataset if num_workers is greater than 0
         persistent_workers = self.args.dataloader_num_workers > 0
 
+        if os.environ.get("GROOT_ENFORCE_CONFIGURED_BATCH") == "1":
+            self._train_batch_size = self.args.per_device_train_batch_size
+            self.state.train_batch_size = self._train_batch_size
+            logging.info("Enforced per-rank query-pair batch=%s, world size=%s", self._train_batch_size, self.args.world_size)
+
         dataloader_params = {
+            # HF restores the old per-rank batch on resume, even when the
+            # world size changed. Explicitly honor this run's batch contract.
             "batch_size": self._train_batch_size,
             "collate_fn": data_collator,
             "num_workers": self.args.dataloader_num_workers,
@@ -384,7 +464,7 @@ class Gr00tTrainer(Trainer):
         silently starting fresh.
         """
         if resume_from_checkpoint is True:
-            latest_checkpoint = get_last_checkpoint(self.args.output_dir)
+            latest_checkpoint = os.environ.get("GROOT_RESUME_CHECKPOINT_PATH") or get_last_checkpoint(self.args.output_dir)
             if latest_checkpoint is None:
                 raise ValueError(
                     f"No valid checkpoint found in output directory ({self.args.output_dir})"
@@ -400,6 +480,16 @@ class Gr00tTrainer(Trainer):
             self.state = TrainerState.load_from_json(
                 os.path.join(latest_checkpoint, TRAINER_STATE_NAME)
             )
+
+        tail_lr = os.environ.get("GROOT_RESUME_TAIL_INITIAL_LR")
+        if tail_lr is not None:
+            expected_step = int(os.environ["GROOT_EXPECTED_RESUME_STEP"])
+            lr = float(tail_lr)
+            if latest_checkpoint is None or not math.isfinite(lr) or lr <= 0:
+                raise ValueError("Continuation LR requires a checkpoint and positive finite LR")
+            if str(self.args.lr_scheduler_type.value) != "cosine_with_min_lr":
+                raise ValueError("GROOT_RESUME_TAIL_INITIAL_LR requires cosine_with_min_lr")
+            self.add_callback(ResumeTailLearningRateCallback(lr, expected_step, int(os.environ.get('GROOT_RESUME_TAIL_ORIGIN_STEP', expected_step))))
 
         return super().train(resume_from_checkpoint=latest_checkpoint, **kwargs)
 
@@ -427,6 +517,11 @@ class Gr00tTrainer(Trainer):
         # the Spatial action head immediately before forward.  Traverse the
         # small set of wrappers used by DDP/Accelerate without assuming one
         # particular distributed layout.
+        if os.environ.get("G1_SPATIAL_FEEDBACK_REQUESTS"):
+            if not hasattr(self, "_late_feedback"):
+                from gr00t.data.demand_previous import LateFeedback
+                self._late_feedback = LateFeedback(self.train_dataset)
+            self._late_feedback.apply(inputs["inputs"], self.state.global_step)
         pending = [model]
         visited: set[int] = set()
         while pending:
