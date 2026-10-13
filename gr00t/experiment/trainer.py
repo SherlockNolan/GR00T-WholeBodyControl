@@ -161,6 +161,23 @@ class ImportanceFlushCallback(TrainerCallback):
         return control
 
 
+class ResumeSaveIntervalCallback(TrainerCallback):
+    """Apply a requested save interval after HF restores TrainerState."""
+
+    def __init__(self, save_steps: int):
+        if save_steps <= 0:
+            raise ValueError("Resume save interval must be positive")
+        self.save_steps = save_steps
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if state.global_step <= 0 or args.save_steps != self.save_steps:
+            raise ValueError("Resume save interval requires a matching resumed run")
+        state.save_steps = self.save_steps
+        logging.info("Resumed at step %s with save_steps=%s", state.global_step, state.save_steps)
+        print(f"[resume-save-interval] step={state.global_step} save_steps={state.save_steps}", flush=True)
+        return control
+
+
 class ResumeTailLearningRateCallback(TrainerCallback):
     """Restore optimizer moments while explicitly restarting the cosine tail."""
 
@@ -481,6 +498,12 @@ class Gr00tTrainer(Trainer):
                 os.path.join(latest_checkpoint, TRAINER_STATE_NAME)
             )
 
+        resumed_save_steps = os.environ.get("GROOT_RESUME_SAVE_STEPS", "").strip()
+        if resumed_save_steps:
+            if latest_checkpoint is None:
+                raise ValueError("GROOT_RESUME_SAVE_STEPS requires a checkpoint")
+            self.add_callback(ResumeSaveIntervalCallback(int(resumed_save_steps)))
+
         tail_lr = os.environ.get("GROOT_RESUME_TAIL_INITIAL_LR")
         if tail_lr is not None:
             expected_step = int(os.environ["GROOT_EXPECTED_RESUME_STEP"])
@@ -518,6 +541,14 @@ class Gr00tTrainer(Trainer):
         # small set of wrappers used by DDP/Accelerate without assuming one
         # particular distributed layout.
         if os.environ.get("G1_SPATIAL_FEEDBACK_REQUESTS"):
+            feedback_step_path = os.environ.get("G1_SPATIAL_FEEDBACK_STEP_PATH")
+            step = int(self.state.global_step)
+            if (feedback_step_path and self.args.process_index == 0
+                    and step % 25 == 0
+                    and step != getattr(self, "_feedback_last_published_step", -1)):
+                from gr00t.data.query_adaptive import atomic_json
+                atomic_json(feedback_step_path, {"global_step": step})
+                self._feedback_last_published_step = step
             if not hasattr(self, "_late_feedback"):
                 from gr00t.data.demand_previous import LateFeedback
                 self._late_feedback = LateFeedback(self.train_dataset)

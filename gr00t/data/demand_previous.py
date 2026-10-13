@@ -5,6 +5,19 @@ from pathlib import Path
 import numpy as np
 from .query_adaptive import atomic_json, query_id, PredictedPreviousCache
 
+HARD_MAX_FEEDBACK_CACHE_AGE_STEPS = 6500
+
+
+def _feedback_max_age(environment_name):
+    """Return the freshness bound; stale previous must never cross this cap."""
+    value = int(os.environ.get(environment_name, str(HARD_MAX_FEEDBACK_CACHE_AGE_STEPS)))
+    if not 0 <= value <= HARD_MAX_FEEDBACK_CACHE_AGE_STEPS:
+        raise ValueError(
+            f"{environment_name} must be between 0 and "
+            f"{HARD_MAX_FEEDBACK_CACHE_AGE_STEPS} steps"
+        )
+    return value
+
 
 def feedback_target_fraction(step):
     """The late-bound branch uses the same optimizer-step ramp as full-cache mode."""
@@ -24,13 +37,17 @@ def planned_indices(mixture, position):
     plans=getattr(mixture, "_feedback_query_plans", {})
     if key not in plans:
         dataset=mixture.datasets[dataset_index]
+        rng=np.random.default_rng([mixture.seed,mixture.epoch,mixture.rank,mixture.worker_id,position,271])
+        if not getattr(mixture, "adaptive_importance_sampling", False):
+            plans[key]=rng.permutation(dataset.get_shard_length(shard_index))
+            mixture._feedback_query_plans=plans
+            return plans[key]
         identities=[query_id(dataset.query_fingerprint,ep,q)
                     for ep,queries in dataset.sharded_episodes[shard_index] for q in queries]
         weights=getattr(mixture,"_query_schedule_weights",{})
         raw=np.asarray([weights.get(i,1.) for i in identities])
         uniform=mixture.importance_uniform_fraction
         effective=uniform+(1-uniform)*raw/getattr(mixture,"_query_weight_mean",1.)
-        rng=np.random.default_rng([mixture.seed,mixture.epoch,mixture.rank,mixture.worker_id,position,271])
         plans[key]=rng.choice(len(identities),size=len(identities),replace=True,p=effective/effective.sum())
         while len(plans)>16:
             plans.pop(next(iter(plans)))
@@ -42,7 +59,8 @@ def publish_demand(mixture):
     directory = os.environ.get("G1_SPATIAL_FEEDBACK_REQUESTS")
     if not directory:
         return
-    state_path = os.environ.get("G1_SPATIAL_IMPORTANCE_STATE_PATH")
+    state_path = (os.environ.get("G1_SPATIAL_FEEDBACK_STEP_PATH")
+                  or os.environ.get("G1_SPATIAL_IMPORTANCE_STATE_PATH"))
     try:
         import json
         step = int(json.loads(Path(state_path).read_text())["global_step"]) if state_path else 0
@@ -98,11 +116,23 @@ def publish_demand(mixture):
                      prefetch_fraction=fraction, requests=requests))
 
 
-def requested_jobs(directory, jobs, manifest, checkpoint_step, now=None, details=False):
+def requested_jobs(directory, jobs, manifest, checkpoint_step, now=None, details=False,
+                   ignore_other_datasets=False):
     """Merge live worker slots; no full-dataset pending queue."""
     import json
     now = time.time() if now is None else now
     merged = {}
+    # The trainer may consume an older usable prefix while the producer
+    # refreshes it.  Keep the refresh threshold independent of the consumer's
+    # grace period so a slow producer cannot starve uniform sampling.
+    consumer_max_age = _feedback_max_age("G1_SPATIAL_FEEDBACK_MAX_AGE")
+    producer_max_age = (_feedback_max_age("G1_SPATIAL_FEEDBACK_PRODUCER_MAX_AGE")
+                        if "G1_SPATIAL_FEEDBACK_PRODUCER_MAX_AGE" in os.environ
+                        else consumer_max_age)
+    max_age = producer_max_age
+    refresh_ahead = int(os.environ.get('G1_SPATIAL_FEEDBACK_REFRESH_AHEAD_STEPS', '0'))
+    if not 0 <= refresh_ahead < max_age:
+        raise ValueError('Feedback refresh lead must be nonnegative and below max age')
     for path in Path(directory).glob("rank*_worker*.json"):
         try:
             slot = json.loads(path.read_text())
@@ -112,10 +142,19 @@ def requested_jobs(directory, jobs, manifest, checkpoint_step, now=None, details
             continue
         for item in slot["requests"]:
             fp, episode = item["dataset"], int(item["episode"])
+            if fp not in jobs and ignore_other_datasets:
+                continue
             if fp not in jobs or not 0 <= episode < jobs[fp][1]:
                 raise ValueError("Request dataset/episode identity mismatch")
             entry = manifest["datasets"][fp]["entries"].get(str(episode))
-            if entry and entry["checkpoint_step"] == checkpoint_step and entry.get("through_query",10**12) >= item.get("through_query",0):
+            # The consumer accepts feedback until max_age optimizer steps.
+            # A new producer checkpoint alone must not enqueue an expensive
+            # rebuild of an already usable causal prefix.
+            entry_step = int(entry["checkpoint_step"]) if entry else -1
+            training_step = int(slot.get("optimizer_step", checkpoint_step))
+            if (entry and entry_step <= training_step
+                    and training_step + refresh_ahead <= entry_step + max_age
+                    and entry.get("through_query",10**12) >= item.get("through_query",0)):
                 continue
             key = (fp, episode)
             if key not in merged:
@@ -132,16 +171,29 @@ class LateFeedback:
     def __init__(self, dataset):
         self.readers = {}
         self.lengths = {}
+        values = os.environ["G1_SPATIAL_PREDICTED_PREVIOUS_CACHE"].split(os.pathsep)
+        if any(not value for value in values):
+            raise ValueError("Empty predicted-previous cache root")
+        roots = [Path(value) for value in values]
+        root_by_fingerprint = {}
+        if len(roots) > 1:
+            import json
+            for root in roots:
+                manifest = json.loads((root / "manifest.json").read_text())
+                for fp in manifest["datasets"]:
+                    if fp in root_by_fingerprint:
+                        raise ValueError("Duplicate dataset in predicted-previous cache roots")
+                    root_by_fingerprint[fp] = root
         for source in dataset.datasets:
             fp = source.query_fingerprint
             identity = query_id(fp, -1, -1)
+            if len(roots) > 1 and fp not in root_by_fingerprint:
+                raise ValueError("Missing dataset in predicted-previous cache roots")
             self.readers[identity] = PredictedPreviousCache(
-                os.environ["G1_SPATIAL_PREDICTED_PREVIOUS_CACHE"], fp)
+                root_by_fingerprint[fp] if len(roots) > 1 else roots[0], fp)
             self.lengths[identity] = source.episode_loader.episode_lengths
         feedback_target_fraction(0)
-        self.max_age = int(os.environ.get("G1_SPATIAL_FEEDBACK_MAX_AGE", "6500"))
-        if self.max_age < 0:
-            raise ValueError("Invalid feedback maximum age")
+        self.max_age = _feedback_max_age("G1_SPATIAL_FEEDBACK_MAX_AGE")
         self.last_refresh = -100
         self.rng = np.random.default_rng(9142+int(os.environ.get("RANK", "0")))
 
@@ -172,12 +224,21 @@ class LateFeedback:
         batch["g1_spatial_predicted_previous_eligible"] = torch.as_tensor(eligible, device=flag.device).reshape_as(flag)
         desired = n*feedback_target_fraction(step)
         count = min(len(candidates), int(desired)+int(self.rng.random() < desired-int(desired)))
-        selected = self.rng.choice(candidates, count, replace=False) if count else []
+        # An entry can advertise a prefix while an individual query still has
+        # no valid prior action (e.g. an incomplete tail mask). Try another
+        # eligible pair instead of silently undershooting the requested rate.
+        selected = self.rng.permutation(candidates) if count else []
+        committed = 0
+        unavailable = 0
         for i in selected:
+            if committed >= count:
+                break
             reader = self.readers[int(ids[i])]
             ep = int(episodes[i])
             data = reader.episode(ep, int(self.lengths[int(ids[i])][ep]))
             if not all(data["available"][int(queries[j])].item() for j in (i, i+n)):
+                unavailable += 1
+                eligible[i] = eligible[i+n] = 0
                 continue
             for row in (i, i+n):
                 q = int(queries[row])
@@ -194,8 +255,11 @@ class LateFeedback:
                                                       dtype=destination.dtype).reshape_as(destination))
                 flag[row] = 1
                 ages[row] = step-reader.episode_steps[ep]
+            committed += 1
             # Keep each reader's decoded episode memory bounded.
             while len(reader.episodes) > 64:
                 reader.episodes.pop(next(iter(reader.episodes)))
         batch["g1_spatial_predicted_previous"] = flag
+        batch["g1_spatial_predicted_previous_eligible"] = torch.as_tensor(eligible, device=flag.device).reshape_as(flag)
+        batch["g1_spatial_feedback_unavailable_fraction"] = torch.as_tensor(unavailable/max(n, 1), device=flag.device)
         batch["g1_spatial_feedback_age_steps"] = ages

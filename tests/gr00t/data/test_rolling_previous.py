@@ -67,6 +67,7 @@ class RollingTests(unittest.TestCase):
             root=Path(tmp);manifest={'schema':'g1_predicted_previous_v2','datasets':{'fp':{'episodes':[],'entries':{},'total_episodes':2}},'denoising_steps':4}
             a=np.zeros((2,40,62),np.float32);mask=np.ones((2,40));avail=np.ones((2,1))
             commit_episode(root,manifest,{'step':40000,'path':'checkpoint-40000'},'old','fp',0,a,mask,avail)
+            self.assertNotIn('checkpoint', manifest['datasets']['fp']['entries']['0'])
             cache=PredictedPreviousCache(root,'fp')
             a[:,:,0]=2
             commit_episode(root,manifest,{'step':43000,'path':'checkpoint-43000'},'new','fp',1,a,mask,avail)
@@ -84,6 +85,7 @@ class RollingTests(unittest.TestCase):
         new=upgrade_manifest(old)
         self.assertEqual(new['datasets']['fp']['episodes'],[0,2])
         self.assertEqual(new['datasets']['fp']['entries']['2']['checkpoint_step'],40000)
+        self.assertNotIn('checkpoint', new['datasets']['fp']['entries']['2'])
         self.assertEqual(old['schema'],'g1_predicted_previous_v1')
 
     def test_incomplete_checkpoint_never_admitted(self):

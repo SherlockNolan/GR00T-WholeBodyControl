@@ -23,6 +23,29 @@ from gr00t.policy.gr00t_policy import Gr00tPolicy
 
 KEYS=('g1_spatial_previous_chunk_aligned_action','g1_spatial_previous_chunk_valid_mask','g1_spatial_previous_chunk_available')
 
+def wait_for_safe_batch_admission():
+    """Pause tensor-batch growth through transient host pressure."""
+    import subprocess
+    healthy_samples=0
+    last_report=0.0
+    while healthy_samples<3:
+        try:
+            row=subprocess.run(['vmstat','1','2'],text=True,capture_output=True,
+                               check=True,timeout=10).stdout.splitlines()[-1].split()
+            cpu=100-int(row[14]); runnable=int(row[0]); blocked=int(row[1])
+            load=os.getloadavg()[0]
+            healthy=cpu<60 and runnable<96 and blocked<8 and load<96
+        except (subprocess.SubprocessError,IndexError,ValueError):
+            cpu=runnable=blocked=load=None
+            healthy=False
+        healthy_samples=healthy_samples+1 if healthy else 0
+        if not healthy and time.monotonic()-last_report>=60:
+            print(json.dumps({'event':'batch_admission_wait','cpu_percent':cpu,
+                              'runnable':runnable,'blocked':blocked,'load_1m':load}),
+                  flush=True)
+            last_report=time.monotonic()
+        if healthy_samples<3:time.sleep(5 if healthy else 10)
+
 def build(args, checkpoint):
     # A checkpoint must have all indexed weight shards and processor metadata.
     index=checkpoint/'model.safetensors.index.json'
@@ -161,7 +184,8 @@ def rolling(args):
         pending=[item for pair in zip_longest(missing,stale) for item in pair if item is not None]
         if args.requests_path:
             from gr00t.data.demand_previous import requested_jobs
-            request_details = requested_jobs(args.requests_path, jobs, manifest, signature['step'], details=True)
+            request_details = requested_jobs(args.requests_path, jobs, manifest, signature['step'], details=True,
+                                             ignore_other_datasets=args.ignore_other_datasets)
             pending = list(request_details)
         if args.autotune_batch and not tuning_done:
             # Repeat the same representative episode prefix for each size;
@@ -174,10 +198,14 @@ def rolling(args):
         if args.requests_path:
             # Bound service latency as well as lane count: a full 128-lane
             # group can outlive the lookahead window on long trajectories.
+            query_budget_limit = int(os.environ.get(
+                "G1_SPATIAL_FEEDBACK_QUERY_BUDGET", "6000"))
+            if query_budget_limit < 1:
+                raise ValueError("G1_SPATIAL_FEEDBACK_QUERY_BUDGET must be positive")
             bounded=[]; query_budget=0
             for fp,ep in block:
                 length=min(int(jobs[fp][0].episode_lengths[ep]),request_details[(fp,ep)]["through_query"]+1)
-                if bounded and query_budget+length > 6000:
+                if bounded and query_budget+length > query_budget_limit:
                     break
                 bounded.append((fp,ep));query_budget+=length
             block=bounded
@@ -227,21 +255,13 @@ def rolling(args):
                         tuning_done=True;current_batch=best_batch
                         print(json.dumps(dict(event='batch_selected',batch_size=current_batch,rate=best_rate)),flush=True)
                     else:
-                        import subprocess
-                        for _ in range(3):
-                            row=subprocess.check_output(['vmstat','1','2'],text=True).splitlines()[-1].split()
-                            if 100-int(row[14])>=60 or int(row[0])>=96 or int(row[1])>=8 or os.getloadavg()[0]>=96:raise RuntimeError('Unhealthy host during cache batch admission')
-                            time.sleep(5)
+                        wait_for_safe_batch_admission()
                         current_batch=next_batch
                         print(json.dumps(dict(event='batch_admitted',batch_size=current_batch)),flush=True)
                     break
             if args.ramp_batch and not args.autotune_batch and current_batch<args.batch_size:
                 # A single context; measure healthy host samples before enlarging tensors.
-                import subprocess
-                for _ in range(3):
-                    row=subprocess.check_output(['vmstat','1','2'],text=True).splitlines()[-1].split()
-                    if 100-int(row[14])>=60 or int(row[0])>=96 or int(row[1])>=8 or os.getloadavg()[0]>=96:raise RuntimeError('Unhealthy host during cache batch admission')
-                    time.sleep(5)
+                wait_for_safe_batch_admission()
                 current_batch=min(args.batch_size,current_batch*2)
                 print(json.dumps({'event':'batch_admitted','batch_size':current_batch}),flush=True)
                 # Recalculate the remaining selection after changing batch size.
@@ -252,7 +272,7 @@ def rolling(args):
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--requests-path',type=Path);p.add_argument('--model-path',type=Path,required=True);p.add_argument('--dataset-path',type=Path,action='append',required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--device',default='cuda');p.add_argument('--denoising-steps',type=int,default=4);p.add_argument('--seed',type=int,default=42);p.add_argument('--episodes-per-dataset',type=int);p.add_argument('--watch-checkpoints',type=Path,help='After bootstrap, poll this training output for newly completed checkpoints');p.add_argument('--bootstrap-step-zero',action='store_true',help='Rank an external bootstrap checkpoint below this run\'s checkpoints');p.add_argument('--poll-seconds',type=int,default=30);p.add_argument('--rolling',action='store_true');p.add_argument('--batch-size',type=int,default=1);p.add_argument('--refresh-episodes',type=int,default=32);p.add_argument('--max-commits',type=int);p.add_argument('--ramp-batch',action='store_true');p.add_argument('--autotune-batch',action='store_true');p.add_argument('--initial-batch-size',type=int,default=1);args=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--requests-path',type=Path);p.add_argument('--model-path',type=Path,required=True);p.add_argument('--dataset-path',type=Path,action='append',required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--device',default='cuda');p.add_argument('--denoising-steps',type=int,default=4);p.add_argument('--seed',type=int,default=42);p.add_argument('--episodes-per-dataset',type=int);p.add_argument('--watch-checkpoints',type=Path,help='After bootstrap, poll this training output for newly completed checkpoints');p.add_argument('--bootstrap-step-zero',action='store_true',help='Rank an external bootstrap checkpoint below this run\'s checkpoints');p.add_argument('--poll-seconds',type=int,default=30);p.add_argument('--rolling',action='store_true');p.add_argument('--batch-size',type=int,default=1);p.add_argument('--refresh-episodes',type=int,default=32);p.add_argument('--max-commits',type=int);p.add_argument('--ramp-batch',action='store_true');p.add_argument('--autotune-batch',action='store_true');p.add_argument('--initial-batch-size',type=int,default=1);p.add_argument('--ignore-other-datasets',action='store_true',help='Allow disjoint generator lanes to share a demand request directory');args=p.parse_args()
     if args.denoising_steps<1 or args.poll_seconds<1 or (args.episodes_per_dataset is not None and args.episodes_per_dataset<1):raise ValueError('Invalid cache generation limits')
     torch.set_num_threads(2)
     if args.batch_size<1 or not 1<=args.initial_batch_size<=args.batch_size or args.refresh_episodes<args.batch_size:raise ValueError('Invalid rolling batch limits')

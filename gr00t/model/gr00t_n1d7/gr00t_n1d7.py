@@ -1048,6 +1048,8 @@ class Gr00tN1d7ActionHead(nn.Module):
                 loss_metrics["metric/previous/cache_coverage"] = action_input.g1_spatial_predicted_previous_eligible.float().mean().detach()
             if "g1_spatial_predicted_previous" in action_input:
                 loss_metrics["metric/previous/predicted_fraction"] = action_input.g1_spatial_predicted_previous.float().mean().detach()
+            if "g1_spatial_feedback_unavailable_fraction" in action_input:
+                loss_metrics["metric/previous/unavailable_fraction"] = action_input.g1_spatial_feedback_unavailable_fraction.float().mean().detach()
             if "g1_spatial_feedback_age_steps" in action_input:
                 used = action_input.g1_spatial_predicted_previous.float()
                 ages = action_input.g1_spatial_feedback_age_steps.float()

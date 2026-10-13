@@ -164,7 +164,9 @@ class ShardedSingleStepDataset(ShardedDataset):
         self.importance_granularity = os.environ.get("G1_SPATIAL_IMPORTANCE_GRANULARITY", "progress")
         if self.importance_granularity not in {"progress", "query"}:
             raise ValueError("Unknown importance granularity")
-        self.query_fingerprint = dataset_fingerprint(dataset_path) if self.importance_granularity == "query" else None
+        self.query_fingerprint = (dataset_fingerprint(dataset_path)
+                                  if self.importance_granularity == "query"
+                                  or os.environ.get("G1_SPATIAL_FEEDBACK_REQUESTS") else None)
         self.predicted_previous_probability = float(os.environ.get("G1_SPATIAL_PREDICTED_PREVIOUS_PROBABILITY", "0"))
         if not 0 <= self.predicted_previous_probability <= 1:
             raise ValueError("Invalid predicted previous probability")

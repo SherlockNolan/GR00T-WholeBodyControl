@@ -44,10 +44,13 @@ def upgrade_manifest(manifest):
         checkpoint=result['checkpoint']
         step=int(Path(checkpoint['path']).name.split('-')[-1])
         for data in result['datasets'].values():
-            data['entries']={str(ep):{'generation':result['generation'],'checkpoint_step':step,'checkpoint':checkpoint} for ep in data['episodes']}
+            data['entries']={str(ep):{'generation':result['generation'],'checkpoint_step':step} for ep in data['episodes']}
         result['schema']='g1_predicted_previous_v2'
     if result['schema'] != 'g1_predicted_previous_v2':
         raise ValueError('Unsupported rolling cache schema')
+    for data in result['datasets'].values():
+        for entry in data.get('entries', {}).values():
+            entry.pop('checkpoint', None)
     return result
 
 
@@ -62,7 +65,10 @@ def commit_episode(root, manifest, signature, generation, fingerprint, episode, 
     finally:
         if os.path.exists(tmp):os.unlink(tmp)
     data=manifest['datasets'][fingerprint]
-    data.setdefault('entries',{})[str(episode)]={'generation':generation,'checkpoint_step':signature['step'],'checkpoint':signature}
+    # The generation names encode the checkpoint signature. Repeating the
+    # entire selected-batch signature in every entry made the manifest tens
+    # of MiB and rewrote that payload on every episode commit.
+    data.setdefault('entries',{})[str(episode)]={'generation':generation,'checkpoint_step':signature['step']}
     if through_query is not None:data['entries'][str(episode)]['through_query']=int(through_query)
     data['episodes']=sorted(map(int,data['entries']))
     manifest.update(schema='g1_predicted_previous_v2',generation=generation,checkpoint=signature,complete=True)

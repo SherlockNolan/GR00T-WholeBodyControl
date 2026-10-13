@@ -11,9 +11,58 @@ import numpy as np
 ROOT=Path(__file__).resolve().parents[3];sys.path.insert(0,str(ROOT))
 from gr00t.data.query_adaptive import atomic_json, query_id
 from gr00t.data.rolling_previous import commit_episode
-from gr00t.data.demand_previous import publish_demand, requested_jobs, LateFeedback, feedback_target_fraction
+from gr00t.data.demand_previous import publish_demand, requested_jobs, LateFeedback, feedback_target_fraction, planned_indices
 
 class Tests(unittest.TestCase):
+    def test_requested_prefix_refreshes_before_consumer_expiry(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'G1_SPATIAL_FEEDBACK_MAX_AGE': '6500',
+            'G1_SPATIAL_FEEDBACK_PRODUCER_MAX_AGE': '6500',
+            'G1_SPATIAL_FEEDBACK_REFRESH_AHEAD_STEPS': '1000',
+        }):
+            slot = dict(expires_at=1900, optimizer_step=55501, requests=[
+                dict(dataset='fp', episode=0, mass=1, queries=2,
+                     through_query=2, deadline=1200)])
+            atomic_json(Path(tmp)/'rank0_worker0.json', slot)
+            manifest = {'datasets': {'fp': {'entries': {'0': {
+                'checkpoint_step': 50000, 'through_query': 2}}}}}
+            jobs = {'fp': (None, 1)}
+            # Still consumer-valid, but proactively refresh only this request.
+            self.assertEqual(requested_jobs(tmp, jobs, manifest, 55000, 1000), [('fp', 0)])
+            slot['optimizer_step'] = 55500
+            atomic_json(Path(tmp)/'rank0_worker0.json', slot)
+            self.assertEqual(requested_jobs(tmp, jobs, manifest, 55000, 1000), [])
+
+    def test_feedback_uses_uniform_permutation_without_importance(self):
+        source = SimpleNamespace(get_shard_length=lambda _: 20)
+        mixture = SimpleNamespace(seed=42, epoch=0, rank=0, worker_id=0,
+                                  adaptive_importance_sampling=False,
+                                  datasets=[source], worker_shard_sampling_schedule=[(0, 0)])
+        indices = planned_indices(mixture, 0)
+        self.assertEqual(sorted(indices.tolist()), list(range(20)))
+        np.testing.assert_array_equal(indices, planned_indices(mixture, 0))
+
+    def test_feedback_step_is_independent_of_importance_state(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'G1_SPATIAL_FEEDBACK_REQUESTS': tmp,
+            'G1_SPATIAL_FEEDBACK_STEP_PATH': str(Path(tmp) / 'step.json'),
+            'G1_SPATIAL_FEEDBACK_FRACTION': '.18',
+            'G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_STEPS': '5000',
+            'G1_SPATIAL_FEEDBACK_PREFETCH_MARGIN': '0',
+            'G1_SPATIAL_IMPORTANCE_STATE_PATH': '',
+        }):
+            source = SimpleNamespace(get_shard_length=lambda _: 100,
+                                     query_fingerprint='fp',
+                                     sharded_episodes=[[(i, list(range(10))) for i in range(10)]])
+            mixture = SimpleNamespace(seed=42, epoch=0, rank=0, worker_id=0,
+                                      curr_shard_index=0, adaptive_importance_sampling=False,
+                                      datasets=[source], worker_shard_sampling_schedule=[(0, 0)])
+            atomic_json(Path(tmp) / 'step.json', {'global_step': 5000})
+            publish_demand(mixture)
+            slot = json.loads((Path(tmp) / 'rank0_worker0.json').read_text())
+            self.assertEqual(slot['optimizer_step'], 5000)
+            self.assertAlmostEqual(slot['target_fraction'], .18)
+
     def test_requests_only_upcoming_and_expired_slots_ignored(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{
             'G1_SPATIAL_FEEDBACK_REQUESTS':tmp,
@@ -24,7 +73,8 @@ class Tests(unittest.TestCase):
             source=SimpleNamespace(get_shard_length=lambda i:[100,10,10][i],query_fingerprint='fp',sharded_episodes=[[(i,list(range(10))) for i in range(10)],[(10,list(range(10)))],[(11,list(range(10)))]])
             mix=SimpleNamespace(seed=42,epoch=0,rank=0,worker_id=0,curr_shard_index=-1,importance_uniform_fraction=.3,datasets=[source],worker_shard_sampling_schedule=[(0,0),(0,1),(0,2)])
             publish_demand(mix)
-            slot=json.loads(next(Path(tmp).glob('*.json')).read_text())
+            path=next(Path(tmp).glob('*.json'))
+            slot=json.loads(path.read_text())
             episodes=[r['episode'] for r in slot['requests']]
             self.assertEqual(len(episodes),2);self.assertIn(10,episodes);self.assertNotIn(11,episodes)
             manifest={'datasets':{'fp':{'entries':{}}}}
@@ -33,13 +83,48 @@ class Tests(unittest.TestCase):
             self.assertEqual(set(pending),{('fp',e) for e in episodes})
             self.assertEqual(requested_jobs(tmp,jobs,manifest,48000,slot['expires_at']+1),[])
             manifest['datasets']['fp']['entries'][str(episodes[0])]={'checkpoint_step':48000}
+            slot['optimizer_step']=48000
+            atomic_json(path,slot)
             self.assertEqual(len(requested_jobs(tmp,jobs,manifest,48000,slot['created_at'])),1)
+            # A newer producer checkpoint is not a reason to recompute still
+            # fresh feedback from an earlier checkpoint.
+            self.assertEqual(len(requested_jobs(tmp,jobs,manifest,50000,slot['created_at'])),1)
+            slot['optimizer_step']=54501
+            atomic_json(path,slot)
+            self.assertEqual(len(requested_jobs(tmp,jobs,manifest,55000,slot['created_at'])),2)
+            slot['requests'].append(dict(dataset='foreign',episode=0,mass=1,queries=1,through_query=2,deadline=slot['created_at']+120))
+            atomic_json(path,slot)
+            self.assertEqual(len(requested_jobs(tmp,jobs,manifest,55000,slot['created_at'],
+                                                ignore_other_datasets=True)),2)
+            with self.assertRaises(ValueError):
+                requested_jobs(tmp,jobs,manifest,55000,slot['created_at'])
+            slot['requests'].pop()
+            atomic_json(path,slot)
             # Prefetching the next shard must retain the current shard's
             # selected episodes, with stable selection in the overlapping window.
             mix.curr_shard_index=0
             publish_demand(mix)
             advanced=json.loads(next(Path(tmp).glob('*.json')).read_text())
             self.assertEqual(set(r['episode'] for r in advanced['requests']),set(episodes)|{11})
+
+    def test_stale_cache_age_above_hard_cap_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'G1_SPATIAL_FEEDBACK_MAX_AGE': '85000',
+            'G1_SPATIAL_FEEDBACK_PRODUCER_MAX_AGE': '6500',
+        }):
+            now = 1000
+            atomic_json(Path(tmp) / 'rank0_worker0.json', {
+                'expires_at': now + 900,
+                'optimizer_step': 50000,
+                'requests': [dict(dataset='fp', episode=0, mass=1, queries=1,
+                                  through_query=2, deadline=now + 120)],
+            })
+            jobs = {'fp': (None, 1)}
+            manifest = {'datasets': {'fp': {'entries': {
+                '0': {'checkpoint_step': 40000, 'through_query': 2},
+            }}}}
+            with self.assertRaises(ValueError):
+                requested_jobs(tmp, jobs, manifest, 50000, now)
 
     def test_demand_tracks_training_ramp_with_bounded_prefetch(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{
@@ -126,5 +211,40 @@ class Tests(unittest.TestCase):
             available[1]=0;mask[1]=0
             commit_episode(tmp,manifest,{'step':51000},'unavailable',fp,0,raw,mask,available)
             b=batch();feedback.apply(b,51076);self.assertEqual(b['g1_spatial_predicted_previous'].sum(),0)
+            with patch.dict(os.environ,G1_SPATIAL_FEEDBACK_FRACTION='.5'):
+                feedback.rng=SimpleNamespace(random=lambda:0,permutation=lambda _:np.asarray([0,1]))
+                b=batch()
+                for key in ('g1_spatial_feedback_dataset_id','g1_spatial_feedback_episode_index',
+                            'g1_spatial_feedback_query_index','g1_spatial_previous_chunk_aligned_action',
+                            'g1_spatial_previous_chunk_valid_mask','g1_spatial_previous_chunk_available',
+                            'g1_spatial_action_offset','g1_spatial_action_scale',
+                            'g1_spatial_predicted_previous','g1_spatial_predicted_previous_eligible'):
+                    b[key]=torch.cat((b[key],b[key]),dim=0)
+                b['g1_spatial_consistency_pair_count']=torch.tensor(2)
+                b['g1_spatial_feedback_query_index']=torch.tensor([1,2,2,2])
+                feedback.apply(b,51101)
+                self.assertEqual(b['g1_spatial_predicted_previous'].tolist(),[0,1,0,1])
+                self.assertEqual(b['g1_spatial_feedback_unavailable_fraction'].item(),.5)
+
+    def test_disjoint_cache_roots_cover_all_training_datasets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roots=[Path(tmp)/'lane0',Path(tmp)/'lane1']
+            sources=[]
+            for index,root in enumerate(roots):
+                fp=f'fp{index}'
+                root.mkdir()
+                manifest={'schema':'g1_predicted_previous_v2','datasets':{
+                    fp:{'episodes':[],'entries':{},'total_episodes':1}},'denoising_steps':4,
+                    'feedback_policy':{'latest_checkpoint_step':0}}
+                commit_episode(root,manifest,{'step':0},'initial',fp,0,
+                    np.zeros((3,40,62),np.float32),np.zeros((3,40),np.float32),
+                    np.zeros((3,1),np.float32))
+                sources.append(SimpleNamespace(query_fingerprint=fp,
+                    episode_loader=SimpleNamespace(episode_lengths=[3])))
+            with patch.dict(os.environ,G1_SPATIAL_PREDICTED_PREVIOUS_CACHE=os.pathsep.join(map(str,roots))):
+                feedback=LateFeedback(SimpleNamespace(datasets=sources))
+                self.assertEqual(len(feedback.readers),2)
+                self.assertEqual(feedback.readers[query_id('fp0',-1,-1)].root,roots[0])
+                self.assertEqual(feedback.readers[query_id('fp1',-1,-1)].root,roots[1])
 
 if __name__=='__main__':unittest.main()
