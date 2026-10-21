@@ -88,7 +88,19 @@ def _load_qwen3vl_model(
             init_config_model,
             **_config_loader_kwargs(transformers_loading_kwargs),
         )
-        return Qwen3VLForConditionalGeneration(config).eval()
+        # The plain constructor silently drops the requested attention backend.
+        # In Qwen3-VL that turns vision FA2's packed variable-length operation
+        # into one SDPA call per image per layer. Use the Transformers config
+        # factory, preserving the plain constructor's default parameter dtype.
+        init_kwargs = dict(extra_kwargs)
+        init_kwargs["dtype"] = init_kwargs.pop("torch_dtype", torch.get_default_dtype())
+        model = Qwen3VLForConditionalGeneration._from_config(config, **init_kwargs).eval()
+        logger.warning(
+            "Config-only Qwen3-VL attention: vision=%s text=%s",
+            model.config.vision_config._attn_implementation,
+            model.config.text_config._attn_implementation,
+        )
+        return model
 
 
 def _is_gated_repo_error(exc: BaseException) -> bool:

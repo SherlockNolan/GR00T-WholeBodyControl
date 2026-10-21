@@ -47,6 +47,7 @@ def wait_for_safe_batch_admission():
         if healthy_samples<3:time.sleep(5 if healthy else 10)
 
 def build(args, checkpoint):
+    from gr00t.data.predicted_previous import validate_cache_state_contract
     # A checkpoint must have all indexed weight shards and processor metadata.
     index=checkpoint/'model.safetensors.index.json'
     files=sorted(set(json.loads(index.read_text())['weight_map'].values())) if index.exists() else ['model.safetensors']
@@ -63,6 +64,7 @@ def build(args, checkpoint):
     manifest={'schema':'g1_predicted_previous_v1','generation':generation,'checkpoint':signature,'complete':True,'denoising_steps':args.denoising_steps,'datasets':{}}
     jobs=[]
     for dataset in args.dataset_path:
+        validate_cache_state_contract(policy.model.action_head.config, configs, dataset)
         fingerprint=dataset_fingerprint(dataset)
         if fingerprint in manifest['datasets']: raise ValueError('Duplicate dataset fingerprint')
         episodes=[json.loads(s) for s in (dataset/'meta/episodes.jsonl').read_text().splitlines()]
@@ -145,6 +147,9 @@ def rolling(args):
             policy.model.action_head.config.g1_spatial_project_quat_each_denoising_step=True
             configs=deepcopy(policy.modality_configs)
             if not all(k in configs['action'].metadata_keys for k in KEYS):raise ValueError('Rolling checkpoint missing previous40 inputs')
+            from gr00t.data.predicted_previous import validate_cache_state_contract
+            for dataset in args.dataset_path:
+                validate_cache_state_contract(policy.model.action_head.config, configs, dataset)
             if jobs is None:
                 jobs={}
                 for dataset in args.dataset_path:

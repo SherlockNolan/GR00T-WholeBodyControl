@@ -299,6 +299,7 @@ def run(config: Config):
         bf16=config.training.bf16,
         tf32=config.training.tf32,
         gradient_checkpointing=config.training.gradient_checkpointing,
+        gradient_checkpointing_kwargs=({"use_reentrant": False} if os.environ.get("GROOT_FULL_MODEL_FINETUNE") == "1" else None),
         optim=config.training.optim,
         dataloader_num_workers=config.training.dataloader_num_workers,
         report_to="wandb" if config.training.use_wandb else "none",
@@ -408,3 +409,4 @@ def run(config: Config):
     if eval_dataset is not None and hasattr(eval_dataset, "close"):
         eval_dataset.close()
     logging.info("Training completed!")
+

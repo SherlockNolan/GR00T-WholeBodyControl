@@ -174,32 +174,55 @@ class LateFeedback:
         values = os.environ["G1_SPATIAL_PREDICTED_PREVIOUS_CACHE"].split(os.pathsep)
         if any(not value for value in values):
             raise ValueError("Empty predicted-previous cache root")
-        roots = [Path(value) for value in values]
-        root_by_fingerprint = {}
-        if len(roots) > 1:
-            import json
-            for root in roots:
-                manifest = json.loads((root / "manifest.json").read_text())
-                for fp in manifest["datasets"]:
-                    if fp in root_by_fingerprint:
-                        raise ValueError("Duplicate dataset in predicted-previous cache roots")
-                    root_by_fingerprint[fp] = root
-        for source in dataset.datasets:
-            fp = source.query_fingerprint
-            identity = query_id(fp, -1, -1)
-            if len(roots) > 1 and fp not in root_by_fingerprint:
-                raise ValueError("Missing dataset in predicted-previous cache roots")
-            self.readers[identity] = PredictedPreviousCache(
-                root_by_fingerprint[fp] if len(roots) > 1 else roots[0], fp)
-            self.lengths[identity] = source.episode_loader.episode_lengths
+        self.roots = [Path(value) for value in values]
+        self.sources = list(dataset.datasets)
+        self.allow_empty_bootstrap = int(os.environ.get(
+            "G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_START_STEP", "0")) > 0
+        for source in self.sources:
+            self.lengths[query_id(source.query_fingerprint, -1, -1)] = (
+                source.episode_loader.episode_lengths)
+        self._bind_readers()
         feedback_target_fraction(0)
         self.max_age = _feedback_max_age("G1_SPATIAL_FEEDBACK_MAX_AGE")
         self.last_refresh = -100
         self.rng = np.random.default_rng(9142+int(os.environ.get("RANK", "0")))
 
+    def _bind_readers(self):
+        """Attach fresh-run lanes when their first real checkpoint is committed."""
+        import json
+        root_by_fingerprint = {}
+        missing_manifest = False
+        for root in self.roots:
+            try:
+                manifest = json.loads((root / "manifest.json").read_text())
+            except FileNotFoundError:
+                if not self.allow_empty_bootstrap:
+                    raise
+                missing_manifest = True
+                continue
+            for fp in manifest["datasets"]:
+                if fp in root_by_fingerprint:
+                    raise ValueError("Duplicate dataset in predicted-previous cache roots")
+                root_by_fingerprint[fp] = root
+        for source in self.sources:
+            fp = source.query_fingerprint
+            identity = query_id(fp, -1, -1)
+            if fp not in root_by_fingerprint:
+                if missing_manifest:
+                    continue
+                raise ValueError("Missing dataset in predicted-previous cache roots")
+            root = root_by_fingerprint[fp]
+            if identity in self.readers:
+                if self.readers[identity].root != root:
+                    raise ValueError("Feedback dataset changed cache lane")
+                continue
+            self.readers[identity] = PredictedPreviousCache(root, fp)
+
     def apply(self, batch, step):
         import torch
         if step-self.last_refresh >= 25:
+            if len(self.readers) < len(self.sources):
+                self._bind_readers()
             for reader in self.readers.values():
                 reader.refresh(preserve=True)
             self.last_refresh = step
@@ -212,7 +235,9 @@ class LateFeedback:
         for i in range(n):
             if ids[i] != ids[i+n] or episodes[i] != episodes[i+n]:
                 raise ValueError("Feedback pair identity mismatch")
-            reader = self.readers[int(ids[i])]
+            reader = self.readers.get(int(ids[i]))
+            if reader is None:
+                continue
             ep = int(episodes[i])
             version = reader.episode_steps.get(ep, -1)
             if (ep in reader.available_episodes and version <= reader.latest_step and 0 <= step-version <= self.max_age

@@ -404,7 +404,7 @@ def _reset_tree(module: nn.Module) -> None:
 
 
 class G1SpatialRecedingV2Conditioner(nn.Module):
-    """Project five 79-D query-state frames into five DiT state tokens."""
+    """Project the explicitly configured1or5 state frames into matching tokens."""
 
     def __init__(
         self,
@@ -416,25 +416,25 @@ class G1SpatialRecedingV2Conditioner(nn.Module):
         zero_init: bool = False,
     ) -> None:
         super().__init__()
-        if int(condition_dim) != 79:
-            raise ValueError(f"Spatial v2 condition_dim={condition_dim}; expected 79")
-        if int(max_history_length) != 5:
+        if int(condition_dim) not in (23, 27, 30, 76, 79):
+            raise ValueError(f"Spatial v2 condition_dim={condition_dim}; expected explicit23,27,30,76or79")
+        if int(max_history_length) not in (1, 3, 5):
             raise ValueError(
-                f"Spatial v2 state history={max_history_length}; expected exactly five frames"
+                f"Spatial v2 state history={max_history_length}; expected explicit1,3or legacy5frames"
             )
-        self.condition_dim = 79
-        self.max_history_length = 5
+        self.condition_dim = int(condition_dim)
+        self.max_history_length = int(max_history_length)
         self.zero_init = bool(zero_init)
         self.frame_projector = nn.Sequential(
-            nn.LayerNorm(79),
-            nn.Linear(79, hidden_dim),
+            nn.LayerNorm(self.condition_dim),
+            nn.Linear(self.condition_dim, hidden_dim),
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.SiLU(),
             nn.LayerNorm(hidden_dim),
             nn.Linear(hidden_dim, output_dim),
         )
-        self.time_embedding = nn.Parameter(torch.zeros(1, 5, output_dim))
+        self.time_embedding = nn.Parameter(torch.zeros(1, self.max_history_length, output_dim))
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -445,9 +445,9 @@ class G1SpatialRecedingV2Conditioner(nn.Module):
             nn.init.zeros_(self.frame_projector[-1].bias)
 
     def forward(self, condition: torch.Tensor) -> torch.Tensor:
-        if condition.ndim != 3 or condition.shape[1:] != (5, 79):
+        if condition.ndim != 3 or condition.shape[1:] != (self.max_history_length, self.condition_dim):
             raise ValueError(
-                f"Spatial v2 state must be [B,5,79], got {tuple(condition.shape)}"
+                f"Spatial v2 state must be [B,{self.max_history_length},{self.condition_dim}], got {tuple(condition.shape)}"
             )
         projected = self.frame_projector(condition)
         return projected + self.time_embedding.to(projected)
@@ -666,3 +666,4 @@ def g1_spatial_receding_v2_physics_losses(
         acceleration_denominator = acceleration_denominator + valid.sum()
     losses["temporal_accel"] = acceleration_numerator / (acceleration_denominator + 1e-6)
     return losses
+

@@ -68,6 +68,23 @@ def extract_step_data(
     video_data = step_data.get("video", {})
     mask_data = step_data.get("mask", {})
     state_data = step_data.get("state", {})
+    # The raw row stores pelvis pose in THAT row's query anchor. All three
+    # historical poses must instead be expressed in THIS sample's anchor.
+    pose_key,rot_key='pelvis_heading_xy_world_z_pos','pelvis_heading_rot'
+    if pose_key in state_data or rot_key in state_data:
+        from gr00t.data.predicted_previous import reexpress_pelvis_history_in_query_anchor
+        if pose_key not in state_data or rot_key not in state_data:
+            raise ValueError('Ground pelvis history requires both position and xyzw rotation')
+        deltas=modality_configs['state'].delta_indices
+        if deltas not in ([0],[-2,-1,0]):raise ValueError('Ground pelvis state requires explicit current-only or legacy three-frame indices')
+        indices=[step_index+d for d in deltas]
+        if allow_padding:indices=np.clip(indices,0,len(episode_data)-1).tolist()
+        root_key,yaw_key='g1_spatial_v2_query_root_xyz','g1_spatial_v2_query_root_heading_yaw'
+        roots=np.stack([as_float32_array(v) for v in episode_data[root_key].iloc[indices]])
+        yaws=np.asarray(episode_data[yaw_key].iloc[indices],np.float64)
+        state_data[pose_key],state_data[rot_key]=reexpress_pelvis_history_in_query_anchor(
+            state_data[pose_key],state_data[rot_key],roots,yaws,
+            as_float32_array(episode_data[root_key].iloc[step_index]),float(episode_data[yaw_key].iloc[step_index]))
     action_data = step_data.get("action", {})
     language_data = step_data.get("language", {})
     assert len(language_data) == 1, f"Expected 1 language, got {len(language_data)}"

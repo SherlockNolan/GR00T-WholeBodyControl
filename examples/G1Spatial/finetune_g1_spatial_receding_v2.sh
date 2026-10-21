@@ -80,11 +80,11 @@ if [ "$G1_SPATIAL_ACTION_HORIZON" -ne "$expected_action_horizon" ]; then
     echo "Tracker/action ABI mismatch: tracker=$G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON requires action horizon $expected_action_horizon" >&2
     exit 2
 fi
-export G1_SPATIAL_STATE_DELTA_INDICES=-4,-3,-2,-1,0
-export G1_SPATIAL_STATE_HISTORY_LENGTH=5
+export G1_SPATIAL_STATE_DELTA_INDICES="${G1_SPATIAL_STATE_DELTA_INDICES:--4,-3,-2,-1,0}"
+export G1_SPATIAL_STATE_HISTORY_LENGTH="${G1_SPATIAL_STATE_HISTORY_LENGTH:-5}"
 export G1_SPATIAL_ALLOW_HISTORY_PADDING=1
-export G1_SPATIAL_CONDITION_DIM=79
-export G1_SPATIAL_CONDITION_SLICE=0:79
+export G1_SPATIAL_CONDITION_DIM="${G1_SPATIAL_CONDITION_DIM:-79}"
+export G1_SPATIAL_CONDITION_SLICE="${G1_SPATIAL_CONDITION_SLICE:-0:79}"
 export G1_SPATIAL_ZERO_INIT_CONDITIONER="${G1_SPATIAL_ZERO_INIT_CONDITIONER:-0}"
 export G1_SPATIAL_USE_RELATIVE_ACTION=0
 export G1_SPATIAL_ACTION_GROUPS_JSON='{"future_heading_xy_world_z_key_pos":18,"future_heading_key_rot":24,"extra_control_target":20}'
@@ -136,6 +136,7 @@ finetune_cmd=(
     --output-dir "$OUTPUT_DIR"
     --experiment-name "$EXPERIMENT_NAME"
     --modality-config-path examples/G1Spatial/g1_spatial_receding_v2_config.py
+    --shortest-image-edge "${SHORTEST_IMAGE_EDGE:-320}" --crop-fraction "${CROP_FRACTION:-1.0}"
 )
 extra_args=()
 if [ "$SKIP_WEIGHT_LOADING" = 1 ]; then extra_args+=(--skip-weight-loading); fi
@@ -146,7 +147,7 @@ if [ "$RESUME_FROM_CHECKPOINT" = 1 ]; then
     finetune_cmd+=(--resume-from-checkpoint)
 fi
 
-echo "[g1-spatial-v2] ABI: ${G1_SPATIAL_ACTION_HORIZON}x62 -> tracker ${G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON} at 0.02 s; five 79-D state frames"
+echo "[g1-spatial-v2] ABI: ${G1_SPATIAL_ACTION_HORIZON}x62 -> tracker ${G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON} at 0.02 s; ${G1_SPATIAL_STATE_HISTORY_LENGTH} current/history ${G1_SPATIAL_CONDITION_DIM}-D state frames"
 echo "[g1-spatial-v2] dataset: $DATASET_PATH"
 echo "[g1-spatial-v2] output: $OUTPUT_DIR"
 echo "[g1-spatial-v2] overlap consistency: $G1_SPATIAL_V2_OVERLAP_ENABLED"
@@ -166,3 +167,4 @@ if [ "$RUN_STATS" = 1 ]; then
     done
 fi
 USE_WANDB="$USE_WANDB" "${finetune_cmd[@]}"
+

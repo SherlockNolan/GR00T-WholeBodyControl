@@ -14,6 +14,69 @@ from gr00t.data.rolling_previous import commit_episode
 from gr00t.data.demand_previous import publish_demand, requested_jobs, LateFeedback, feedback_target_fraction, planned_indices
 
 class Tests(unittest.TestCase):
+    def test_fresh_two_lane_bootstrap_binds_real_cache_after_startup(self):
+        import torch
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = [Path(tmp) / 'lane0', Path(tmp) / 'lane1']
+            with patch.dict(os.environ, {
+                'G1_SPATIAL_PREDICTED_PREVIOUS_CACHE': os.pathsep.join(map(str, roots)),
+                'G1_SPATIAL_FEEDBACK_FRACTION': '1',
+                'G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_START_STEP': '5000',
+                'G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_STEPS': '5000',
+                'G1_SPATIAL_FEEDBACK_MAX_AGE': '6500',
+            }):
+                fps = ['first', 'second']
+                sources = [SimpleNamespace(query_fingerprint=fp,
+                           episode_loader=SimpleNamespace(episode_lengths=[3])) for fp in fps]
+                feedback = LateFeedback(SimpleNamespace(datasets=sources))
+                ids = [query_id(fp, -1, -1) for fp in fps]
+
+                def batch():
+                    return {
+                        'g1_spatial_consistency_pair_count': torch.tensor(2),
+                        'g1_spatial_feedback_dataset_id': torch.tensor(ids + ids),
+                        'g1_spatial_feedback_episode_index': torch.zeros(4, dtype=torch.int64),
+                        'g1_spatial_feedback_query_index': torch.tensor([1, 1, 2, 2]),
+                        'g1_spatial_previous_chunk_aligned_action': torch.ones(4, 40, 128) * 3,
+                        'g1_spatial_previous_chunk_valid_mask': torch.ones(4, 40),
+                        'g1_spatial_previous_chunk_available': torch.ones(4, 1),
+                        'g1_spatial_action_offset': torch.zeros(4, 128),
+                        'g1_spatial_action_scale': torch.ones(4, 128),
+                        'g1_spatial_predicted_previous': torch.zeros(4),
+                    }
+
+                early = batch()
+                feedback.apply(early, 0)
+                self.assertEqual(early['g1_spatial_predicted_previous'].sum(), 0)
+                self.assertTrue(torch.all(early['g1_spatial_previous_chunk_aligned_action'] == 3))
+                for lane, fp in enumerate(fps):
+                    manifest = {'schema': 'g1_predicted_previous_v2',
+                                'datasets': {fp: {'episodes': [], 'entries': {}, 'total_episodes': 1}},
+                                'feedback_policy': {'latest_checkpoint_step': 5000}}
+                    commit_episode(roots[lane], manifest, {'step': 5000}, f'real{lane}', fp, 0,
+                                   np.ones((3, 40, 62), np.float32) * (7 + lane),
+                                   np.ones((3, 40), np.float32), np.ones((3, 1), np.float32))
+                    mature = batch()
+                    feedback.apply(mature, 10000 + lane * 25)
+                    expected = [1, 0, 1, 0] if lane == 0 else [1, 1, 1, 1]
+                    self.assertEqual(mature['g1_spatial_predicted_previous'].tolist(), expected)
+                self.assertEqual(len(feedback.readers), 2)
+                torch.testing.assert_close(mature['g1_spatial_previous_chunk_aligned_action'][1, :, :62],
+                                           torch.ones(40, 62) * 8)
+                stale = batch()
+                feedback.apply(stale, 11501)
+                self.assertEqual(stale['g1_spatial_predicted_previous'].sum(), 0)
+
+    def test_continuation_still_requires_initial_cache_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'G1_SPATIAL_PREDICTED_PREVIOUS_CACHE': tmp,
+            'G1_SPATIAL_PREDICTED_PREVIOUS_RAMP_START_STEP': '0',
+        }):
+            source = SimpleNamespace(query_fingerprint='fp',
+                      episode_loader=SimpleNamespace(episode_lengths=[3]))
+            with self.assertRaises(FileNotFoundError):
+                LateFeedback(SimpleNamespace(datasets=[source]))
+
     def test_requested_prefix_refreshes_before_consumer_expiry(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
             'G1_SPATIAL_FEEDBACK_MAX_AGE': '6500',

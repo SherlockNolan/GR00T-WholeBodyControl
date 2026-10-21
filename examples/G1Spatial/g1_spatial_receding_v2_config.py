@@ -31,6 +31,10 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 G1_V2_OVERLAP_ENABLED = _env_bool("G1_SPATIAL_V2_OVERLAP_ENABLED", False)
+G1_STATE_GRAVITY_HANDS_ONLY = _env_bool("G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY", False)
+G1_STATE_PELVIS_ANCHOR_POSE = _env_bool("G1_SPATIAL_STATE_PELVIS_ANCHOR_POSE", False)
+if G1_STATE_PELVIS_ANCHOR_POSE and not G1_STATE_GRAVITY_HANDS_ONLY:
+    raise ValueError('Ground-anchor state27 requires the reduced measured-hands profile selector')
 G1_PREVIOUS_CHUNK_CONDITIONING = _env_bool(
     "G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING", False
 )
@@ -97,24 +101,24 @@ g1_spatial_receding_v2_config = {
     # 0.8 s.  It never changes the action label anchor at the current row.
     "video": ModalityConfig(
         delta_indices=list(range(1 - G1_VISUAL_HISTORY_FRAMES, 1)),
-        modality_keys=["ego_view"],
+        modality_keys=[v.strip() for v in os.environ.get("G1_SPATIAL_VIDEO_KEYS", "ego_view").split(",")],
     ),
     "state": ModalityConfig(
-        delta_indices=[-4, -3, -2, -1, 0],
-        modality_keys=[
+        delta_indices=[int(v) for v in os.environ.get("G1_SPATIAL_STATE_DELTA_INDICES", "-4,-3,-2,-1,0").split(",")],
+        modality_keys=["proprio", "wrist_pos", "hand_joint_pos"] if G1_STATE_GRAVITY_HANDS_ONLY else [
             "proprio",
             "heading_xy_world_z_key_pos",
             "heading_key_rot",
             "wrist_pos",
             "gripper_state",
         ],
-        mean_std_embedding_keys=[
+        mean_std_embedding_keys=["proprio", "wrist_pos", "hand_joint_pos"] if G1_STATE_GRAVITY_HANDS_ONLY else [
             "proprio",
             "heading_xy_world_z_key_pos",
             "wrist_pos",
             "gripper_state",
         ],
-        identity_embedding_keys=["heading_key_rot"],
+        identity_embedding_keys=[] if G1_STATE_GRAVITY_HANDS_ONLY else ["heading_key_rot"],
     ),
     "action": ModalityConfig(
         delta_indices=[0],
@@ -179,7 +183,18 @@ g1_spatial_receding_v2_config = {
 }
 
 
+if G1_STATE_PELVIS_ANCHOR_POSE:
+    state_config = g1_spatial_receding_v2_config['state']
+    if state_config.delta_indices != [0]:
+        raise ValueError('Ground-anchor state27 requires only current state [0]')
+    if g1_spatial_receding_v2_config['video'].delta_indices != [-2,-1,0]:
+        raise ValueError('Ground-anchor state27 retains temporal-3 images')
+    state_config.modality_keys = ['wrist_pos','hand_joint_pos','pelvis_heading_xy_world_z_pos','pelvis_heading_rot']
+    state_config.mean_std_embedding_keys = ['wrist_pos','hand_joint_pos','pelvis_heading_xy_world_z_pos']
+    state_config.identity_embedding_keys = ['pelvis_heading_rot']
+
 register_modality_config(
     g1_spatial_receding_v2_config,
     embodiment_tag=EmbodimentTag.NEW_EMBODIMENT,
 )
+

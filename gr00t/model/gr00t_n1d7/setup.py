@@ -285,7 +285,33 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 transformers_loading_kwargs=self.transformers_loading_kwargs,
             )
 
+        if os.environ.get("GROOT_FULL_MODEL_FINETUNE") == "1":
+            assert self.config.model.tune_llm and self.config.model.tune_visual
+            assert self.config.model.tune_projector and self.config.model.tune_diffusion_model
+            def audit_first_gradient(name):
+                seen = False
+                def hook(gradient):
+                    nonlocal seen
+                    if not seen:
+                        assert torch.isfinite(gradient).all(), f"Nonfinite full-model gradient: {name}"
+                        logging.info("FULL_MODEL_GRAD %s max_abs=%g", name, gradient.detach().abs().max().item())
+                        seen = True
+                    return gradient
+                return hook
+            for name, module in (("vision", model.backbone._visual_model()), ("language", model.backbone._language_model())):
+                assert module is not None
+                assert all(p.requires_grad for p in module.parameters()), f"Partially frozen {name}"
+                next(module.parameters()).register_hook(audit_first_gradient(name))
+            for group in ("backbone.", "action_head."):
+                count = sum(p.numel() for name, p in model.named_parameters() if name.startswith(group) and p.requires_grad)
+                assert count > 0, f"Full-model finetune unexpectedly froze {group}"
+                logging.info("FULL_MODEL_TRAINABLE %s %d", group, count)
+
         if os.environ.get("G1_ACTION_HEAD_ONLY") == "1":
+            if self.config.model.tune_llm or self.config.model.tune_visual:
+                raise ValueError('Action-head-only mode must disable visual and language tuning')
+            model.backbone.requires_grad_(False)
+            model.backbone.eval()
             unexpected = [
                 name
                 for name, parameter in model.named_parameters()
@@ -300,6 +326,18 @@ class Gr00tN1d7Pipeline(ModelPipeline):
             if not trainable:
                 raise RuntimeError("GR00T action-head-only comparison selected no trainable parameters")
             logging.info("GR00T action-head-only audit passed with %d tensors", len(trainable))
+            logging.info('ACTION_HEAD_ONLY_TRAINABLE backbone=0 action_head=%d',
+                         sum(p.numel() for p in model.action_head.parameters() if p.requires_grad))
+            seen = False
+            def audit_head_gradient(gradient):
+                nonlocal seen
+                if not seen:
+                    assert torch.isfinite(gradient).all(), 'Nonfinite action-head gradient'
+                    assert all(p.grad is None and not p.requires_grad for p in model.backbone.parameters())
+                    logging.info('ACTION_HEAD_ONLY_GRAD finite; backbone_frozen_no_grad; max_abs=%g',gradient.detach().abs().max().item())
+                    seen = True
+                return gradient
+            model.action_head.action_encoder.W1.W.register_hook(audit_head_gradient)
 
         if initialization_lock is not None:
             initialization_lock.close()
@@ -369,6 +407,7 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 # State augmentation overrides
                 exclude_state=self.model_config.exclude_state,
                 state_dropout_prob=processor_state_dropout_prob,
+                g1_spatial_state_noise=self.model_config.g1_spatial_state_noise,
                 temporal_image_dropout_probs=(
                     self.model_config.g1_spatial_temporal_image_dropout_probs
                     if bool(getattr(self.model_config, "use_g1_spatial_ref_head", False))
@@ -403,6 +442,7 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 # State augmentation
                 exclude_state=self.model_config.exclude_state,
                 state_dropout_prob=processor_state_dropout_prob,
+                g1_spatial_state_noise=self.model_config.g1_spatial_state_noise,
                 temporal_image_dropout_probs=(
                     self.model_config.g1_spatial_temporal_image_dropout_probs
                     if bool(getattr(self.model_config, "use_g1_spatial_ref_head", False))
@@ -440,3 +480,4 @@ class Gr00tN1d7Pipeline(ModelPipeline):
 
 
 register_model(Gr00tN1d7Config, Gr00tN1d7Pipeline)
+

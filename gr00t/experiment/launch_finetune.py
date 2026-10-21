@@ -178,6 +178,14 @@ if __name__ == "__main__":
     use_g1_spatial_absolute_previous40 = env_bool(
         "G1_SPATIAL_ABSOLUTE_PREVIOUS40", False
     )
+    use_g1_spatial_rtc = env_bool("G1_SPATIAL_RTC_ENABLED", False)
+    if use_g1_spatial_rtc:
+        if not use_g1_spatial_absolute_previous40 or use_g1_spatial_residual_previous40:
+            raise ValueError("RTC requires direct absolute previous40 transport")
+        if env_int("G1_SPATIAL_RTC_PREFIX_STEPS", 20) != 20:
+            raise ValueError("This RTC contract fixes prefix length at20 ticks")
+        if env_float("G1_SPATIAL_FEEDBACK_FRACTION", 0) != 0 or env_float("G1_SPATIAL_PREDICTED_PREVIOUS_PROBABILITY", 0) != 0:
+            raise ValueError("RTC must not run with external/eager predicted-previous injection")
     if use_g1_spatial_residual_previous40 and use_g1_spatial_absolute_previous40:
         raise ValueError(
             "G1_SPATIAL_RESIDUAL_PREVIOUS40 and G1_SPATIAL_ABSOLUTE_PREVIOUS40 "
@@ -222,6 +230,9 @@ if __name__ == "__main__":
         )
         config.model.g1_spatial_residual_previous40 = use_g1_spatial_residual_previous40
         config.model.g1_spatial_absolute_previous40 = use_g1_spatial_absolute_previous40
+        config.model.g1_spatial_rtc_enabled = use_g1_spatial_rtc
+        config.model.g1_spatial_rtc_prefix_steps = 20
+        config.model.g1_spatial_rtc_training_prefix_source = "demonstration"
         config.model.g1_spatial_previous_chunk_horizon = env_int(
             "G1_SPATIAL_PREVIOUS_CHUNK_HORIZON",
             40 if use_g1_spatial_overlap40_condition else 0,
@@ -469,6 +480,19 @@ if __name__ == "__main__":
         config.model.g1_spatial_state_rotation_end = env_int(
             "G1_SPATIAL_STATE_ROTATION_END", 71
         )
+        config.model.g1_spatial_state_gravity_hands_only = env_bool("G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY")
+        config.model.g1_spatial_state_pelvis_anchor_pose = env_bool("G1_SPATIAL_STATE_PELVIS_ANCHOR_POSE")
+        from gr00t.data.state_action.g1_state_noise import validate_state_noise
+        config.model.g1_spatial_state_noise = validate_state_noise(
+            __import__('json').loads(os.environ.get('G1_SPATIAL_STATE_NOISE_JSON', '{}')))
+        if config.model.g1_spatial_state_noise and not config.model.g1_spatial_state_pelvis_anchor_pose:
+            raise ValueError('Physical state noise requires current ground-anchor state27')
+        if config.model.g1_spatial_state_pelvis_anchor_pose and not config.model.g1_spatial_state_gravity_hands_only:
+            raise ValueError('Ground-anchor state30 requires measured gravity/hands')
+        config.model.g1_spatial_rotation_flow_reference = "identity" if config.model.g1_spatial_state_gravity_hands_only else "measured_key_rotations"
+        config.model.g1_spatial_query_anchor_source = os.environ.get("G1_SPATIAL_QUERY_ANCHOR_SOURCE", "measured_pelvis")
+        if config.model.g1_spatial_query_anchor_source not in ("measured_pelvis", "reference_pelvis"):
+            raise ValueError("Unknown G1_SPATIAL_QUERY_ANCHOR_SOURCE")
         config.model.g1_spatial_state_gripper_start = env_int(
             "G1_SPATIAL_STATE_GRIPPER_START", 77
         )
@@ -663,14 +687,19 @@ if __name__ == "__main__":
                 "future_heading_key_rot": 24,
                 "extra_control_target": 20,
             }
+            expected_history = env_int_list_len("G1_SPATIAL_STATE_DELTA_INDICES", 5)
+            if expected_history not in (1, 3, 5):
+                raise ValueError("Spatial state supports explicit history1,3or legacy5frames")
+            if config.model.g1_spatial_state_pelvis_anchor_pose and expected_history != 1:
+                raise ValueError('Ground-anchor state27 requires current state only')
             checks = {
                 "max_action_dim": (config.model.max_action_dim, 62),
                 "action_horizon": (
                     config.model.action_horizon,
                     g1_spatial_expected_action_horizon,
                 ),
-                "state_history_length": (config.model.state_history_length, 5),
-                "g1_spatial_condition_dim": (config.model.g1_spatial_condition_dim, 79),
+                "state_history_length": (config.model.state_history_length, expected_history),
+                "g1_spatial_condition_dim": (config.model.g1_spatial_condition_dim, 27 if config.model.g1_spatial_state_pelvis_anchor_pose else 23 if env_bool("G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY") else 76 if env_bool("G1_SPATIAL_STATE_POSITION_ROTATION_ONLY") else 79),
                 "g1_spatial_reference_step_s": (
                     config.model.g1_spatial_reference_step_s,
                     0.02,
@@ -704,6 +733,10 @@ if __name__ == "__main__":
     config.training.lr_scheduler_type = ft_config.lr_scheduler_type
     config.training.lr_scheduler_min_lr = ft_config.lr_scheduler_min_lr
     config.training.gradient_accumulation_steps = ft_config.gradient_accumulation_steps
+    if os.environ.get("GROOT_FULL_MODEL_FINETUNE") == "1":
+        assert ft_config.tune_llm and ft_config.tune_visual and ft_config.tune_projector and ft_config.tune_diffusion_model
+        assert config.model.state_history_length == 1
+        config.training.gradient_checkpointing = True
     config.training.output_dir = ft_config.output_dir
     config.training.logging_steps = env_int(
         "LOGGING_STEPS",
@@ -729,3 +762,4 @@ if __name__ == "__main__":
     config.training.skip_weight_loading = ft_config.skip_weight_loading
 
     run(config)
+

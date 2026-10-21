@@ -27,6 +27,9 @@ from transformers.feature_extraction_utils import BatchFeature
 import tree
 
 from gr00t.configs.model.gr00t_n1d7 import Gr00tN1d7Config
+from gr00t.model.modules.g1_spatial_rtc import (
+    prepare_rtc_prefix, clamp_rtc_prefix, rtc_token_timesteps, rtc_suffix_loss_mask,
+)
 from gr00t.model.modules.g1_query_loss_priority import query_loss_priority
 from gr00t.model.modules.dit import AlternateVLDiT, DiT, SelfAttentionTransformer
 from gr00t.model.modules.embodiment_conditioned_mlp import (
@@ -260,6 +263,11 @@ class Gr00tN1d7ActionHead(nn.Module):
         absolute_previous40 = bool(
             getattr(config, "g1_spatial_absolute_previous40", False)
         )
+        if bool(getattr(config, "g1_spatial_rtc_enabled", False)):
+            if (not absolute_previous40 or residual_previous40
+                or int(getattr(config, "g1_spatial_rtc_prefix_steps", 20)) != 20
+                or getattr(config, "g1_spatial_rtc_training_prefix_source", "demonstration") != "demonstration"):
+                raise ValueError("RTC requires absolute previous40 transport, prefix20 and demonstrated training prefixes")
         if residual_previous40 and absolute_previous40:
             raise ValueError("Residual and absolute Spatial previous40 modes are mutually exclusive")
         overlap40_condition = residual_previous40 or absolute_previous40
@@ -490,6 +498,19 @@ class Gr00tN1d7ActionHead(nn.Module):
     def _g1_current_heading_key_rotations(self, state_history: torch.Tensor) -> torch.Tensor:
         """Return current-frame G1 yaw-heading xyzw rotations as [B,K,4]."""
 
+        if bool(getattr(self.config, "g1_spatial_state_gravity_hands_only", False)):
+            # Explicit generation reference, NOT measured/estimated six-point
+            # rotations. Shared by training and inference: no removed state
+            # is recovered from metadata, labels, FK, or hidden side inputs.
+            if getattr(self.config, "g1_spatial_rotation_flow_reference", None) != "identity":
+                raise ValueError("State23 requires the same identity SO(3) source at train/inference")
+            expected_width = 27 if bool(getattr(self.config, 'g1_spatial_state_pelvis_anchor_pose', False)) else 23
+            expected_history = 1
+            if self.config.g1_spatial_condition_dim != expected_width or state_history.shape[1] != expected_history:
+                raise ValueError(f"Gravity/hands profile requires {expected_history} frames with {expected_width} effective channels")
+            identity = state_history.new_zeros((state_history.shape[0], 6, 4))
+            identity[..., 3] = 1
+            return identity
         start = int(getattr(self.config, "g1_spatial_state_rotation_start", 47))
         end = int(getattr(self.config, "g1_spatial_state_rotation_end", 71))
         values = state_history[:, -1, start:end]
@@ -579,7 +600,7 @@ class Gr00tN1d7ActionHead(nn.Module):
             previous.shape[0], device=previous.device, dtype=torch.bool
         )
         dropped_samples = torch.zeros_like(noisy_samples)
-        if overlap40_condition and self.training:
+        if overlap40_condition and self.training and not bool(getattr(self.config, "g1_spatial_rtc_enabled", False)):
             dropout_probability = float(
                 getattr(self.config, "g1_spatial_previous_chunk_dropout_prob", 0.10)
             )
@@ -701,6 +722,9 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         if prepared is None:
             return None
+        if bool(getattr(self.config, "g1_spatial_rtc_enabled", False)):
+            # Transport is reused, but never append the old40 condition tokens.
+            return None
         previous = prepared["previous"]
         valid = prepared["valid"]
         available = prepared["available"]
@@ -802,6 +826,8 @@ class Gr00tN1d7ActionHead(nn.Module):
         prepared_previous = self._prepare_g1_previous_chunk_condition(
             action_input, state_history
         )
+        rtc_enabled = bool(getattr(self.config, "g1_spatial_rtc_enabled", False))
+        rtc_prefix, rtc_mask = (prepare_rtc_prefix(prepared_previous) if rtc_enabled else (None, None))
         previous_chunk_features = self._encode_g1_previous_chunk_condition(
             prepared_previous, embodiment_id
         )
@@ -904,7 +930,11 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         # Convert (continuous) t -> discrete if needed
         t_discretized = (t[:, 0, 0] * self.num_timestep_buckets).long()
-        action_features = self.action_encoder(noisy_trajectory, t_discretized, embodiment_id)
+        action_timesteps = t_discretized
+        if rtc_enabled:
+            noisy_trajectory = clamp_rtc_prefix(noisy_trajectory, rtc_prefix, rtc_mask)
+            action_timesteps = rtc_token_timesteps(t_discretized, rtc_mask, self.num_timestep_buckets)
+        action_features = self.action_encoder(noisy_trajectory, action_timesteps, embodiment_id)
         if self.g1_spatial_action_groups is not None:
             _require_finite_g1_tensor("action_features", action_features)
 
@@ -919,6 +949,8 @@ class Gr00tN1d7ActionHead(nn.Module):
         if self.g1_spatial_action_groups is not None:
             _require_finite_g1_tensor("state_action_embeddings", sa_embs)
         vl_attn_mask = backbone_output.backbone_attention_mask
+        dit_timesteps = (rtc_token_timesteps(t_discretized, rtc_mask, self.num_timestep_buckets,
+                                            state_tokens=state_features.shape[1]) if rtc_enabled else t_discretized)
 
         if self.config.use_alternate_vl_dit:
             image_mask = backbone_output.image_mask
@@ -927,7 +959,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                 hidden_states=sa_embs,
                 encoder_hidden_states=vl_embeds,
                 encoder_attention_mask=vl_attn_mask,
-                timestep=t_discretized,
+                timestep=dit_timesteps,
                 return_all_hidden_states=True,
                 image_mask=image_mask,
                 backbone_attention_mask=backbone_attention_mask,
@@ -937,7 +969,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                 hidden_states=sa_embs,
                 encoder_hidden_states=vl_embeds,
                 encoder_attention_mask=vl_attn_mask,
-                timestep=t_discretized,
+                timestep=dit_timesteps,
                 return_all_hidden_states=True,
             )
 
@@ -1001,6 +1033,10 @@ class Gr00tN1d7ActionHead(nn.Module):
                     "and hand joints. "
                     f"Invalid [batch, timestep] entries: {locations[:16]}"
                 )
+        # Validate the original dataset mask above; only RTC may exclude the
+        # known prefix, consistently across ALL primary/physical/overlap losses.
+        if rtc_enabled:
+            action_mask = rtc_suffix_loss_mask(action_mask, rtc_mask)
         loss_weight = getattr(self, "g1_spatial_action_loss_weight", None)
         raw_action_loss = F.mse_loss(pred_actions, velocity, reduction="none")
         if self.g1_spatial_action_groups is not None:
@@ -1040,7 +1076,12 @@ class Gr00tN1d7ActionHead(nn.Module):
             "mask/action_count": action_mask.sum().detach(),
             "mask/action_fraction": action_mask.to(dtype=torch.float32).mean().detach(),
         }
-        if prepared_previous is not None and (
+        if rtc_enabled:
+            loss_metrics["metric/rtc/prefix_steps_mean"] = rtc_mask.float().sum(dim=1).mean().detach()
+            loss_metrics["metric/rtc/conditioned_fraction"] = rtc_mask.any(dim=1).float().mean().detach()
+            loss_metrics["metric/rtc/supervised_steps_mean"] = (action_mask[..., :62].amax(dim=-1) > .5).float().sum(dim=1).mean().detach()
+            loss_metrics["metric/rtc/external_cache_enabled"] = actions.new_zeros(())
+        if not rtc_enabled and prepared_previous is not None and (
             residual_previous40
             or bool(getattr(self.config, "g1_spatial_absolute_previous40", False))
         ):
@@ -1090,6 +1131,9 @@ class Gr00tN1d7ActionHead(nn.Module):
             loss_metrics["mask/g1_supervised_horizon_steps"] = torch.as_tensor(
                 actions.shape[1], device=actions.device, dtype=torch.float32
             )
+            if rtc_enabled:
+                loss_metrics["mask/g1_total_horizon_steps"] = loss_metrics["mask/g1_supervised_horizon_steps"]
+                loss_metrics["mask/g1_supervised_horizon_steps"] = loss_metrics["metric/rtc/supervised_steps_mean"]
         if self.g1_spatial_action_groups is not None:
             slices = action_group_slices(self.g1_spatial_action_groups)
             for name, group_slice in slices.items():
@@ -1141,6 +1185,8 @@ class Gr00tN1d7ActionHead(nn.Module):
             action_estimate[..., rotation_slice] = rotation_endpoint.reshape(
                 *actions.shape[:-1], rotation_slice.stop - rotation_slice.start
             ).to(dtype=action_estimate.dtype)
+            if rtc_enabled:
+                action_estimate = clamp_rtc_prefix(action_estimate, rtc_prefix, rtc_mask)
             if residual_previous40:
                 # The vector field and SO(3) tangent flow above live in
                 # residual space.  From here onward every physics, imitation
@@ -1895,8 +1941,17 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         dt = 1.0 / self.num_inference_timesteps
         vel_strength = torch.ones_like(actions)
+        rtc_enabled = bool(getattr(self.config, "g1_spatial_rtc_enabled", False))
+        rtc_prefix, rtc_mask = None, None
+        if rtc_enabled:
+            if "action" in action_input:
+                raise ValueError("Spatial training-time RTC accepts aligned previous metadata, not raw action/legacy RTC options")
+            prepared = self._prepare_g1_previous_chunk_condition(action_input, action_input.state)
+            rtc_prefix, rtc_mask = prepare_rtc_prefix(prepared)
+            actions = clamp_rtc_prefix(actions, rtc_prefix, rtc_mask)
+            vel_strength = vel_strength * (~rtc_mask).unsqueeze(-1)
 
-        if "action" in action_input:
+        if not rtc_enabled and "action" in action_input:
             # If action in input when doing get action, it means we want to use RTC.
             # action_horizon is the action horizon of the input action.
             # rtc_overlap_steps is the number of steps to overlap with the previous action chunks.
@@ -1943,7 +1998,11 @@ class Gr00tN1d7ActionHead(nn.Module):
             timesteps_tensor = torch.full(
                 size=(batch_size,), fill_value=t_discretized, device=device
             )
-            action_features = self.action_encoder(actions, timesteps_tensor, embodiment_id)
+            action_timesteps = timesteps_tensor
+            if rtc_enabled:
+                actions = clamp_rtc_prefix(actions, rtc_prefix, rtc_mask)
+                action_timesteps = rtc_token_timesteps(timesteps_tensor, rtc_mask, self.num_timestep_buckets)
+            action_features = self.action_encoder(actions, action_timesteps, embodiment_id)
             # Add position embedding.
             if self.config.add_pos_embed:
                 pos_ids = torch.arange(action_features.shape[1], dtype=torch.long, device=device)
@@ -1952,13 +2011,15 @@ class Gr00tN1d7ActionHead(nn.Module):
 
             # Join vision, language, state and action embedding along sequence dimension.
             sa_embs = torch.cat((state_features, action_features), dim=1)
+            dit_timesteps = (rtc_token_timesteps(timesteps_tensor, rtc_mask, self.num_timestep_buckets,
+                                                state_tokens=state_features.shape[1]) if rtc_enabled else timesteps_tensor)
 
             # Run model forward.
             if self.config.use_alternate_vl_dit:
                 model_output = self.model(
                     hidden_states=sa_embs,
                     encoder_hidden_states=vl_embeds,
-                    timestep=timesteps_tensor,
+                    timestep=dit_timesteps,
                     image_mask=backbone_output.image_mask,
                     backbone_attention_mask=backbone_output.backbone_attention_mask,
                 )
@@ -1966,7 +2027,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                 model_output = self.model(
                     hidden_states=sa_embs,
                     encoder_hidden_states=vl_embeds,
-                    timestep=timesteps_tensor,
+                    timestep=dit_timesteps,
                 )
             pred = self.action_decoder(model_output, embodiment_id)
 
@@ -2004,6 +2065,9 @@ class Gr00tN1d7ActionHead(nn.Module):
             actions[..., rotation_slice] = rotations.reshape(
                 batch_size, self.action_horizon, rotation_width
             )
+            if rtc_enabled:
+                # Hard equality after every Euclidean/SO(3) integration step.
+                actions = clamp_rtc_prefix(actions, rtc_prefix, rtc_mask)
 
         actions = finalize_receding_v2_action_output(
             actions,

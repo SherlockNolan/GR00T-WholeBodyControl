@@ -145,6 +145,11 @@ class Gr00tN1d7Config(PretrainedConfig):
     # flag; keeping it explicit prevents an accidental fallback to the legacy
     # padded 60-token previous_chunk_v1 contract.
     g1_spatial_absolute_previous40: bool = False
+    # Reuses aligned previous40 as transport, NOT as extra condition tokens.
+    # Training-time RTC freezes only its first20 rows in the action stream.
+    g1_spatial_rtc_enabled: bool = False
+    g1_spatial_rtc_prefix_steps: int = 20
+    g1_spatial_rtc_training_prefix_source: str = "demonstration"
     g1_spatial_previous_chunk_horizon: int = 0
     g1_spatial_previous_chunk_abi: str = ""
     g1_spatial_rotation_residual_convention: str = ""
@@ -198,6 +203,11 @@ class Gr00tN1d7Config(PretrainedConfig):
     # flow starts from a wrapped Gaussian around these poses, not Haar SO(3).
     g1_spatial_state_rotation_start: int = 47
     g1_spatial_state_rotation_end: int = 71
+    g1_spatial_state_gravity_hands_only: bool = False
+    g1_spatial_state_pelvis_anchor_pose: bool = False
+    g1_spatial_state_noise: dict = field(default_factory=dict)
+    g1_spatial_rotation_flow_reference: str = "measured_key_rotations"
+    g1_spatial_query_anchor_source: str = "measured_pelvis"
     # The shared trajectory conditioner reads all 79 semantic dimensions. The
     # final two values are current left/right closure and are needed now that
     # hand pose is part of the same diffusion trajectory instead of a side head.

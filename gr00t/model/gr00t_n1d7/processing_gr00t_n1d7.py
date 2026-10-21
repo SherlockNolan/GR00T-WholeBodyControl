@@ -36,6 +36,7 @@ from gr00t.configs.data.embodiment_configs import ModalityConfig
 from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.data.interfaces import BaseProcessor
 from gr00t.data.state_action.state_action_processor import StateActionProcessor
+from gr00t.data.state_action.g1_state_noise import augment_ground_state27, validate_state_noise
 from gr00t.data.utils import parse_modality_configs, to_json_serializable
 
 from .image_augmentations import (
@@ -309,6 +310,7 @@ class Gr00tN1d7Processor(BaseProcessor):
         # State augmentation
         exclude_state: bool = False,
         state_dropout_prob: float = 0.0,
+        g1_spatial_state_noise: dict | None = None,
         # Spatial temporal-image robustness.  Historical frames may be
         # replaced by the next newer frame during training, simulating a
         # missing/stale camera sample without ever dropping the current image.
@@ -340,6 +342,7 @@ class Gr00tN1d7Processor(BaseProcessor):
         # State augmentation settings
         self.exclude_state = exclude_state
         self.state_dropout_prob = state_dropout_prob
+        self.g1_spatial_state_noise = validate_state_noise(g1_spatial_state_noise)
         self.temporal_image_dropout_probs = [
             float(value) for value in (temporal_image_dropout_probs or [])
         ]
@@ -773,6 +776,18 @@ class Gr00tN1d7Processor(BaseProcessor):
             normalized_actions = None
             action_mask = None
 
+        # Only conditioning sees observation noise. Labels and any relative
+        # action conversion above ALWAYS use the clean measured state.
+        if self.training and self.g1_spatial_state_noise:
+            noisy_state = augment_ground_state27(
+                state_data, self.g1_spatial_state_noise, training=True)
+            norm_state_dict = self.state_action_processor.apply_state(
+                noisy_state, embodiment_tag.value)
+            if not getattr(self, '_g1_state_noise_audited', False):
+                logger.warning('G1_STATE_NOISE_ACTIVE physical_before_normalization train_only '
+                               'xyzw_left_SO3_anchor %s', self.g1_spatial_state_noise)
+                self._g1_state_noise_audited = True
+
         # Concatenate states with optional dropout/noise augmentation
         state_keys = self.modality_configs[embodiment_tag.value]["state"].modality_keys
         exclude_state = self.exclude_state or getattr(
@@ -1154,6 +1169,7 @@ class Gr00tN1d7Processor(BaseProcessor):
                 # State augmentation
                 "exclude_state": self.exclude_state,
                 "state_dropout_prob": self.state_dropout_prob,
+                "g1_spatial_state_noise": self.g1_spatial_state_noise,
                 "temporal_image_dropout_probs": self.temporal_image_dropout_probs,
             },
         }
@@ -1247,6 +1263,7 @@ class Gr00tN1d7Processor(BaseProcessor):
                 "use_relative_action",
                 "exclude_state",
                 "state_dropout_prob",
+                "g1_spatial_state_noise",
                 "temporal_image_dropout_probs",
                 "use_mean_std",
                 "model_name",

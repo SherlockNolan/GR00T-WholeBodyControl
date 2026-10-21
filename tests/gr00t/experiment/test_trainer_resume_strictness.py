@@ -29,13 +29,12 @@ must hard-fail.
 
 from pathlib import Path
 
-from gr00t.experiment.trainer import Gr00tTrainer, ResumeSaveIntervalCallback
+from gr00t.experiment.trainer import Gr00tTrainer
 import pytest
 import torch
 from torch import nn
 from torch.utils.data import Dataset
 from transformers import TrainingArguments
-from transformers.trainer_callback import TrainerControl, TrainerState
 
 
 pytestmark = pytest.mark.serial
@@ -115,20 +114,3 @@ def test_raises_when_resume_true_and_only_non_checkpoint_subdirs(tmp_path):
     trainer = _make_trainer(tmp_path)
     with pytest.raises(ValueError, match="No valid checkpoint found"):
         trainer.train(resume_from_checkpoint=True)
-
-
-def test_resume_save_interval_overrides_loaded_trainer_state(tmp_path):
-    args = TrainingArguments(output_dir=str(tmp_path), save_steps=3000, report_to="none")
-    state = TrainerState(global_step=6000, save_steps=1000)
-    control = TrainerControl()
-    ResumeSaveIntervalCallback(3000).on_train_begin(args, state, control)
-    assert state.save_steps == 3000
-    assert state.global_step == 6000
-
-
-def test_resume_save_interval_rejects_fresh_run(tmp_path):
-    args = TrainingArguments(output_dir=str(tmp_path), save_steps=3000, report_to="none")
-    with pytest.raises(ValueError, match="matching resumed run"):
-        ResumeSaveIntervalCallback(3000).on_train_begin(
-            args, TrainerState(global_step=0, save_steps=1000), TrainerControl()
-        )

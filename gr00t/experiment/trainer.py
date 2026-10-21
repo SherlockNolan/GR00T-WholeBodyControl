@@ -43,6 +43,28 @@ from transformers.trainer import TRAINER_STATE_NAME, Trainer, TrainerState, get_
 from transformers.trainer_callback import TrainerCallback
 
 
+def gather_component_metrics(metrics, device, gather):
+    """Reduce all scalar log metrics in one collective, without touching loss.
+
+    Keep a leading rank dimension so gathering produces [world, metrics],
+    including the one-metric case. Sorting fixes collective order on all ranks.
+    """
+    names, values = [], []
+    for name, value in sorted(metrics.items()):
+        if value is None:
+            continue
+        if not torch.is_tensor(value):
+            value = torch.tensor(float(value), device=device)
+        if value.numel() != 1:
+            continue
+        names.append(name)
+        values.append(value.detach().to(device=device, dtype=torch.float32).reshape(()))
+    if not values:
+        return {}
+    averaged = gather(torch.stack(values).unsqueeze(0)).mean(dim=0).cpu().tolist()
+    return {f"component/{name}": value for name, value in zip(names, averaged)}
+
+
 class ProfCallback(TrainerCallback):
     def __init__(self, prof):
         self.prof = prof
@@ -286,6 +308,28 @@ class Gr00tTrainer(Trainer):
                 if not set(self._importance_ema_scores).issubset(catalog_ids):
                     raise ValueError("Query importance state belongs to another training dataset")
             self.add_callback(ImportanceFlushCallback(self))
+
+    def _load_optimizer_and_scheduler(self, checkpoint):
+        if checkpoint is None or os.environ.get('GROOT_RESUME_ACTION_HEAD_FROM_FULL') != '1':
+            return super()._load_optimizer_and_scheduler(checkpoint)
+        if (os.environ.get('G1_ACTION_HEAD_ONLY') != '1' or self.is_deepspeed_enabled
+            or self.is_fsdp_enabled or str(self.args.optim.value) != 'adamw_torch'):
+            raise ValueError('Full-to-head optimizer migration supports only audited head-only AdamW/DDP')
+        from gr00t.experiment.action_head_resume import prepare_action_head_optimizer_view
+        view = Path(self.args.output_dir)/'action_head_optimizer_resume'
+        if self.accelerator.is_main_process:
+            receipt = prepare_action_head_optimizer_view(checkpoint,view,self.model,self.optimizer,
+                                                        self.get_decay_parameter_names(self.model))
+            logging.info('ACTION_HEAD_OPTIMIZER_SUBSET %s', {k:v for k,v in receipt.items() if k!='target_names'})
+        self.accelerator.wait_for_everyone()
+        # Reuse HF loading for AdamW and the original scheduler. Model/TrainerState
+        # and per-rank RNG still restore from the untouched original checkpoint.
+        super()._load_optimizer_and_scheduler(str(view))
+        expected = int(os.environ['GROOT_EXPECTED_RESUME_STEP'])
+        if self.lr_scheduler.last_epoch != expected:
+            raise ValueError('Head-only transition lost the original scheduler step')
+        logging.info('ACTION_HEAD_OPTIMIZER_RESUMED step=%s groups=%s lr=%s', expected,
+                     [len(g['params']) for g in self.optimizer.param_groups],self.lr_scheduler.get_last_lr())
 
     def _flush_importance_feedback(self):
         if not self._importance_enabled:
@@ -596,17 +640,9 @@ class Gr00tTrainer(Trainer):
             and isinstance(outputs, dict)
             and "loss_metrics" in outputs
         ):
-            component_logs: dict[str, float] = {}
-            for name, value in outputs["loss_metrics"].items():
-                if value is None:
-                    continue
-                if not torch.is_tensor(value):
-                    value = torch.tensor(float(value), device=loss.device)
-                if value.numel() != 1:
-                    continue
-                scalar = value.detach().to(device=loss.device, dtype=torch.float32)
-                scalar_mean = self._nested_gather(scalar).mean().item()
-                component_logs[f"component/{name}"] = scalar_mean
+            component_logs = gather_component_metrics(
+                outputs["loss_metrics"], loss.device, self._nested_gather
+            )
 
             if component_logs and self.args.local_rank in (-1, 0):
                 self.log(component_logs)

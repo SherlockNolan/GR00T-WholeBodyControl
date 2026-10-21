@@ -24,6 +24,19 @@ EXPECTED_STATE_GROUPS = {
     "wrist_pos": 6,
     "gripper_state": 2,
 }
+POSITION_ROTATION_ONLY = os.environ.get("G1_SPATIAL_STATE_POSITION_ROTATION_ONLY") == "1"
+GRAVITY_HANDS_ONLY = os.environ.get("G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY") == "1"
+PELVIS_ANCHOR_POSE = os.environ.get("G1_SPATIAL_STATE_PELVIS_ANCHOR_POSE") == "1"
+if PELVIS_ANCHOR_POSE and not GRAVITY_HANDS_ONLY:
+    raise ValueError('Ground-anchor state27 requires the reduced measured-hands profile selector')
+if POSITION_ROTATION_ONLY:
+    EXPECTED_STATE_GROUPS["proprio"] = 26
+if GRAVITY_HANDS_ONLY:
+    EXPECTED_STATE_GROUPS = {"proprio": 3, "wrist_pos": 6, "hand_joint_pos": 14}
+    if PELVIS_ANCHOR_POSE:
+        EXPECTED_STATE_GROUPS = {"wrist_pos":6,"hand_joint_pos":14}
+        EXPECTED_STATE_GROUPS.update(pelvis_heading_xy_world_z_pos=3,pelvis_heading_rot=4)
+
 TRACKER_WINDOW_HORIZON = int(
     os.environ.get("G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON", "10")
 )
@@ -148,6 +161,11 @@ def validate_dataset(
             f"Spatial v2 dataset manifest is missing: {manifest_path}; refusing a v1 dataset"
         )
     manifest = _read_json(manifest_path)
+    expected_anchor = os.environ.get("G1_SPATIAL_QUERY_ANCHOR_SOURCE", "measured_pelvis")
+    if expected_anchor not in ("measured_pelvis", "reference_pelvis"):
+        raise ValueError("Unknown G1_SPATIAL_QUERY_ANCHOR_SOURCE")
+    if manifest.get("query_anchor_source", "measured_pelvis") != expected_anchor:
+        raise ValueError("Dataset/training query_anchor_source mismatch")
     expected_contract = dict(EXPECTED)
     allow_unused_previous_superset = (
         os.environ.get("G1_SPATIAL_ALLOW_UNUSED_PREVIOUS_DATASET_FIELDS", "0")
@@ -275,6 +293,26 @@ def validate_dataset(
         raise ValueError(
             f"dataset action_groups={manifest.get('action_groups')!r}; expected {EXPECTED_GROUPS!r}"
         )
+    if POSITION_ROTATION_ONLY:
+        if manifest.get("state_profile") != "position_rotation_only_v1" or manifest.get("effective_state_dim") != 76 or manifest.get("state_contains_velocity") is not False or manifest.get("state_history") != 1:
+            raise ValueError("Expected explicit current-only position/rotation76 state manifest")
+    if GRAVITY_HANDS_ONLY:
+        profile='hands_pelvis_ground27_v1' if PELVIS_ANCHOR_POSE else 'gravity_hands_joint23_v1'
+        width=27 if PELVIS_ANCHOR_POSE else 23
+        if (manifest.get("state_profile") != profile or manifest.get("effective_state_dim") != width
+                or manifest.get("state_contains_velocity") is not False or manifest.get("state_history") != 1
+                or manifest.get("state_contains_keypoint_pose") is not False
+                or manifest.get("state_measured_hand_joint_angles") is not True
+                or manifest.get("rotation_flow_reference") != "identity"):
+            raise ValueError("Expected explicit measured gravity/wrist/finger23 state manifest")
+        if PELVIS_ANCHOR_POSE and (
+                manifest.get('state_contains_pelvis_anchor_pose') is not True
+                or manifest.get('state_pose_anchor_frame') != 'query_ground_xy_yaw_v1'
+                or manifest.get('state_pose_anchor_z') != 0.0
+                or manifest.get('state_pelvis_quat_order') != 'xyzw'
+                or manifest.get('state_pose_history_frame') != 'current_query_ground_anchor'
+                or manifest.get('state_contains_projected_gravity') is not False):
+            raise ValueError('State27 must use current-only ground XY/yaw pose without gravity')
     manifest_state_groups = manifest.get("state_groups")
     if (
         not isinstance(manifest_state_groups, dict)
@@ -404,3 +442,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
