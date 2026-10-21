@@ -8,14 +8,16 @@ RESUME_STEP=${3:?resume step required}
 ROOT=$W/runs/$RUN
 CONTROLLER=$(cat "$ROOT/train_controller_4gpu.pid" 2>/dev/null || cat "$ROOT/train.pid")
 TARGET=${G1_SPATIAL_FEEDBACK_FRACTION:-0.12}
+START_STEP=${G1_SPATIAL_FEEDBACK_GUARD_START_STEP:-5500}
 test "$(hostname)" = nb-8fvwwk5cke-0
-[[ "$(ps -p "$CONTROLLER" -o args=)" == *train_room_random200_4gpu.sh* || "$(ps -p "$CONTROLLER" -o args=)" == *resume_g1_room2000_tail20k_previous18_warmcache_4gpu_20261011.sh* ]]
+[[ "$(ps -p "$CONTROLLER" -o args=)" == *train_room_random200_4gpu.sh* || "$(ps -p "$CONTROLLER" -o args=)" == *resume_g1_room2000_tail20k_previous18_warmcache_4gpu_20261011.sh* || "$(ps -p "$CONTROLLER" -o args=)" == *start_g1_room50_nested_demand12_4gpu_20261012.sh* ]]
 exec >>"$ROOT/injection_guard.log" 2>&1
 
 # Evaluate 500 optimizer steps (50 metric reports) against the configured target.  After a
 # resumed run, allow 500 steps for initialization, then enforce 80% of target.
 # Two bad windows stop only this run's exact torchrun process.
 bad=0
+last_checked=0
 while :; do
   status=$(cat "$ROOT/status" 2>/dev/null || true)
   [[ "$status" == *' complete' || "$status" == *failed* ]] && exit 0
@@ -34,7 +36,13 @@ PY
     read -r step count mean <<<"$result"
     printf '%s step=%s samples=%s mean_previous=%s\n' "$(date -Is)" "$step" "$count" "$mean"
     threshold=$(awk -v target="$TARGET" 'BEGIN {print target*0.8}')
-    if (( step >= 5500 && step >= RESUME_STEP+500 && count >= 50 )) &&
+    # Count independent 500-step windows, not repeated polls of one window.
+    if ((step < START_STEP || step < RESUME_STEP+500 || count < 50 || step < last_checked+500)); then
+      sleep 60
+      continue
+    fi
+    last_checked=$step
+    if
        awk -v x="$mean" -v floor="$threshold" 'BEGIN {exit !(x < floor)}'; then
       bad=$((bad+1))
     else

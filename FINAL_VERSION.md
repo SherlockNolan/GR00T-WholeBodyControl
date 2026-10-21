@@ -1,46 +1,35 @@
-# Final version — verified RTC20 absolute policy
+# G1 Spatial final-version — 2026-10-21
 
-Branch: `final-version`. This is **not residual prediction**. Historical names
-(`receding_v2`, `absolute_previous40`) remain for checkpoint/import compatibility.
-Do not rename saved config keys or tensor groups.
+This branch preserves historical implementations but the current trained recipe
+is **RTC20, not external predicted-previous cache injection**.
 
-Source: completed H200 run
-`g1-spatial-rightmono600-hands27-headonly-rtc20-resume25k-2gpu66-50k-20261021`,
-checkpoint 50000, 2026-10-21. Its fresh ten-scene physical evaluation completed
-9/10 successfully (one bottle landed on floor). No runtime-invalid cases.
+- Right-eye centered-square camera input at 320×320; three image query frames.
+- Current-only state27: wrist6 + finger14 + measured pelvis position3 and
+  xyzw orientation4 in the immutable ground heading anchor. No velocities,
+  gravity duplicate, or historical state. Anchor XY/yaw comes from the committed
+  previous reference at the query time; anchor Z is zero, not pelvis height.
+- Absolute 60×62 output: six XYZ positions18, six xyzw orientations24,
+  wrist6 and finger14. World reconstruction uses that same query anchor.
+- Training RTC prefix: aligned demonstrated previous40[:20]; deployment:
+  previous predicted trajectory, aligned by absolute control time and converted
+  to the new anchor **before normalization**. No residual output, no extra
+  previous40 conditioning tokens, no extra previous-model forward pass, and no
+  external previous-cache producer. Known prefix rows are clamped at every
+  denoising step and excluded from supervised/consistency losses.
+- Uniform query-pair sampling; effective batch132 pairs /264 observations.
+  Latest head-only run used2 ranks×66 pairs,50k steps, LR2e-5,1000 warmup,
+  cosine to0; checkpoint/processor metadata remains authoritative.
+- State physical noise remains enabled; demonstrated RTC prefix noise is off.
 
-## Fixed contract
+The decoded-video cache in `gr00t/utils/decoded_video_cache.py` is **I/O only**:
+it accelerates pixel reading and never creates or injects model predictions.
 
-- Frozen GR00T N1.7 backbone; action-head-only optimization.
-- Right-eye raw 1280×720, center crop `[280,0,720,720]`, resize320×320;
-  three images `[-2,-1,0]`. Preserve the checkpoint's native saved processor.
-- Current state27: wrists6, measured finger angles14, actual pelvis position3
-  and xyzw4 in the reference ground anchor. No velocities, gravity or state history.
-- Anchor: preceding reference XY/yaw, Z=0. Absolute output60×62:
-  six keypoints position18, quaternion24, wrist6, finger14. XY anchor-relative;
-  Z world-absolute; rotations unit xyzw, restored with anchor yaw.
-- Query every20 ticks at50Hz. Previous aligned40 is transport only; standard
-  RTC clamps its first20 rows (nominal old[20:40]) as clean known action tokens.
-  Training uses demonstration prefixes; inference uses preceding predictions.
-  All prefix primary/physical/SO3/overlap losses are masked. No40 extra tokens.
-- No external cache producers/injection, no importance sampling, uniform mixing.
-- Global132 query pairs=264 observation rows, accumulation1 (2 GPUs×66 pairs).
-- 50k steps, peakLR2e-5, warmup1000, cosine to0, weight decay7e-5.
-- Physical state noise is training-only; rotation noise uses normalized SO3
-  composition, not additive quaternion components. RTC prefix noise is disabled.
+Verified RTC config, tests, original host profiles and historical transition
+notes: `workspace_ops/realdeploy_rtc20_20261021/`. Historical launchers are not
+generic new-run defaults: do not launch old predicted-previous producers or
+source old non-RTC profiles. Generic model dataclass defaults remain backward
+compatible; use the verified RTC configuration explicitly.
 
-## Training
-
-Reuse `examples/G1Spatial/finetune_final_version.sh` after GPU/host admission.
-Set `WORK_ROOT`, `TRAIN_DATASET`, `TRAIN_BASE_MODEL`, `RUN_OVERRIDE`,
-`CUDA_VISIBLE_DEVICES`. Original preprocessing/model/loss logic is reused, not
-reimplemented. To resume full optimizer/scheduler state also set
-`TRAIN_RESUME_STEP`; checkpoint must include optimizer, scheduler and rank RNGs.
-The wrapper does not automatically choose GPUs, install environments, delete
-outputs or launch cache workers. Inspect `h200_profiles` for exact historical
-launch provenance; those profiles contain H200-specific paths and are not portable.
-SwanLab uses the existing offline-log bridge, not embedded credentials.
-
-Runtime/evaluation code and entrypoints are in companion
-`GuanyuCai-SJTU/vla-humanoid`, also branch `final-version`; see `FINAL_VERSION.md`.
-Weights are transferred separately, never committed to Git.
+Companion shared collection/deployment source is in the private
+`GuanyuCai-SJTU/vla-humanoid` repository, same `final-version` branch. Publication
+contains source/config only, not datasets, checkpoints, optimizer state or tokens.

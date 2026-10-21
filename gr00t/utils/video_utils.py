@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import math
+import os
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -64,6 +65,13 @@ def _get_video_decoder_cls():
 def _build_decoder(video_path: str, decoder_kwargs: Optional[dict]):
     video_decoder_cls = _get_video_decoder_cls()
     kwargs = {**_DEFAULT_DECODER_KWARGS, **(decoder_kwargs or {})}
+    thread_limit = os.environ.get("GROOT_VIDEO_NUM_THREADS")
+    if thread_limit is not None:
+        if int(thread_limit) < 1:
+            raise ValueError("GROOT_VIDEO_NUM_THREADS must be at least 1")
+        kwargs["num_ffmpeg_threads"] = min(
+            kwargs["num_ffmpeg_threads"] or int(thread_limit), int(thread_limit)
+        )
     return video_decoder_cls(video_path, **kwargs)
 
 
@@ -89,6 +97,12 @@ def get_frames_by_indices(
     indices: list[int] | np.ndarray,
     decoder_kwargs: Optional[dict] = None,
 ) -> np.ndarray:
+    if os.environ.get("GROOT_DECODED_VIDEO_CACHE_ROOT"):
+        from gr00t.utils.decoded_video_cache import read_cached_frames
+
+        cached = read_cached_frames(video_path, indices, decoder_kwargs)
+        if cached is not None:
+            return cached
     try:
         decoder = _build_decoder(video_path, decoder_kwargs)
         return decoder.get_frames_at(indices=indices).data.numpy()
