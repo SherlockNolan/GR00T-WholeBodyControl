@@ -232,7 +232,15 @@ if __name__ == "__main__":
         config.model.g1_spatial_absolute_previous40 = use_g1_spatial_absolute_previous40
         config.model.g1_spatial_rtc_enabled = use_g1_spatial_rtc
         config.model.g1_spatial_rtc_prefix_steps = 20
-        config.model.g1_spatial_rtc_training_prefix_source = "demonstration"
+        rtc_predicted_prefix = env_bool('G1_SPATIAL_RTC_PREDICTED_PREFIX', False)
+        if rtc_predicted_prefix and (not use_g1_spatial_rtc or
+                not os.environ.get('G1_SPATIAL_FEEDBACK_REQUESTS') or
+                not os.environ.get('G1_SPATIAL_PREDICTED_PREVIOUS_CACHE')):
+            raise ValueError('Predicted RTC prefixes require RTC and explicit demand/cache paths')
+        config.model.g1_spatial_rtc_training_prefix_source = (
+            'mixed_predicted' if rtc_predicted_prefix else 'demonstration')
+        config.model.g1_spatial_rtc_predicted_prefix_fraction = (
+            env_float('G1_SPATIAL_FEEDBACK_FRACTION', .12) if rtc_predicted_prefix else 0.)
         config.model.g1_spatial_previous_chunk_horizon = env_int(
             "G1_SPATIAL_PREVIOUS_CHUNK_HORIZON",
             40 if use_g1_spatial_overlap40_condition else 0,

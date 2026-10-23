@@ -93,7 +93,7 @@ def test_invalid_prefix_fails_closed(failure):
         prepare_rtc_prefix(p)
 
 
-def tiny_head(rtc=True, alternate=False):
+def tiny_head(rtc=True, alternate=False, prefix_source='demonstration'):
     pytest.importorskip("diffusers")
     from transformers.feature_extraction_utils import BatchFeature
     path = REPO / "gr00t/model/gr00t_n1d7/gr00t_n1d7.py"
@@ -109,7 +109,7 @@ def tiny_head(rtc=True, alternate=False):
                max_num_embodiments=2, use_alternate_vl_dit=alternate,
                attend_text_every_n_blocks=2, vl_self_attention_cfg={"num_layers": 0},
                num_inference_timesteps=3, g1_spatial_rtc_enabled=rtc,
-               g1_spatial_rtc_prefix_steps=20, g1_spatial_rtc_training_prefix_source="demonstration")
+               g1_spatial_rtc_prefix_steps=20, g1_spatial_rtc_training_prefix_source=prefix_source)
     cfg["diffusion_model_cfg"].update(num_attention_heads=2, attention_head_dim=16,
                                       output_dim=32, num_layers=2, dropout=0., final_dropout=False)
     head = module.Gr00tN1d7ActionHead(types.SimpleNamespace(**cfg))
@@ -178,6 +178,27 @@ def test_no_new_parameters_checkpoint_optimizer_abi_preserved():
     legacy, _, _ = tiny_head(rtc=False)
     assert {k: tuple(v.shape) for k, v in rtc.state_dict().items()} == {k: tuple(v.shape) for k, v in legacy.state_dict().items()}
     rtc.load_state_dict(legacy.state_dict(), strict=True)
+
+
+def test_mixed_prefix_real_head_gradients_metrics_and_frozen20():
+    head,inp,backbone=tiny_head(prefix_source='mixed_predicted')
+    head.train()
+    inp['g1_spatial_predicted_previous']=torch.tensor([1.,0.])
+    inp['g1_spatial_predicted_previous_eligible']=torch.ones(2)
+    inp['g1_spatial_feedback_age_steps']=torch.tensor([50.,0.])
+    inp['g1_spatial_feedback_target_fraction']=torch.tensor(.12)
+    output=head(backbone,inp)
+    assert torch.isfinite(output['loss'])
+    output['loss'].backward()
+    assert torch.isfinite(head.action_encoder.W1.W.grad).all()
+    metrics=output['loss_metrics']
+    assert metrics['metric/rtc/external_cache_enabled']==1
+    assert metrics['metric/rtc/predicted_prefix_fraction']==.5
+    assert metrics['metric/rtc/predicted_prefix_target_fraction']==pytest.approx(.12)
+    assert metrics['metric/previous/predicted_fraction']==.5
+    assert metrics['metric/previous/cache_age_steps']==50
+    assert metrics['metric/rtc/prefix_steps_mean']==20
+    assert metrics['metric/rtc/supervised_steps_mean']==40
 
 
 def test_real_head_every_loss_ignores_changed_known_prefix_labels_with_paired_consistency():

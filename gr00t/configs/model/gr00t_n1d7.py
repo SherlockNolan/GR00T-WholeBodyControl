@@ -150,6 +150,7 @@ class Gr00tN1d7Config(PretrainedConfig):
     g1_spatial_rtc_enabled: bool = False
     g1_spatial_rtc_prefix_steps: int = 20
     g1_spatial_rtc_training_prefix_source: str = "demonstration"
+    g1_spatial_rtc_predicted_prefix_fraction: float = 0.0
     g1_spatial_previous_chunk_horizon: int = 0
     g1_spatial_previous_chunk_abi: str = ""
     g1_spatial_rotation_residual_convention: str = ""

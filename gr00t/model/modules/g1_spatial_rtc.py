@@ -3,8 +3,10 @@
 The caller supplies previous40 ALREADY aligned by absolute control time and
 reexpressed in the new immutable query anchor. At nominal cadence this is
 old[20:60]; prefix20 is therefore old[20:40], NOT old[:20] or old[-20:].
-Training uses demonstrated previous, inference uses the preceding prediction.
-No cache, extra model call, residual base, or learnable parameters are needed.
+Training normally uses demonstrated previous; the opt-in mixed_predicted mode
+late-binds a fresh on-demand prediction into the same prefix before forward.
+Inference uses the preceding prediction. This module never calls a model or
+adds previous-conditioning tokens or learnable parameters.
 """
 import torch
 

@@ -1,7 +1,10 @@
 # G1 Spatial final-version — 2026-10-21
 
 This branch preserves historical implementations but the current trained recipe
-is **RTC20, not external predicted-previous cache injection**.
+is **RTC20**. The default historical baseline uses demonstrated prefixes;
+the owner-selected2026-10-23 opt-in adds12% fresh demand-generated prediction
+prefixes, using the same RTC action tokens (no extra conditioning tokens).
+See `workspace_ops/realdeploy_rtc20_20261021/RTC_PREDICTED_PREFIX12.md`.
 
 - Right-eye centered-square camera input at 320×320; three image query frames.
 - Current-only state27: wrist6 + finger14 + measured pelvis position3 and
@@ -14,7 +17,8 @@ is **RTC20, not external predicted-previous cache injection**.
   previous predicted trajectory, aligned by absolute control time and converted
   to the new anchor **before normalization**. No residual output, no extra
   previous40 conditioning tokens, no extra previous-model forward pass, and no
-  external previous-cache producer. Known prefix rows are clamped at every
+  external previous-cache producer in the default baseline. The explicit12%
+  mode reuses LateFeedback and a demand-only producer. Known prefix rows are clamped at every
   denoising step and excluded from supervised/consistency losses.
 - Uniform query-pair sampling; effective batch132 pairs /264 observations.
   Latest head-only run used2 ranks×66 pairs,50k steps, LR2e-5,1000 warmup,

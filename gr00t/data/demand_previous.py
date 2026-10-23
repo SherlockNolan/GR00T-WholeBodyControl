@@ -6,6 +6,13 @@ import numpy as np
 from .query_adaptive import atomic_json, query_id, PredictedPreviousCache
 
 HARD_MAX_FEEDBACK_CACHE_AGE_STEPS = 6500
+RTC_PREFIX_CACHE_CONTRACT = {
+    'mode': 'rtc20_predicted_prefix_v1',
+    'query_anchor_source': 'reference_pelvis',
+    'coordinates': 'dataset_query_ground_xy_yaw_v1',
+    'aligned_horizon': 40,
+    'prefix_steps': 20,
+}
 
 
 def _feedback_max_age(environment_name):
@@ -168,7 +175,8 @@ def requested_jobs(directory, jobs, manifest, checkpoint_step, now=None, details
 
 class LateFeedback:
     """Inject paired history immediately before forward, not at shard preload."""
-    def __init__(self, dataset):
+    def __init__(self, dataset, *, rtc_prefix_only=False):
+        self.rtc_prefix_only = bool(rtc_prefix_only)
         self.readers = {}
         self.lengths = {}
         values = os.environ["G1_SPATIAL_PREDICTED_PREVIOUS_CACHE"].split(os.pathsep)
@@ -200,6 +208,14 @@ class LateFeedback:
                     raise
                 missing_manifest = True
                 continue
+            if (self.rtc_prefix_only and
+                    manifest.get('rtc_prefix_conditioning') != RTC_PREFIX_CACHE_CONTRACT):
+                raise ValueError('RTC prefix feedback requires a fresh RTC20 demand-cache contract')
+            if self.rtc_prefix_only:
+                requested = os.environ.get('G1_SPATIAL_FEEDBACK_REQUESTS')
+                namespace = manifest.get('feedback_requests_path')
+                if not requested or not namespace or Path(requested).resolve() != Path(namespace).resolve():
+                    raise ValueError('RTC prefix cache belongs to another training request namespace')
             for fp in manifest["datasets"]:
                 if fp in root_by_fingerprint:
                     raise ValueError("Duplicate dataset in predicted-previous cache roots")
@@ -221,7 +237,7 @@ class LateFeedback:
     def apply(self, batch, step):
         import torch
         if step-self.last_refresh >= 25:
-            if len(self.readers) < len(self.sources):
+            if self.rtc_prefix_only or len(self.readers) < len(self.sources):
                 self._bind_readers()
             for reader in self.readers.values():
                 reader.refresh(preserve=True)
@@ -261,7 +277,11 @@ class LateFeedback:
             reader = self.readers[int(ids[i])]
             ep = int(episodes[i])
             data = reader.episode(ep, int(self.lengths[int(ids[i])][ep]))
-            if not all(data["available"][int(queries[j])].item() for j in (i, i+n)):
+            ready = all(data["available"][int(queries[j])].item() for j in (i, i+n))
+            if self.rtc_prefix_only:
+                ready = ready and all(
+                    np.all(data['mask'][int(queries[j]), :20] > .5) for j in (i, i+n))
+            if not ready:
                 unavailable += 1
                 eligible[i] = eligible[i+n] = 0
                 continue
@@ -271,13 +291,27 @@ class LateFeedback:
                 raw = torch.as_tensor(data["previous"][q], device=target.device, dtype=target.dtype)
                 offset = batch["g1_spatial_action_offset"][row].reshape(-1)[:62]
                 scale = batch["g1_spatial_action_scale"][row].reshape(-1)[:62]
-                target.zero_()
-                target[..., :62] = (raw-offset)/scale
+                if self.rtc_prefix_only:
+                    prefix = raw[:20]
+                    norms = prefix[:,18:42].float().reshape(20,6,4).norm(dim=-1)
+                    if (not bool(torch.isfinite(prefix).all()) or
+                            not bool(torch.allclose(norms,torch.ones_like(norms),atol=.025,rtol=0))):
+                        raise ValueError('Invalid physical RTC prediction prefix')
+                    # Cache values are already time/anchor aligned, in physical
+                    # units. Leave the demonstrated tail and every target/state
+                    # unchanged: they use this SAME dataset query anchor.
+                    target[:20,:62] = (prefix-offset)/scale
+                    if target.shape[-1] > 62: target[:20,62:] = 0
+                else:
+                    target.zero_()
+                    target[..., :62] = (raw-offset)/scale
                 for key, array in (("g1_spatial_previous_chunk_valid_mask", "mask"),
                                    ("g1_spatial_previous_chunk_available", "available")):
                     destination = batch[key][row]
-                    destination.copy_(torch.as_tensor(data[array][q], device=destination.device,
-                                                      dtype=destination.dtype).reshape_as(destination))
+                    value = torch.as_tensor(data[array][q], device=destination.device,
+                                            dtype=destination.dtype).reshape_as(destination)
+                    if self.rtc_prefix_only and array == 'mask': destination[:20].copy_(value[:20])
+                    else: destination.copy_(value)
                 flag[row] = 1
                 ages[row] = step-reader.episode_steps[ep]
             committed += 1
@@ -288,3 +322,5 @@ class LateFeedback:
         batch["g1_spatial_predicted_previous_eligible"] = torch.as_tensor(eligible, device=flag.device).reshape_as(flag)
         batch["g1_spatial_feedback_unavailable_fraction"] = torch.as_tensor(unavailable/max(n, 1), device=flag.device)
         batch["g1_spatial_feedback_age_steps"] = ages
+        batch['g1_spatial_feedback_target_fraction'] = torch.as_tensor(
+            feedback_target_fraction(step),device=flag.device,dtype=torch.float32)

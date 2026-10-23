@@ -54,3 +54,13 @@ def test_paired_collator_rebases_large_absolute_times_before_bf16_cast():
     # The rebased interval remains distinct after DeepSpeed's input cast.
     bf16_origin = origin.to(torch.bfloat16)
     assert float(bf16_origin[1] - bf16_origin[0]) > 0.39
+
+
+def test_prepare_input_preserves_feedback_ages_and12_percent_in_fp32():
+    inputs={'g1_spatial_feedback_age_steps':torch.tensor([4990.,4991.]),
+            'g1_spatial_feedback_target_fraction':torch.tensor(.12)}
+    _,actual=Gr00tN1d7.prepare_input(_FakeModel(),inputs)
+    assert actual['g1_spatial_feedback_age_steps'].dtype==torch.float32
+    torch.testing.assert_close(actual['g1_spatial_feedback_age_steps'],torch.tensor([4990.,4991.]),atol=0,rtol=0)
+    assert actual['g1_spatial_feedback_target_fraction'].dtype==torch.float32
+    torch.testing.assert_close(actual['g1_spatial_feedback_target_fraction'],torch.tensor(.12),atol=0,rtol=0)

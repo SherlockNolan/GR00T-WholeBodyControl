@@ -55,6 +55,8 @@ def build(args, checkpoint):
     generation=hashlib.sha256(json.dumps(signature,sort_keys=True).encode()).hexdigest()[:24]
     policy=Gr00tPolicy(embodiment_tag=EmbodimentTag.NEW_EMBODIMENT,model_path=str(checkpoint),device=args.device)
     if not policy.model.action_head.config.g1_spatial_absolute_previous40: raise ValueError('Cache requires dense absolute previous40 checkpoint')
+    if getattr(policy.model.action_head.config,'g1_spatial_rtc_enabled',False):
+        raise ValueError('RTC prediction prefixes require --rolling --requests-path; dataset-wide generation is disabled')
     policy.model.action_head.num_inference_timesteps=args.denoising_steps
     policy.model.action_head.config.g1_spatial_project_quat_actions=True
     policy.model.action_head.config.g1_spatial_project_quat_each_denoising_step=True
@@ -142,6 +144,9 @@ def rolling(args):
             generation=hashlib.sha256(json.dumps(signature,sort_keys=True).encode()).hexdigest()[:24]
             policy=Gr00tPolicy(embodiment_tag=EmbodimentTag.NEW_EMBODIMENT,model_path=str(checkpoint),device=args.device)
             if not policy.model.action_head.config.g1_spatial_absolute_previous40:raise ValueError('Rolling cache requires absolute previous40 checkpoint')
+            rtc = bool(getattr(policy.model.action_head.config,'g1_spatial_rtc_enabled',False))
+            if rtc and (not args.requests_path or getattr(policy.model.action_head.config,'g1_spatial_query_anchor_source',None) != 'reference_pelvis'):
+                raise ValueError('RTC prefixes require demand-only generation and reference-pelvis dataset anchors')
             policy.model.action_head.num_inference_timesteps=args.denoising_steps
             policy.model.action_head.config.g1_spatial_project_quat_actions=True
             policy.model.action_head.config.g1_spatial_project_quat_each_denoising_step=True
@@ -171,8 +176,18 @@ def rolling(args):
                 manifest=upgrade_manifest(json.loads(manifest_path.read_text()))
                 if set(manifest['datasets'])!=set(jobs):raise ValueError('Rolling dataset identity changed')
                 if manifest.get('denoising_steps')!=args.denoising_steps:raise ValueError('Cache denoising settings changed')
+                if rtc:
+                    from gr00t.data.demand_previous import RTC_PREFIX_CACHE_CONTRACT
+                    if manifest.get('rtc_prefix_conditioning') != RTC_PREFIX_CACHE_CONTRACT:
+                        raise ValueError('Historical previous cache cannot bootstrap RTC prefix injection; use a fresh root')
+                    if manifest.get('feedback_requests_path') != str(args.requests_path.resolve()):
+                        raise ValueError('RTC cache belongs to another training request namespace')
             else:
                 manifest={'schema':'g1_predicted_previous_v2','generation':generation,'checkpoint':signature,'complete':True,'denoising_steps':args.denoising_steps,'datasets':{fp:{'episodes':[],'entries':{},'total_episodes':total} for fp,(loader,total) in jobs.items()}}
+                if rtc:
+                    from gr00t.data.demand_previous import RTC_PREFIX_CACHE_CONTRACT
+                    manifest['rtc_prefix_conditioning'] = dict(RTC_PREFIX_CACHE_CONTRACT)
+                    manifest['feedback_requests_path'] = str(args.requests_path.resolve())
                 atomic_json(manifest_path,manifest)
             if args.requests_path:
                 manifest['feedback_policy'] = dict(mode='upcoming_shards', latest_checkpoint_step=signature['step'])

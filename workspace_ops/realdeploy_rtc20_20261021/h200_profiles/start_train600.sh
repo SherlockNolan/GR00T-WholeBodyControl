@@ -186,7 +186,7 @@ cleanup() {
   if ((rc)); then stage "failed:$rc"; fi
 }
 trap cleanup EXIT
-if [[ "${TRAIN_PREVIOUS_INJECTION:-1}" == 1 ]]; then
+if [[ "${TRAIN_PREVIOUS_INJECTION:-1}" == 1 || "${TRAIN_RTC_PREDICTED_PREFIX:-0}" == 1 ]]; then
   test ! -e "$ROOT/predicted_previous/lane0/manifest.json"
   G1_SPATIAL_FEEDBACK_GUARD_START_STEP=$((FIRST_CACHE_STEP+5000+500)) \
     bash "$RESOURCE/guard_previous600.sh" \
@@ -226,7 +226,11 @@ values=[float(v) for v in re.findall(r"'component/metric/previous/predicted_frac
 if __import__('os').environ.get('TRAIN_RTC_ENABLED')=='1':
     prefix=[float(v) for v in re.findall(r"'component/metric/rtc/prefix_steps_mean': ([0-9.eE+-]+)",text)]
     assert len(prefix)>=100 and sum(prefix[-100:])/100>=15,'RTC prefix conditioning missing'
-    assert not values,'External predicted cache metrics must not appear in RTC run'
+    if __import__('os').environ.get('TRAIN_RTC_PREDICTED_PREFIX')=='1':
+        assert len(values)>=100 and sum(values[-100:])/100>=.096,'RTC predicted prefix injection below80% of12% target'
+        assert not (Path(sys.argv[1])/'injection_guard_failure').exists(),'RTC prediction injection guard failed'
+    else:
+        assert not values,'External predicted cache metrics must not appear in demonstrated-prefix RTC run'
 else:
     assert len(values)>=100 and sum(values[-100:])/100>=.096, 'Final rolling previous injection below80% of12% target'
     assert not (Path(sys.argv[1])/'injection_guard_failure').exists(),'Previous injection guard failed'

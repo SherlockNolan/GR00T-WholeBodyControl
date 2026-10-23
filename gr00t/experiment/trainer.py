@@ -311,7 +311,11 @@ class Gr00tTrainer(Trainer):
 
     def _load_optimizer_and_scheduler(self, checkpoint):
         if checkpoint is None or os.environ.get('GROOT_RESUME_ACTION_HEAD_FROM_FULL') != '1':
-            return super()._load_optimizer_and_scheduler(checkpoint)
+            result = super()._load_optimizer_and_scheduler(checkpoint)
+            if checkpoint is not None and os.environ.get('GROOT_OPTIMIZER') == 'adamw_torch_fused':
+                from gr00t.experiment.optimizer_runtime import restore_fused_adamw_runtime
+                logging.info('FUSED_ADAMW_RESUME_RUNTIME %s', restore_fused_adamw_runtime(self.optimizer))
+            return result
         if (os.environ.get('G1_ACTION_HEAD_ONLY') != '1' or self.is_deepspeed_enabled
             or self.is_fsdp_enabled or str(self.args.optim.value) != 'adamw_torch'):
             raise ValueError('Full-to-head optimizer migration supports only audited head-only AdamW/DDP')
@@ -584,7 +588,29 @@ class Gr00tTrainer(Trainer):
         # the Spatial action head immediately before forward.  Traverse the
         # small set of wrappers used by DDP/Accelerate without assuming one
         # particular distributed layout.
+        pending = [model]
+        visited: set[int] = set()
+        spatial_action_head = None
+        while pending:
+            candidate = pending.pop()
+            if id(candidate) in visited:
+                continue
+            visited.add(id(candidate))
+            action_head = getattr(candidate, "action_head", None)
+            if action_head is not None:
+                action_head._g1_spatial_trainer_global_step = int(self.state.global_step)
+                spatial_action_head = action_head
+            for attribute in ("module", "model", "base_model", "_orig_mod"):
+                wrapped = getattr(candidate, attribute, None)
+                if wrapped is not None and wrapped is not candidate:
+                    pending.append(wrapped)
         if os.environ.get("G1_SPATIAL_FEEDBACK_REQUESTS"):
+            rtc = bool(getattr(getattr(spatial_action_head, 'config', None), 'g1_spatial_rtc_enabled', False))
+            rtc_feedback = os.environ.get('G1_SPATIAL_RTC_PREDICTED_PREFIX', '0') == '1'
+            prefix_source = getattr(getattr(spatial_action_head, 'config', None), 'g1_spatial_rtc_training_prefix_source', 'demonstration')
+            if rtc != rtc_feedback or (rtc and prefix_source != 'mixed_predicted'):
+                if rtc or rtc_feedback:
+                    raise ValueError('RTC demand injection must explicitly enable mixed_predicted prefix training')
             feedback_step_path = os.environ.get("G1_SPATIAL_FEEDBACK_STEP_PATH")
             step = int(self.state.global_step)
             if (feedback_step_path and self.args.process_index == 0
@@ -595,22 +621,11 @@ class Gr00tTrainer(Trainer):
                 self._feedback_last_published_step = step
             if not hasattr(self, "_late_feedback"):
                 from gr00t.data.demand_previous import LateFeedback
-                self._late_feedback = LateFeedback(self.train_dataset)
+                self._late_feedback = LateFeedback(self.train_dataset, rtc_prefix_only=rtc)
             self._late_feedback.apply(inputs["inputs"], self.state.global_step)
-        pending = [model]
-        visited: set[int] = set()
-        while pending:
-            candidate = pending.pop()
-            if id(candidate) in visited:
-                continue
-            visited.add(id(candidate))
-            action_head = getattr(candidate, "action_head", None)
-            if action_head is not None:
-                action_head._g1_spatial_trainer_global_step = int(self.state.global_step)
-            for attribute in ("module", "model", "base_model", "_orig_mod"):
-                wrapped = getattr(candidate, attribute, None)
-                if wrapped is not None and wrapped is not candidate:
-                    pending.append(wrapped)
+        elif (spatial_action_head is not None and
+              getattr(spatial_action_head.config,'g1_spatial_rtc_training_prefix_source','demonstration') == 'mixed_predicted'):
+            raise ValueError('Mixed RTC training requires live demand requests and fresh producers')
 
         # Use parent implementation to preserve built-in functionality.
         loss, outputs = super().compute_loss(

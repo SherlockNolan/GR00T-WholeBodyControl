@@ -94,6 +94,8 @@ _G1_SPATIAL_FP32_METADATA_KEYS = frozenset(
         "g1_spatial_v2_query_root_xyz",
         "g1_spatial_v2_query_time_s",
         "g1_spatial_v2_row_time_s",
+        "g1_spatial_feedback_age_steps",
+        "g1_spatial_feedback_target_fraction",
     }
 )
 
@@ -266,8 +268,8 @@ class Gr00tN1d7ActionHead(nn.Module):
         if bool(getattr(config, "g1_spatial_rtc_enabled", False)):
             if (not absolute_previous40 or residual_previous40
                 or int(getattr(config, "g1_spatial_rtc_prefix_steps", 20)) != 20
-                or getattr(config, "g1_spatial_rtc_training_prefix_source", "demonstration") != "demonstration"):
-                raise ValueError("RTC requires absolute previous40 transport, prefix20 and demonstrated training prefixes")
+                or getattr(config, "g1_spatial_rtc_training_prefix_source", "demonstration") not in ("demonstration", "mixed_predicted")):
+                raise ValueError("RTC requires absolute previous40 transport, prefix20 and an explicit training prefix source")
         if residual_previous40 and absolute_previous40:
             raise ValueError("Residual and absolute Spatial previous40 modes are mutually exclusive")
         overlap40_condition = residual_previous40 or absolute_previous40
@@ -1080,8 +1082,16 @@ class Gr00tN1d7ActionHead(nn.Module):
             loss_metrics["metric/rtc/prefix_steps_mean"] = rtc_mask.float().sum(dim=1).mean().detach()
             loss_metrics["metric/rtc/conditioned_fraction"] = rtc_mask.any(dim=1).float().mean().detach()
             loss_metrics["metric/rtc/supervised_steps_mean"] = (action_mask[..., :62].amax(dim=-1) > .5).float().sum(dim=1).mean().detach()
-            loss_metrics["metric/rtc/external_cache_enabled"] = actions.new_zeros(())
-        if not rtc_enabled and prepared_previous is not None and (
+            mixed_prefix = getattr(self.config,'g1_spatial_rtc_training_prefix_source','demonstration') == 'mixed_predicted'
+            loss_metrics["metric/rtc/external_cache_enabled"] = actions.new_tensor(float(mixed_prefix))
+            if mixed_prefix:
+                if self.training and 'g1_spatial_predicted_previous' not in action_input:
+                    raise ValueError('Mixed RTC training is missing late-bound feedback metrics')
+                used = action_input.get('g1_spatial_predicted_previous', actions.new_zeros(actions.shape[0])).float()
+                loss_metrics['metric/rtc/predicted_prefix_fraction'] = used.mean().detach()
+                target_fraction = action_input.get('g1_spatial_feedback_target_fraction', actions.new_zeros(()))
+                loss_metrics['metric/rtc/predicted_prefix_target_fraction'] = target_fraction.float().mean().detach()
+        if prepared_previous is not None and (not rtc_enabled or mixed_prefix) and (
             residual_previous40
             or bool(getattr(self.config, "g1_spatial_absolute_previous40", False))
         ):

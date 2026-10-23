@@ -37,6 +37,7 @@ from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.data.interfaces import BaseProcessor
 from gr00t.data.state_action.state_action_processor import StateActionProcessor
 from gr00t.data.state_action.g1_state_noise import augment_ground_state27, validate_state_noise
+from .g1_stereo_crop import crop_source, validate_profile
 from gr00t.data.utils import parse_modality_configs, to_json_serializable
 
 from .image_augmentations import (
@@ -311,6 +312,7 @@ class Gr00tN1d7Processor(BaseProcessor):
         exclude_state: bool = False,
         state_dropout_prob: float = 0.0,
         g1_spatial_state_noise: dict | None = None,
+        g1_spatial_video_source_crop_profile: str | None = None,
         # Spatial temporal-image robustness.  Historical frames may be
         # replaced by the next newer frame during training, simulating a
         # missing/stale camera sample without ever dropping the current image.
@@ -343,6 +345,8 @@ class Gr00tN1d7Processor(BaseProcessor):
         self.exclude_state = exclude_state
         self.state_dropout_prob = state_dropout_prob
         self.g1_spatial_state_noise = validate_state_noise(g1_spatial_state_noise)
+        self.g1_spatial_video_source_crop_profile = validate_profile(
+            g1_spatial_video_source_crop_profile or os.environ.get('G1_SPATIAL_VIDEO_SOURCE_CROP_PROFILE'))
         self.temporal_image_dropout_probs = [
             float(value) for value in (temporal_image_dropout_probs or [])
         ]
@@ -578,7 +582,8 @@ class Gr00tN1d7Processor(BaseProcessor):
 
         # Process images: observation values are (B, T, H, W, C) numpy arrays
         image_keys = modality_config["video"].modality_keys
-        images_dict = {view: torch.from_numpy(observation[f"video.{view}"]) for view in image_keys}
+        images_dict = {view: torch.from_numpy(np.asarray(crop_source(
+            observation[f"video.{view}"],view,getattr(self,'g1_spatial_video_source_crop_profile',None)))) for view in image_keys}
         images = torch.stack(
             [images_dict[view] for view in image_keys], dim=2
         )  # (B, T, V, H, W, C)
@@ -1056,6 +1061,10 @@ class Gr00tN1d7Processor(BaseProcessor):
         language: str,
     ):
         temporal_stacked_images = {}
+        if getattr(self,'g1_spatial_video_source_crop_profile',None):
+            if masks is not None:raise ValueError('Outer-square RGB profile does not accept ambiguous masks')
+            images={key:[Image.fromarray(np.asarray(crop_source(img,key,
+                self.g1_spatial_video_source_crop_profile))) for img in images[key]] for key in image_keys}
 
         if self.temporal_image_dropout_probs:
             expected = len(self.temporal_image_dropout_probs)
@@ -1170,6 +1179,7 @@ class Gr00tN1d7Processor(BaseProcessor):
                 "exclude_state": self.exclude_state,
                 "state_dropout_prob": self.state_dropout_prob,
                 "g1_spatial_state_noise": self.g1_spatial_state_noise,
+                "g1_spatial_video_source_crop_profile": self.g1_spatial_video_source_crop_profile,
                 "temporal_image_dropout_probs": self.temporal_image_dropout_probs,
             },
         }
@@ -1258,12 +1268,24 @@ class Gr00tN1d7Processor(BaseProcessor):
                 for embodiment_tag, modality_config in modality_configs.items():
                     processor_kwargs["modality_configs"][embodiment_tag] = modality_config
             override_keys = [
+                # Training explicitly supplies these through setup._create_dataset.
+                # Do not silently keep the pretrained256/.95 image recipe.
+                # A plain checkpoint reload supplies no overrides and keeps
+                # its saved preprocessing unchanged.
+                "image_crop_size",
+                "image_target_size",
+                "use_albumentations",
+                "shortest_image_edge",
+                "crop_fraction",
+                "letter_box_transform",
+                "extra_augmentation_config",
                 "random_rotation_angle",
                 "color_jitter_params",
                 "use_relative_action",
                 "exclude_state",
                 "state_dropout_prob",
                 "g1_spatial_state_noise",
+                "g1_spatial_video_source_crop_profile",
                 "temporal_image_dropout_probs",
                 "use_mean_std",
                 "model_name",
