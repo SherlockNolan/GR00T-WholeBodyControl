@@ -184,8 +184,14 @@ if __name__ == "__main__":
             raise ValueError("RTC requires direct absolute previous40 transport")
         if env_int("G1_SPATIAL_RTC_PREFIX_STEPS", 20) != 20:
             raise ValueError("This RTC contract fixes prefix length at20 ticks")
-        if env_float("G1_SPATIAL_FEEDBACK_FRACTION", 0) != 0 or env_float("G1_SPATIAL_PREDICTED_PREVIOUS_PROBABILITY", 0) != 0:
-            raise ValueError("RTC must not run with external/eager predicted-previous injection")
+        rtc_prefix_feedback = env_bool("G1_SPATIAL_RTC_PREDICTED_PREFIX", False)
+        rtc_feedback_fraction = env_float("G1_SPATIAL_FEEDBACK_FRACTION", 0)
+        if not 0 <= rtc_feedback_fraction <= 1:
+            raise ValueError("RTC predicted-prefix fraction must be between0 and1")
+        if env_float("G1_SPATIAL_PREDICTED_PREVIOUS_PROBABILITY", 0) != 0 or (
+            rtc_feedback_fraction != 0 and not rtc_prefix_feedback
+        ):
+            raise ValueError("RTC must not run with legacy/eager predicted-previous injection")
     if use_g1_spatial_residual_previous40 and use_g1_spatial_absolute_previous40:
         raise ValueError(
             "G1_SPATIAL_RESIDUAL_PREVIOUS40 and G1_SPATIAL_ABSOLUTE_PREVIOUS40 "

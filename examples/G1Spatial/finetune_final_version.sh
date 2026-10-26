@@ -10,9 +10,9 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 W=$WORK_ROOT RUN=$RUN_OVERRIDE ROOT=$WORK_ROOT/runs/$RUN_OVERRIDE
 selected_gpus=$CUDA_VISIBLE_DEVICES
 IFS=, read -ra ids <<<"$selected_gpus"
-export TRAIN_GPU_COUNT=${#ids[@]} TRAIN_VIDEO_KEYS=ego_right
+export TRAIN_GPU_COUNT=${#ids[@]} TRAIN_VIDEO_KEYS=${TRAIN_VIDEO_KEYS:-ego_right}
 export TRAIN_FULL_MODEL_FINETUNE=0 TRAIN_PELVIS_ANCHOR_POSE=1
-export TRAIN_RTC_ENABLED=1 TRAIN_PREVIOUS_INJECTION=0
+export TRAIN_RTC_ENABLED=1 TRAIN_RTC_PREDICTED_PREFIX=1 TRAIN_PREVIOUS_INJECTION=0
 export TRAIN_MICRO_GLOBAL_BATCH_SIZE=132 TRAIN_GRADIENT_ACCUMULATION_STEPS=1
 export TRAIN_STATE_NOISE_JSON='{"probability":0.8,"position_std_m":0.01,"rotation_std_rad":0.02,"wrist_std_rad":0.01,"finger_std_rad":0.02,"clip_std":3.0}'
 mkdir -p "$ROOT"

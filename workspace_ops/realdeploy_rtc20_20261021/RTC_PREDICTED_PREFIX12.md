@@ -60,3 +60,14 @@ RTC固定20tick；余下40tick接受原监督，所有前缀loss继续屏蔽。
 `check_rtc_prefix_feedback.py --model ... --dataset ... --output <新目录>` 复用真实生产端和消费端，
 用明确冻结checkpoint检查100个消费batch；它不是持续训练或闭环成功率验证。
 正式训练启动后仍须观察至少100优化步的实际比例与每次checkpoint切换，随后做相同场景的闭环对照。
+
+## 2026-10-26 统一发布
+
+`examples/G1Spatial/finetune_final_version.sh`现在显式选择RTC预测前缀模式，
+与`finetune_g1_spatial_receding_v2_rtc_predicted_prefix12.sh`一致；后者需提供本run缓存/请求路径。
+原生Psi0/Pi0.5的同一契约在各仓库`workspace_ops/rtc_predicted_prefix12/training_contract.json`。
+相机选择由数据/模型profile明确指定，`TRAIN_VIDEO_KEYS`可选择原右目或原双目；
+不能把单目/双目模型直接互换。最新启动校验允许显式RTC前缀注入，并继续拒绝旧eager注入。
+
+训练只在启动前检查资源和所有权，运行后持续至完成或明确停止；
+保留数据质量检查及producer准入，不用运行期CPU负载停止learner。

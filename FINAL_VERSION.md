@@ -1,3 +1,40 @@
+# Latest unified Spatial RTC autoregressive training — 2026-10-26
+
+The current recipe is **RTC20 with 12% demand-generated predicted prefixes**.
+The machine-readable [training contract](workspace_ops/rtc_predicted_prefix12/training_contract.json)
+is identical in GR00T, Psi0 and Pi0.5. Each keeps its native pretrained decoder,
+native flow-time direction, normalization and vision encoder internals.
+The shared Spatial action ABI, query pairing, conditioning semantics, masks,
+state noise, loss recipe and optimizer settings are aligned.
+
+A producer advances each requested episode causally from query0 using its own
+previous predictions and recorded observations. It generates only up to the
+requested query. At the consumer, about12% of adjacent query pairs use that
+prediction for the first20 action ticks. The other pairs retain demonstration
+prefixes. All prefix rows remain clean, clamped, detached and excluded from
+supervision. This is prefix autoregression on recorded observations, not new
+physics rollout or on-policy recovery demonstration.
+
+The learner and producer are separate required processes. Launching just the
+learner does not prove prediction injection. Give each run its own requests,
+step file and cache; follow checkpoints from the CURRENT learner output.
+Keep the6500-optimizer-step age cap and1000-step early refresh. Fresh runs start
+at the first5k checkpoint and ramp through10k. Verify actual injection fraction
+through checkpoint transitions; availability and target fraction are not coverage.
+
+Entrypoints and producer commands: [GR00T adapter guide](workspace_ops/realdeploy_rtc20_20261021/RTC_PREDICTED_PREFIX12.md).
+This publication starts no jobs and includes no checkpoints or datasets.
+
+2026-10-26 publication includes the GR00T explicit-prefix startup validation fix
+and the native Psi0/Pi0.5 locked manifest writer, ENOENT/ESTALE read retry and
+required RTC identity preservation. Psi0's optional bounded demand RGB cache
+accelerates input reads without changing pixels or sampling; Pi0.5 retains its
+existing RGB/table I/O path. The native action-decoder architecture is unchanged.
+
+Historical baseline descriptions below remain provenance, not current commands.
+
+---
+
 # G1 Spatial final-version — 2026-10-21
 
 This branch preserves historical implementations but the current trained recipe
