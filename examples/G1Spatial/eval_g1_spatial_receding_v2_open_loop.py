@@ -17,17 +17,17 @@ from typing import Any
 
 import matplotlib
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import numpy as np
-import torch
-import tyro
 
+matplotlib.use("Agg")
 from gr00t.data.dataset.lerobot_episode_loader import LeRobotEpisodeLoader
 from gr00t.data.dataset.sharded_single_step_dataset import extract_step_data
 from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.data.utils import parse_observation_gr00t
 from gr00t.policy.gr00t_policy import Gr00tPolicy
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import tyro
 
 
 ACTION_GROUPS = {
@@ -165,7 +165,9 @@ def main(args: Args) -> None:
     }
     for key, expected in required.items():
         if getattr(config, key, None) != expected:
-            raise ValueError(f"checkpoint {key}={getattr(config, key, None)!r}; expected {expected!r}")
+            raise ValueError(
+                f"checkpoint {key}={getattr(config, key, None)!r}; expected {expected!r}"
+            )
     policy.model.action_head.num_inference_timesteps = int(args.denoising_steps)
     policy.model.action_head.config.g1_spatial_project_quat_actions = True
     policy.model.action_head.config.g1_spatial_project_quat_each_denoising_step = True
@@ -178,9 +180,7 @@ def main(args: Args) -> None:
         raise ValueError("sample_mode must be one of: uniform, wrist_motion")
 
     all_errors: dict[str, list[np.ndarray]] = {key: [] for key in ACTION_GROUPS}
-    previous_overlap_errors: dict[str, list[np.ndarray]] = {
-        key: [] for key in ACTION_GROUPS
-    }
+    previous_overlap_errors: dict[str, list[np.ndarray]] = {key: [] for key in ACTION_GROUPS}
     all_rot_pred: list[np.ndarray] = []
     all_rot_target: list[np.ndarray] = []
     previous_overlap_rot_pred: list[np.ndarray] = []
@@ -339,9 +339,7 @@ def main(args: Args) -> None:
 
     for key, values in previous_overlap_errors.items():
         if not values:
-            raise ValueError(
-                f"No valid old[20:60] rows are available to calibrate {key} noise"
-            )
+            raise ValueError(f"No valid old[20:60] rows are available to calibrate {key} noise")
     position_error = np.concatenate(
         previous_overlap_errors["future_heading_xy_world_z_key_pos"]
     ).reshape(-1, 3)
@@ -413,26 +411,32 @@ def main(args: Args) -> None:
         else output_json.with_suffix(".noise_profile.json")
     )
     noise_profile_path.parent.mkdir(parents=True, exist_ok=True)
-    noise_profile_path.write_text(
-        json.dumps(noise_profile, ensure_ascii=False, indent=2) + "\n"
-    )
+    noise_profile_path.write_text(json.dumps(noise_profile, ensure_ascii=False, indent=2) + "\n")
 
     fig = plt.figure(figsize=(22, max(4, 4 * len(visual_rows))), constrained_layout=True)
     for row_index, row in enumerate(visual_rows):
         image_ax = fig.add_subplot(len(visual_rows), 3, row_index * 3 + 1)
         image_ax.imshow(row["image"])
-        image_ax.set_title(f"Task {row_index + 1} | episode {row['traj_id']} step {row['step_index']}\n{row['task']}")
-        image_ax.axis("off")
-        trajectory_ax = fig.add_subplot(
-            len(visual_rows), 3, row_index * 3 + 2, projection="3d"
+        image_ax.set_title(
+            f"Task {row_index + 1} | episode {row['traj_id']} step {row['step_index']}\n{row['task']}"
         )
+        image_ax.axis("off")
+        trajectory_ax = fig.add_subplot(len(visual_rows), 3, row_index * 3 + 2, projection="3d")
         mask = row["mask"]
         pred = row["pred_future_heading_xy_world_z_key_pos"][mask].reshape(-1, 6, 3)
         target = row["target_future_heading_xy_world_z_key_pos"][mask].reshape(-1, 6, 3)
         colors = plt.cm.tab10(np.arange(6))
         for keypoint, name in enumerate(KEYPOINT_NAMES):
-            trajectory_ax.plot(*target[:, keypoint].T, color=colors[keypoint], linewidth=2.2, label=f"GT {name}")
-            trajectory_ax.plot(*pred[:, keypoint].T, color=colors[keypoint], linestyle="--", linewidth=1.6, label=f"Pred {name}")
+            trajectory_ax.plot(
+                *target[:, keypoint].T, color=colors[keypoint], linewidth=2.2, label=f"GT {name}"
+            )
+            trajectory_ax.plot(
+                *pred[:, keypoint].T,
+                color=colors[keypoint],
+                linestyle="--",
+                linewidth=1.6,
+                label=f"Pred {name}",
+            )
         trajectory_ax.set_xlabel("query-heading X (m)")
         trajectory_ax.set_ylabel("query-heading Y (m)")
         trajectory_ax.set_zlabel("world Z (m)")

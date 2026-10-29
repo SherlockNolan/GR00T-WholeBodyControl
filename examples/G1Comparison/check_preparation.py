@@ -21,13 +21,17 @@ def main() -> int:
         model_path = Path(raw_model_path).expanduser() if raw_model_path else None
         checks = {
             "model_config": model_path is not None and (model_path / "config.json").is_file(),
-            "model_index": model_path is not None and (model_path / "model.safetensors.index.json").is_file(),
+            "model_index": model_path is not None
+            and (model_path / "model.safetensors.index.json").is_file(),
             "source": (REPO / "gr00t/model/gr00t_n1d7/gr00t_n1d7.py").is_file(),
         }
         if name == "gr00t_spatial":
             checks["spatial_head"] = (REPO / "gr00t/model/modules/g1_spatial_ref_head.py").is_file()
             checks["shape"] = (
-                config["state_history_length"], config["state_dim"], config["action_horizon"], config["action_dim"]
+                config["state_history_length"],
+                config["state_dim"],
+                config["action_horizon"],
+                config["action_dim"],
             ) == (5, 79, 15, 50)
             checks["group_width"] = sum(config["action_groups"].values()) == 50
         else:

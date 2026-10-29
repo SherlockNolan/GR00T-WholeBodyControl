@@ -1,11 +1,8 @@
 from collections import OrderedDict
 
-import pytest
-import torch
-
 from gr00t.model.modules.g1_spatial_receding_v2_head import (
-    G1SpatialRecedingV2ActionDecoder,
     V2_ACTION_GROUPS,
+    G1SpatialRecedingV2ActionDecoder,
     add_calibrated_receding_v2_previous_noise,
     build_receding_v2_residual_base,
     encode_receding_v2_action_residual,
@@ -20,6 +17,8 @@ from gr00t.model.modules.g1_spatial_ref_head import (
     so3_right_compose_quat_xyzw,
     so3_right_relative_quat_xyzw,
 )
+import pytest
+import torch
 
 
 def test_v2_action_layout_is_fail_closed():
@@ -52,14 +51,10 @@ def test_v2_dt_aware_regularizer_ignores_invalid_tail():
     action[0, :, 0] = 0.5 * 2.0 * time.square()  # 2 m/s^2 in one channel
     mask = torch.ones_like(action)
     mask[:, 50:] = 0.0
-    baseline = g1_spatial_receding_v2_physics_losses(
-        action, OrderedDict(V2_ACTION_GROUPS), mask
-    )
+    baseline = g1_spatial_receding_v2_physics_losses(action, OrderedDict(V2_ACTION_GROUPS), mask)
     corrupted = action.clone()
     corrupted[:, 50:, 0] = 1e5
-    compared = g1_spatial_receding_v2_physics_losses(
-        corrupted, OrderedDict(V2_ACTION_GROUPS), mask
-    )
+    compared = g1_spatial_receding_v2_physics_losses(corrupted, OrderedDict(V2_ACTION_GROUPS), mask)
     assert baseline["temporal_accel"] > 0
     torch.testing.assert_close(baseline["temporal_accel"], compared["temporal_accel"])
     torch.testing.assert_close(baseline["quat_unit"], torch.zeros(()))
@@ -71,8 +66,14 @@ def test_v2_overlap_aligns_40_rows_by_world_time_and_query_frame():
     anchors = torch.tensor([[0.0, 0.0, 0.0], [0.7, -0.2, 0.4]])
     origins = torch.tensor([0.0, 0.4])
     points = torch.tensor(
-        [[0.0, 0.0, 0.8], [0.1, 0.1, 0.9], [0.1, -0.1, 0.9],
-         [-0.1, 0.1, 0.1], [-0.1, -0.1, 0.1], [0.0, 0.0, 1.1]]
+        [
+            [0.0, 0.0, 0.8],
+            [0.1, 0.1, 0.9],
+            [0.1, -0.1, 0.9],
+            [-0.1, 0.1, 0.1],
+            [-0.1, -0.1, 0.1],
+            [0.0, 0.0, 1.1],
+        ]
     )
     for sample, origin in enumerate(origins):
         time = origin + 0.02 * torch.arange(60)
@@ -129,9 +130,7 @@ def test_v2_h70_overlap_snaps_float32_query_times_to_50_rows():
 
 def test_residual_previous40_builds_hold_base_and_roundtrips_absolute_action():
     previous = torch.zeros(1, 40, 62)
-    current_rotation = so3_exp_quat_xyzw(
-        torch.tensor([[[0.0, 0.0, torch.pi / 2]] * 6])
-    )
+    current_rotation = so3_exp_quat_xyzw(torch.tensor([[[0.0, 0.0, torch.pi / 2]] * 6]))
     previous_rotation = current_rotation[:, None].expand(-1, 40, -1, -1).clone()
     previous[..., 18:42] = previous_rotation.reshape(1, 40, 24)
     previous[..., :18] = torch.arange(40).view(1, 40, 1) / 100.0
@@ -148,9 +147,9 @@ def test_residual_previous40_builds_hold_base_and_roundtrips_absolute_action():
     target = base.clone()
     target[..., :18] += 0.07
     target[..., 42:] -= 0.11
-    delta_rotation = so3_exp_quat_xyzw(
-        torch.tensor([[[0.4, 0.0, 0.0]] * 6])
-    )[:, None].expand(-1, 60, -1, -1)
+    delta_rotation = so3_exp_quat_xyzw(torch.tensor([[[0.4, 0.0, 0.0]] * 6]))[:, None].expand(
+        -1, 60, -1, -1
+    )
     base_rotation = base[..., 18:42].reshape(1, 60, 6, 4)
     target_rotation = so3_right_compose_quat_xyzw(base_rotation, delta_rotation)
     target[..., 18:42] = target_rotation.reshape(1, 60, 24)
@@ -275,10 +274,13 @@ def test_rotation_velocity_consistency_uses_finite_so3_increment_error():
         activation_step=20,
         pre_activation_weight=1.0,
     )
-    expected = so3_relative_log_xyzw(
-        so3_right_relative_quat_xyzw(base, old_next),
-        so3_right_relative_quat_xyzw(base, new_next),
-    ).norm() / 0.02
+    expected = (
+        so3_relative_log_xyzw(
+            so3_right_relative_quat_xyzw(base, old_next),
+            so3_right_relative_quat_xyzw(base, new_next),
+        ).norm()
+        / 0.02
+    )
     torch.testing.assert_close(
         terms["rotation_velocity_rmse_rad_s"], expected, atol=1e-5, rtol=1e-5
     )

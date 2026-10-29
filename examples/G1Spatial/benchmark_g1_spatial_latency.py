@@ -34,10 +34,14 @@ G1_STATE_DIMS = {
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("action-head", "policy"), default="action-head")
-    parser.add_argument("--model-path", default=None, help="Fine-tuned GR00T checkpoint for --mode policy.")
+    parser.add_argument(
+        "--model-path", default=None, help="Fine-tuned GR00T checkpoint for --mode policy."
+    )
     parser.add_argument("--embodiment-tag", default="NEW_EMBODIMENT")
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--dtype", choices=("auto", "float32", "float16", "bfloat16"), default="auto")
+    parser.add_argument(
+        "--dtype", choices=("auto", "float32", "float16", "bfloat16"), default="auto"
+    )
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=50)
@@ -98,7 +102,9 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Require and benchmark the independent 60x62/2.5 Hz Spatial v2 ABI.",
     )
-    parser.add_argument("--use-alternate-vl-dit", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--use-alternate-vl-dit", action=argparse.BooleanOptionalAction, default=True
+    )
 
     parser.add_argument("--image-height", type=int, default=256)
     parser.add_argument("--image-width", type=int, default=256)
@@ -602,9 +608,7 @@ def make_policy_observation(policy: Any, args: argparse.Namespace) -> dict[str, 
     metadata_keys = set(getattr(action_config, "metadata_keys", None) or [])
     previous_key = "g1_spatial_previous_chunk_aligned_action"
     residual_previous_key = "g1_spatial_residual_previous_chunk_aligned_action"
-    configured_previous_keys = metadata_keys.intersection(
-        {previous_key, residual_previous_key}
-    )
+    configured_previous_keys = metadata_keys.intersection({previous_key, residual_previous_key})
     if len(configured_previous_keys) > 1:
         raise RuntimeError("Benchmark modality mixes previous-chunk ABI versions")
     if configured_previous_keys:
@@ -631,13 +635,9 @@ def make_policy_observation(policy: Any, args: argparse.Namespace) -> dict[str, 
         valid_mask = np.zeros((batch_size, previous_horizon), dtype=np.float32)
         valid_mask[:, :40] = 1.0
         observation["metadata"] = {
-            conditioned_key: np.zeros(
-                (batch_size, previous_horizon, action_dim), dtype=np.float32
-            ),
+            conditioned_key: np.zeros((batch_size, previous_horizon, action_dim), dtype=np.float32),
             mask_key: valid_mask,
-            available_key: np.ones(
-                (batch_size, 1), dtype=np.float32
-            ),
+            available_key: np.ones((batch_size, 1), dtype=np.float32),
         }
     return observation
 
@@ -696,9 +696,7 @@ def benchmark_policy_stages(
 
         start = time.perf_counter()
         with torch.inference_mode():
-            model_pred = policy.model.action_head.get_action(
-                backbone_outputs, action_inputs, None
-            )
+            model_pred = policy.model.action_head.get_action(backbone_outputs, action_inputs, None)
         synchronize(device)
         action_head_s = time.perf_counter() - start
 
@@ -711,9 +709,7 @@ def benchmark_policy_stages(
         unnormalized_action = policy.processor.decode_action(
             normalized_action, policy.embodiment_tag, batched_states
         )
-        action = {
-            key: value.astype(np.float32) for key, value in unnormalized_action.items()
-        }
+        action = {key: value.astype(np.float32) for key, value in unnormalized_action.items()}
         if policy.strict:
             policy.check_action(action)
         decode_s = time.perf_counter() - start
@@ -826,9 +822,7 @@ def benchmark_policy(args: argparse.Namespace) -> dict[str, Any]:
         }
     )
     if args.stage_breakdown:
-        summary["stage_breakdown"] = benchmark_policy_stages(
-            policy, observation, args, device
-        )
+        summary["stage_breakdown"] = benchmark_policy_stages(policy, observation, args, device)
     return summary
 
 

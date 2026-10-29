@@ -34,21 +34,15 @@ G1_V2_OVERLAP_ENABLED = _env_bool("G1_SPATIAL_V2_OVERLAP_ENABLED", False)
 G1_STATE_GRAVITY_HANDS_ONLY = _env_bool("G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY", False)
 G1_STATE_PELVIS_ANCHOR_POSE = _env_bool("G1_SPATIAL_STATE_PELVIS_ANCHOR_POSE", False)
 if G1_STATE_PELVIS_ANCHOR_POSE and not G1_STATE_GRAVITY_HANDS_ONLY:
-    raise ValueError('Ground-anchor state27 requires the reduced measured-hands profile selector')
-G1_PREVIOUS_CHUNK_CONDITIONING = _env_bool(
-    "G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING", False
-)
+    raise ValueError("Ground-anchor state27 requires the reduced measured-hands profile selector")
+G1_PREVIOUS_CHUNK_CONDITIONING = _env_bool("G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING", False)
 G1_RESIDUAL_PREVIOUS40 = _env_bool("G1_SPATIAL_RESIDUAL_PREVIOUS40", False)
 G1_ABSOLUTE_PREVIOUS40 = _env_bool("G1_SPATIAL_ABSOLUTE_PREVIOUS40", False)
 if G1_RESIDUAL_PREVIOUS40 and G1_ABSOLUTE_PREVIOUS40:
     raise ValueError("Residual and absolute previous40 modes are mutually exclusive")
 G1_OVERLAP40_CONDITION = G1_RESIDUAL_PREVIOUS40 or G1_ABSOLUTE_PREVIOUS40
-G1_VISUAL_HISTORY_FRAMES = int(
-    os.environ.get("G1_SPATIAL_VISUAL_HISTORY_FRAMES", "1")
-)
-G1_TRACKER_WINDOW_HORIZON = int(
-    os.environ.get("G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON", "10")
-)
+G1_VISUAL_HISTORY_FRAMES = int(os.environ.get("G1_SPATIAL_VISUAL_HISTORY_FRAMES", "1"))
+G1_TRACKER_WINDOW_HORIZON = int(os.environ.get("G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON", "10"))
 if G1_TRACKER_WINDOW_HORIZON not in (10, 20, 30):
     raise ValueError(
         "G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON must be 10, 20 or 30; "
@@ -57,16 +51,13 @@ if G1_TRACKER_WINDOW_HORIZON not in (10, 20, 30):
 G1_ACTION_HORIZON = 60 + G1_TRACKER_WINDOW_HORIZON - 10
 if G1_VISUAL_HISTORY_FRAMES not in (1, 3):
     raise ValueError(
-        "G1_SPATIAL_VISUAL_HISTORY_FRAMES must be 1 or 3; "
-        f"got {G1_VISUAL_HISTORY_FRAMES}"
+        f"G1_SPATIAL_VISUAL_HISTORY_FRAMES must be 1 or 3; got {G1_VISUAL_HISTORY_FRAMES}"
     )
 # Visual history is an observation choice, not a previous-action ABI.  The
 # no-previous model keeps three images while omitting previous trajectory data.
 if G1_OVERLAP40_CONDITION:
     if not G1_PREVIOUS_CHUNK_CONDITIONING:
-        raise ValueError(
-            "The previous40 ABI requires previous-chunk conditioning"
-        )
+        raise ValueError("The previous40 ABI requires previous-chunk conditioning")
     if G1_TRACKER_WINDOW_HORIZON != 10 or G1_ACTION_HORIZON != 60:
         raise ValueError("Previous40 is an H60/tracker10-only ABI")
 G1_PREVIOUS_METADATA_KEYS = (
@@ -101,18 +92,27 @@ g1_spatial_receding_v2_config = {
     # 0.8 s.  It never changes the action label anchor at the current row.
     "video": ModalityConfig(
         delta_indices=list(range(1 - G1_VISUAL_HISTORY_FRAMES, 1)),
-        modality_keys=[v.strip() for v in os.environ.get("G1_SPATIAL_VIDEO_KEYS", "ego_view").split(",")],
+        modality_keys=[
+            v.strip() for v in os.environ.get("G1_SPATIAL_VIDEO_KEYS", "ego_view").split(",")
+        ],
     ),
     "state": ModalityConfig(
-        delta_indices=[int(v) for v in os.environ.get("G1_SPATIAL_STATE_DELTA_INDICES", "-4,-3,-2,-1,0").split(",")],
-        modality_keys=["proprio", "wrist_pos", "hand_joint_pos"] if G1_STATE_GRAVITY_HANDS_ONLY else [
+        delta_indices=[
+            int(v)
+            for v in os.environ.get("G1_SPATIAL_STATE_DELTA_INDICES", "-4,-3,-2,-1,0").split(",")
+        ],
+        modality_keys=["proprio", "wrist_pos", "hand_joint_pos"]
+        if G1_STATE_GRAVITY_HANDS_ONLY
+        else [
             "proprio",
             "heading_xy_world_z_key_pos",
             "heading_key_rot",
             "wrist_pos",
             "gripper_state",
         ],
-        mean_std_embedding_keys=["proprio", "wrist_pos", "hand_joint_pos"] if G1_STATE_GRAVITY_HANDS_ONLY else [
+        mean_std_embedding_keys=["proprio", "wrist_pos", "hand_joint_pos"]
+        if G1_STATE_GRAVITY_HANDS_ONLY
+        else [
             "proprio",
             "heading_xy_world_z_key_pos",
             "wrist_pos",
@@ -134,9 +134,7 @@ g1_spatial_receding_v2_config = {
         # repeat every chunk whose first six extra-control channels move by at
         # least the configured physical angle.
         paired_focus_action_key=(
-            "extra_control_target"
-            if G1_V2_OVERLAP_ENABLED and G1_GRASP_PAIR_REPEAT > 1
-            else None
+            "extra_control_target" if G1_V2_OVERLAP_ENABLED and G1_GRASP_PAIR_REPEAT > 1 else None
         ),
         paired_focus_channel=-1,
         paired_focus_threshold=0.5,
@@ -155,11 +153,7 @@ g1_spatial_receding_v2_config = {
             "g1_spatial_query_anchor_xy_yaw",
             "g1_spatial_trajectory_origin_time_s",
         ]
-        + (
-            G1_PREVIOUS_METADATA_KEYS
-            if G1_PREVIOUS_CHUNK_CONDITIONING
-            else []
-        ),
+        + (G1_PREVIOUS_METADATA_KEYS if G1_PREVIOUS_CHUNK_CONDITIONING else []),
         modality_keys=[
             "future_heading_xy_world_z_key_pos",
             "future_heading_key_rot",
@@ -184,25 +178,33 @@ g1_spatial_receding_v2_config = {
 
 
 if G1_STATE_PELVIS_ANCHOR_POSE:
-    state_config = g1_spatial_receding_v2_config['state']
+    state_config = g1_spatial_receding_v2_config["state"]
     if state_config.delta_indices != [0]:
-        raise ValueError('Ground-anchor state27 requires only current state [0]')
-    if g1_spatial_receding_v2_config['video'].delta_indices != [-2,-1,0]:
-        raise ValueError('Ground-anchor state27 retains temporal-3 images')
-    state_config.modality_keys = ['wrist_pos','hand_joint_pos','pelvis_heading_xy_world_z_pos','pelvis_heading_rot']
-    state_config.mean_std_embedding_keys = ['wrist_pos','hand_joint_pos','pelvis_heading_xy_world_z_pos']
-    state_config.identity_embedding_keys = ['pelvis_heading_rot']
+        raise ValueError("Ground-anchor state27 requires only current state [0]")
+    if g1_spatial_receding_v2_config["video"].delta_indices != [-2, -1, 0]:
+        raise ValueError("Ground-anchor state27 retains temporal-3 images")
+    state_config.modality_keys = [
+        "wrist_pos",
+        "hand_joint_pos",
+        "pelvis_heading_xy_world_z_pos",
+        "pelvis_heading_rot",
+    ]
+    state_config.mean_std_embedding_keys = [
+        "wrist_pos",
+        "hand_joint_pos",
+        "pelvis_heading_xy_world_z_pos",
+    ]
+    state_config.identity_embedding_keys = ["pelvis_heading_rot"]
 
 if os.environ.get("G1_SPATIAL_STATE_MEASURED_SIXPOINT_POSE", "0") == "1":
     if not G1_STATE_PELVIS_ANCHOR_POSE:
         raise ValueError("Measured six-point state requires the current state27 base")
-    state_config = g1_spatial_receding_v2_config['state']
-    state_config.modality_keys += ['measured_key_pos', 'measured_key_rot']
-    state_config.mean_std_embedding_keys += ['measured_key_pos']
-    state_config.identity_embedding_keys += ['measured_key_rot']
+    state_config = g1_spatial_receding_v2_config["state"]
+    state_config.modality_keys += ["measured_key_pos", "measured_key_rot"]
+    state_config.mean_std_embedding_keys += ["measured_key_pos"]
+    state_config.identity_embedding_keys += ["measured_key_rot"]
 
 register_modality_config(
     g1_spatial_receding_v2_config,
     embodiment_tag=EmbodimentTag.NEW_EMBODIMENT,
 )
-

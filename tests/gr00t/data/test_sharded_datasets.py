@@ -23,12 +23,12 @@ ShardedMixtureDataset tests use lightweight mock ShardedDataset instances.
 
 from unittest.mock import MagicMock, patch
 
-from gr00t.data.dataset.sharded_single_step_dataset import ShardedSingleStepDataset
 from gr00t.data.dataset.sharded_mixture_dataset import (
     ShardedMixtureDataset,
     _get_default_pg_tensor_device,
     merge_statistics,
 )
+from gr00t.data.dataset.sharded_single_step_dataset import ShardedSingleStepDataset
 from gr00t.data.interfaces import ShardedDataset
 import numpy as np
 import pandas as pd

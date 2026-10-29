@@ -39,12 +39,8 @@ def test_prepare_input_preserves_spatial_timing_metadata_in_fp32():
 
 def test_paired_collator_rebases_large_absolute_times_before_bf16_cast():
     collator = object.__new__(Gr00tN1d7DataCollator)
-    current = {
-        "g1_spatial_trajectory_origin_time_s": np.asarray(64.8, dtype=np.float32)
-    }
-    following = {
-        "g1_spatial_trajectory_origin_time_s": np.asarray(65.2, dtype=np.float32)
-    }
+    current = {"g1_spatial_trajectory_origin_time_s": np.asarray(64.8, dtype=np.float32)}
+    following = {"g1_spatial_trajectory_origin_time_s": np.asarray(65.2, dtype=np.float32)}
 
     batch = collator([{"g1_spatial_consistency_pair": (current, following)}])
 
@@ -57,10 +53,16 @@ def test_paired_collator_rebases_large_absolute_times_before_bf16_cast():
 
 
 def test_prepare_input_preserves_feedback_ages_and12_percent_in_fp32():
-    inputs={'g1_spatial_feedback_age_steps':torch.tensor([4990.,4991.]),
-            'g1_spatial_feedback_target_fraction':torch.tensor(.12)}
-    _,actual=Gr00tN1d7.prepare_input(_FakeModel(),inputs)
-    assert actual['g1_spatial_feedback_age_steps'].dtype==torch.float32
-    torch.testing.assert_close(actual['g1_spatial_feedback_age_steps'],torch.tensor([4990.,4991.]),atol=0,rtol=0)
-    assert actual['g1_spatial_feedback_target_fraction'].dtype==torch.float32
-    torch.testing.assert_close(actual['g1_spatial_feedback_target_fraction'],torch.tensor(.12),atol=0,rtol=0)
+    inputs = {
+        "g1_spatial_feedback_age_steps": torch.tensor([4990.0, 4991.0]),
+        "g1_spatial_feedback_target_fraction": torch.tensor(0.12),
+    }
+    _, actual = Gr00tN1d7.prepare_input(_FakeModel(), inputs)
+    assert actual["g1_spatial_feedback_age_steps"].dtype == torch.float32
+    torch.testing.assert_close(
+        actual["g1_spatial_feedback_age_steps"], torch.tensor([4990.0, 4991.0]), atol=0, rtol=0
+    )
+    assert actual["g1_spatial_feedback_target_fraction"].dtype == torch.float32
+    torch.testing.assert_close(
+        actual["g1_spatial_feedback_target_fraction"], torch.tensor(0.12), atol=0, rtol=0
+    )

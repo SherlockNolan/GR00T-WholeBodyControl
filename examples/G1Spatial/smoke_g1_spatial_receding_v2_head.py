@@ -57,7 +57,16 @@ def main() -> None:
     assert actual == expected
     assert list(condition.shape) == [2, 5, 32]
     assert all(torch.isfinite(value) for value in losses.values())
-    print(json.dumps({"decoded_shapes": actual, "condition_shape": list(condition.shape), "losses": {key: float(value) for key, value in losses.items()}}, indent=2))
+    print(
+        json.dumps(
+            {
+                "decoded_shapes": actual,
+                "condition_shape": list(condition.shape),
+                "losses": {key: float(value) for key, value in losses.items()},
+            },
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":

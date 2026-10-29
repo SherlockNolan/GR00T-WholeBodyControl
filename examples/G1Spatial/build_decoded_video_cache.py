@@ -11,10 +11,9 @@ from pathlib import Path
 import statistics
 import time
 
-import numpy as np
-
-from gr00t.utils.decoded_video_cache import read_cached_frames, write_cache
+from gr00t.utils.decoded_video_cache import read_cached_frames, write_cache  # noqa: F401
 from gr00t.utils.video_utils import get_frames_by_indices
+import numpy as np
 
 
 def main():
@@ -25,7 +24,11 @@ def main():
     parser.add_argument("--max-episodes", type=int, default=3)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--build-only", action="store_true", help="Verify all pixels once without repeated benchmark decodes")
+    parser.add_argument(
+        "--build-only",
+        action="store_true",
+        help="Verify all pixels once without repeated benchmark decodes",
+    )
     args = parser.parse_args()
     assert args.max_episodes > 0 and args.repeats > 0
     os.environ.pop("GROOT_DECODED_VIDEO_CACHE_ROOT", None)
@@ -35,9 +38,13 @@ def main():
     key = modality["video"][args.video_key].get(
         "original_key", f"observation.images.{args.video_key}"
     )
-    episodes = [json.loads(s) for s in (args.dataset_path / "meta/episodes.jsonl").read_text().splitlines() if s.strip()]
+    episodes = [
+        json.loads(s)
+        for s in (args.dataset_path / "meta/episodes.jsonl").read_text().splitlines()
+        if s.strip()
+    ]
     rows = []
-    for episode in episodes[:args.max_episodes]:
+    for episode in episodes[: args.max_episodes]:
         # The preceding episode benchmark leaves cache reads enabled.
         os.environ.pop("GROOT_DECODED_VIDEO_CACHE_ROOT", None)
         index = episode["episode_index"]
@@ -71,20 +78,42 @@ def main():
             np.testing.assert_array_equal(cached, original)
             # History at episode start repeats frame0; out-of-order indices
             # must retain exactly the same ordering and pixels.
-            history = np.array([0, 0, min(2, len(indices)-1), 1, 0])
-            np.testing.assert_array_equal(get_frames_by_indices(str(video), history), original[history])
-        rows.append({"episode": index, "frames":len(indices), "rgb_bytes":source.nbytes,
-                     "pixel_exact": True, "source_sha256":metadata["source_sha256"],
-                     "decode_wall_ms":1000*statistics.median(cold),
-                     "cache_wall_ms":1000*statistics.median(warm),
-                     "decode_cpu_ms":1000*statistics.median(cold_cpu),
-                     "cache_cpu_ms":1000*statistics.median(warm_cpu)})
+            history = np.array([0, 0, min(2, len(indices) - 1), 1, 0])
+            np.testing.assert_array_equal(
+                get_frames_by_indices(str(video), history), original[history]
+            )
+        rows.append(
+            {
+                "episode": index,
+                "frames": len(indices),
+                "rgb_bytes": source.nbytes,
+                "pixel_exact": True,
+                "source_sha256": metadata["source_sha256"],
+                "decode_wall_ms": 1000 * statistics.median(cold),
+                "cache_wall_ms": 1000 * statistics.median(warm),
+                "decode_cpu_ms": 1000 * statistics.median(cold_cpu),
+                "cache_cpu_ms": 1000 * statistics.median(warm_cpu),
+            }
+        )
         if len(rows) % 50 == 0:
-            print(json.dumps({"completed_episodes":len(rows),"video_key":args.video_key}),flush=True)
-    report = {"cpu_only":True, "episodes":len(rows), "all_pixels_exact":True,
-              "decoder_threads":1, "repeats":args.repeats, "rows":rows,
-              "scope":"episode RGB reads only; not an end-to-end training benchmark",
-              "estimated_full_cache_gib":info["total_frames"]*source.shape[1]*source.shape[2]*3/2**30}
+            print(
+                json.dumps({"completed_episodes": len(rows), "video_key": args.video_key}),
+                flush=True,
+            )
+    report = {
+        "cpu_only": True,
+        "episodes": len(rows),
+        "all_pixels_exact": True,
+        "decoder_threads": 1,
+        "repeats": args.repeats,
+        "rows": rows,
+        "scope": "episode RGB reads only; not an end-to-end training benchmark",
+        "estimated_full_cache_gib": info["total_frames"]
+        * source.shape[1]
+        * source.shape[2]
+        * 3
+        / 2**30,
+    }
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))

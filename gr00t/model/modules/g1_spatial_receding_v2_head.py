@@ -70,10 +70,7 @@ def build_receding_v2_residual_base(
     if OrderedDict(groups) != V2_ACTION_GROUPS:
         raise ValueError("Residual Spatial v2 requires the exact 18+24+20 layout")
     if previous_overlap.ndim != 3 or previous_overlap.shape[-1] != V2_ACTION_DIM:
-        raise ValueError(
-            "Previous overlap must be [B,L,62], got "
-            f"{tuple(previous_overlap.shape)}"
-        )
+        raise ValueError(f"Previous overlap must be [B,L,62], got {tuple(previous_overlap.shape)}")
     expected_overlap = receding_v2_previous_overlap_horizon(action_horizon)
     if previous_overlap.shape[1] != expected_overlap:
         raise ValueError(
@@ -82,8 +79,7 @@ def build_receding_v2_residual_base(
         )
     if tuple(previous_valid_mask.shape) != tuple(previous_overlap.shape[:2]):
         raise ValueError(
-            "Previous valid mask must match [B,L], got "
-            f"{tuple(previous_valid_mask.shape)}"
+            f"Previous valid mask must match [B,L], got {tuple(previous_valid_mask.shape)}"
         )
     if current_heading_rotations.shape != (previous_overlap.shape[0], 6, 4):
         raise ValueError(
@@ -93,9 +89,8 @@ def build_receding_v2_residual_base(
 
     valid = previous_valid_mask > 0.5
     valid_counts = valid.sum(dim=1)
-    prefix = (
-        torch.arange(expected_overlap, device=valid.device).view(1, -1)
-        < valid_counts.view(-1, 1)
+    prefix = torch.arange(expected_overlap, device=valid.device).view(1, -1) < valid_counts.view(
+        -1, 1
     )
     if not bool(torch.equal(valid, prefix)):
         raise ValueError("Previous overlap valid rows must form a contiguous prefix")
@@ -134,9 +129,9 @@ def build_receding_v2_residual_base(
         last_index = (valid_counts - 1).clamp_min(0)
         gather_index = last_index[:, None, None].expand(-1, 1, V2_ACTION_DIM)
         last_value = torch.gather(canonical_previous, 1, gather_index)
-        tail_rows = torch.arange(
-            int(action_horizon), device=base.device
-        ).view(1, -1) >= valid_counts.view(-1, 1)
+        tail_rows = torch.arange(int(action_horizon), device=base.device).view(
+            1, -1
+        ) >= valid_counts.view(-1, 1)
         has_previous = (valid_counts > 0).view(-1, 1, 1)
         base = torch.where(
             (tail_rows.unsqueeze(-1) & has_previous),
@@ -217,9 +212,7 @@ def add_calibrated_receding_v2_previous_noise(
     if previous_valid_mask.shape != previous_overlap.shape[:2]:
         raise ValueError("Previous noise mask must match [B,L]")
     if action_scale.shape != (previous_overlap.shape[0], V2_ACTION_DIM):
-        raise ValueError(
-            f"Action scale must be [B,62], got {tuple(action_scale.shape)}"
-        )
+        raise ValueError(f"Action scale must be [B,62], got {tuple(action_scale.shape)}")
     if noisy_sample_mask.numel() != previous_overlap.shape[0]:
         raise ValueError("Noisy-sample mask must contain one value per batch row")
     parameters = (
@@ -237,15 +230,16 @@ def add_calibrated_receding_v2_previous_noise(
     if not 0.0 <= float(minimum_action_scale) < float("inf"):
         raise ValueError("Previous noise minimum action scale must be finite and non-negative")
     if not 0.0 <= float(relative_std) < float("inf"):
-        raise ValueError("Previous relative noise standard deviation must be finite and non-negative")
+        raise ValueError(
+            "Previous relative noise standard deviation must be finite and non-negative"
+        )
 
     slices = _group_slices(groups)
     result = previous_overlap.clone()
     batch, horizon = previous_overlap.shape[:2]
-    apply_mask = (
-        (previous_valid_mask > 0.5)
-        * noisy_sample_mask.reshape(batch, 1).to(device=previous_overlap.device).bool()
-    )
+    apply_mask = (previous_valid_mask > 0.5) * noisy_sample_mask.reshape(batch, 1).to(
+        device=previous_overlap.device
+    ).bool()
 
     def clipped_vector_noise(
         shape: tuple[int, ...], std: float, clip: float, vector_width: int | None
@@ -273,7 +267,9 @@ def add_calibrated_receding_v2_previous_noise(
             # intermediate on constant channels. Zero-scale channels get no noise.
             scale = raw_scale.float().abs()
             safe_scale = scale.clamp_min(torch.finfo(torch.float32).tiny)
-            normalized_std = (float(physical_component_std) / safe_scale).clamp_max(float(relative_std))
+            normalized_std = (float(physical_component_std) / safe_scale).clamp_max(
+                float(relative_std)
+            )
             normalized = noise.float() / float(physical_component_std) * normalized_std
             return torch.where(scale > 0, normalized, torch.zeros_like(normalized)).to(result.dtype)
         active = raw_scale.abs() >= float(minimum_action_scale)
@@ -288,13 +284,11 @@ def add_calibrated_receding_v2_previous_noise(
             (batch, horizon, 6, 3), position_std_m, position_clip_m, 3
         ).reshape(batch, horizon, 18)
         result[..., position_slice] = result[..., position_slice] + normalize_euclidean_noise(
-            noise_m, position_slice, float(position_std_m) / (3.0 ** 0.5)
+            noise_m, position_slice, float(position_std_m) / (3.0**0.5)
         ) * apply_mask.unsqueeze(-1)
 
     rotation_slice = slices["future_heading_key_rot"]
-    rotations = normalize_quat_xyzw(
-        result[..., rotation_slice].reshape(batch, horizon, 6, 4)
-    )
+    rotations = normalize_quat_xyzw(result[..., rotation_slice].reshape(batch, horizon, 6, 4))
     if float(rotation_std_rad) > 0.0:
         tangent = clipped_vector_noise(
             (batch, horizon, 6, 3), rotation_std_rad, rotation_clip_rad, 3
@@ -312,9 +306,7 @@ def add_calibrated_receding_v2_previous_noise(
     ):
         if float(std) <= 0.0:
             continue
-        noise_rad = clipped_vector_noise(
-            (batch, horizon, width), std, clip, None
-        )
+        noise_rad = clipped_vector_noise((batch, horizon, width), std, clip, None)
         result[..., group_slice] = result[..., group_slice] + normalize_euclidean_noise(
             noise_rad, group_slice, float(std)
         ) * apply_mask.unsqueeze(-1)
@@ -336,7 +328,9 @@ def encode_receding_v2_action_residual(
     encoded = absolute_action - residual_base
     rotation_slice = slices["future_heading_key_rot"]
     base_rotation = residual_base[..., rotation_slice].reshape(*absolute_action.shape[:-1], 6, 4)
-    target_rotation = absolute_action[..., rotation_slice].reshape(*absolute_action.shape[:-1], 6, 4)
+    target_rotation = absolute_action[..., rotation_slice].reshape(
+        *absolute_action.shape[:-1], 6, 4
+    )
     relative_rotation = so3_right_relative_quat_xyzw(base_rotation, target_rotation)
     encoded[..., rotation_slice] = relative_rotation.reshape(*absolute_action.shape[:-1], 24)
     return encoded
@@ -383,9 +377,7 @@ def finalize_receding_v2_action_output(
         return predicted_action
     if residual_base is None:
         raise ValueError("residual previous40 output requires a residual base")
-    return reconstruct_receding_v2_absolute_action(
-        predicted_action, residual_base, groups
-    )
+    return reconstruct_receding_v2_absolute_action(predicted_action, residual_base, groups)
 
 
 def parse_receding_v2_action_groups(
@@ -430,6 +422,7 @@ class Prefix27LayerNorm(nn.LayerNorm):
     identity). Joint LayerNorm over69 would perturb the original27 even when new
     input weights are zero and would not be a faithful50k continuation.
     """
+
     def __init__(self):
         super().__init__(27)
 
@@ -451,7 +444,9 @@ class G1SpatialRecedingV2Conditioner(nn.Module):
     ) -> None:
         super().__init__()
         if int(condition_dim) not in (23, 27, 30, 69, 76, 79):
-            raise ValueError(f"Spatial v2 condition_dim={condition_dim}; expected explicit23,27,30,76or79")
+            raise ValueError(
+                f"Spatial v2 condition_dim={condition_dim}; expected explicit23,27,30,76or79"
+            )
         if int(max_history_length) not in (1, 3, 5):
             raise ValueError(
                 f"Spatial v2 state history={max_history_length}; expected explicit1,3or legacy5frames"
@@ -479,7 +474,10 @@ class G1SpatialRecedingV2Conditioner(nn.Module):
             nn.init.zeros_(self.frame_projector[-1].bias)
 
     def forward(self, condition: torch.Tensor) -> torch.Tensor:
-        if condition.ndim != 3 or condition.shape[1:] != (self.max_history_length, self.condition_dim):
+        if condition.ndim != 3 or condition.shape[1:] != (
+            self.max_history_length,
+            self.condition_dim,
+        ):
             raise ValueError(
                 f"Spatial v2 state must be [B,{self.max_history_length},{self.condition_dim}], got {tuple(condition.shape)}"
             )
@@ -586,7 +584,7 @@ class G1SpatialRecedingV2ActionDecoder(nn.Module):
             )
         # The model passes state+action tokens. Decode only the final dense
         # trajectory tokens, so no implicit time length can leak from v1.
-        x = x[:, -self.action_horizon:]
+        x = x[:, -self.action_horizon :]
         batch, horizon, _ = x.shape
         if horizon != self.action_horizon:
             raise AssertionError(horizon)
@@ -659,9 +657,9 @@ def g1_spatial_receding_v2_physics_losses(
     quaternion = physical_action[..., rotation_slice].reshape(
         physical_action.shape[0], horizon, 6, 4
     )
-    quaternion_mask = action_mask[..., rotation_slice].reshape(
-        action_mask.shape[0], horizon, 6, 4
-    ).amin(dim=-1)
+    quaternion_mask = (
+        action_mask[..., rotation_slice].reshape(action_mask.shape[0], horizon, 6, 4).amin(dim=-1)
+    )
     norm = quaternion.norm(dim=-1)
     losses["quat_unit"] = _masked_mean((norm - 1.0).square(), quaternion_mask)
     quaternion = quaternion / norm.unsqueeze(-1).clamp_min(1e-6)
@@ -679,9 +677,7 @@ def g1_spatial_receding_v2_physics_losses(
     # directly by dt**2 instead of constructing angular_speed through acos.
     angular_speed_squared = 8.0 * (1.0 - dot) / (dt * dt)
     velocity_mask = quaternion_mask[:, 1:] * quaternion_mask[:, :-1]
-    losses["quat_geodesic_smooth"] = _masked_mean(
-        angular_speed_squared, velocity_mask
-    )
+    losses["quat_geodesic_smooth"] = _masked_mean(angular_speed_squared, velocity_mask)
 
     acceleration_numerator = torch.zeros((), device=physical_action.device, dtype=torch.float32)
     acceleration_denominator = torch.zeros_like(acceleration_numerator)
@@ -700,4 +696,3 @@ def g1_spatial_receding_v2_physics_losses(
         acceleration_denominator = acceleration_denominator + valid.sum()
     losses["temporal_accel"] = acceleration_numerator / (acceleration_denominator + 1e-6)
     return losses
-

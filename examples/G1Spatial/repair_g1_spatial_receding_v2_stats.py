@@ -9,13 +9,9 @@ import os
 from pathlib import Path
 import tempfile
 
+from gr00t.data.stats import STATS_FINGERPRINTS_KEY, _compute_stats_fingerprint
 import numpy as np
 import pandas as pd
-
-from gr00t.data.stats import (
-    STATS_FINGERPRINTS_KEY,
-    _compute_stats_fingerprint,
-)
 
 
 MASK_AUDIT_KEY = "g1_spatial_v2_action_mask_statistics"
@@ -27,9 +23,7 @@ SUPPORTED_SCHEMAS = {
 
 
 def _cell_array(values: pd.Series, *, dtype: np.dtype) -> np.ndarray:
-    return np.asarray(
-        [np.stack(np.asarray(value).tolist()) for value in values], dtype=dtype
-    )
+    return np.asarray([np.stack(np.asarray(value).tolist()) for value in values], dtype=dtype)
 
 
 def repair(dataset: Path) -> dict[str, object]:
@@ -53,9 +47,7 @@ def repair(dataset: Path) -> dict[str, object]:
     )
     temporary_path = Path(temporary.name)
     temporary.close()
-    valid_rows = np.memmap(
-        temporary_path, mode="w+", dtype=np.float32, shape=(expected_valid, 62)
-    )
+    valid_rows = np.memmap(temporary_path, mode="w+", dtype=np.float32, shape=(expected_valid, 62))
     cursor = 0
     padded = 0
     try:
@@ -64,9 +56,7 @@ def repair(dataset: Path) -> dict[str, object]:
                 parquet_path, columns=["action", "g1_spatial_v2_action_valid_mask"]
             )
             action = _cell_array(frame["action"], dtype=np.float32)
-            mask = _cell_array(
-                frame["g1_spatial_v2_action_valid_mask"], dtype=np.bool_
-            )
+            mask = _cell_array(frame["g1_spatial_v2_action_valid_mask"], dtype=np.bool_)
             if action.shape[1:] != (60, 62) or mask.shape[1:] != (60,):
                 raise ValueError(
                     f"Bad action/mask shape in {parquet_path}: {action.shape}, {mask.shape}"
@@ -100,11 +90,7 @@ def repair(dataset: Path) -> dict[str, object]:
                 np.asarray(valid_rows[:, channel]), [0.01, 0.99]
             )
 
-        stats = (
-            json.loads(stats_path.read_text(encoding="utf-8"))
-            if stats_path.is_file()
-            else {}
-        )
+        stats = json.loads(stats_path.read_text(encoding="utf-8")) if stats_path.is_file() else {}
         stats["action"] = {
             "min": minimum.tolist(),
             "max": maximum.tolist(),
@@ -121,9 +107,7 @@ def repair(dataset: Path) -> dict[str, object]:
         fingerprints = stats.get(STATS_FINGERPRINTS_KEY)
         if not isinstance(fingerprints, dict):
             fingerprints = {}
-        fingerprints["action"] = _compute_stats_fingerprint(
-            "action", info["features"]["action"]
-        )
+        fingerprints["action"] = _compute_stats_fingerprint("action", info["features"]["action"])
         stats[STATS_FINGERPRINTS_KEY] = fingerprints
         temporary_json = stats_path.with_suffix(".json.tmp")
         temporary_json.write_text(

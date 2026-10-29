@@ -213,9 +213,7 @@ class MultiEmbodimentActionEncoder(nn.Module):
         elif timesteps.dim() == 2 and tuple(timesteps.shape) == (B, T):
             pass
         else:
-            raise ValueError(
-                "Expected `timesteps` shape (B,) or (B,T)."
-            )
+            raise ValueError("Expected `timesteps` shape (B,) or (B,T).")
 
         # 2) Standard action MLP step for shape => (B, T, w)
         a_emb = self.W1(actions, cat_ids)

@@ -21,9 +21,14 @@ import math
 import os
 from pathlib import Path
 
+
 if os.environ.get("GROOT_RANK_STARTUP_STAGGER_SECONDS"):
     import time
-    time.sleep(int(os.environ.get("LOCAL_RANK", "0")) * float(os.environ["GROOT_RANK_STARTUP_STAGGER_SECONDS"]))
+
+    time.sleep(
+        int(os.environ.get("LOCAL_RANK", "0"))
+        * float(os.environ["GROOT_RANK_STARTUP_STAGGER_SECONDS"])
+    )
 
 import tyro
 
@@ -156,28 +161,14 @@ if __name__ == "__main__":
     config.model.backbone_trainable_params_fp32 = True
     config.model.use_relative_action = True
 
-    use_g1_spatial_receding_v2 = env_bool(
-        "G1_SPATIAL_RECEDING_V2_HEAD", False
-    )
-    g1_spatial_tracker_window_horizon = env_int(
-        "G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON", 10
-    )
+    use_g1_spatial_receding_v2 = env_bool("G1_SPATIAL_RECEDING_V2_HEAD", False)
+    g1_spatial_tracker_window_horizon = env_int("G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON", 10)
     if g1_spatial_tracker_window_horizon not in (10, 20, 30):
-        raise ValueError(
-            "G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON must be 10, 20 or 30"
-        )
-    g1_spatial_expected_action_horizon = (
-        60 + g1_spatial_tracker_window_horizon - 10
-    )
-    use_g1_spatial_previous_chunk = env_bool(
-        "G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING", False
-    )
-    use_g1_spatial_residual_previous40 = env_bool(
-        "G1_SPATIAL_RESIDUAL_PREVIOUS40", False
-    )
-    use_g1_spatial_absolute_previous40 = env_bool(
-        "G1_SPATIAL_ABSOLUTE_PREVIOUS40", False
-    )
+        raise ValueError("G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON must be 10, 20 or 30")
+    g1_spatial_expected_action_horizon = 60 + g1_spatial_tracker_window_horizon - 10
+    use_g1_spatial_previous_chunk = env_bool("G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING", False)
+    use_g1_spatial_residual_previous40 = env_bool("G1_SPATIAL_RESIDUAL_PREVIOUS40", False)
+    use_g1_spatial_absolute_previous40 = env_bool("G1_SPATIAL_ABSOLUTE_PREVIOUS40", False)
     use_g1_spatial_rtc = env_bool("G1_SPATIAL_RTC_ENABLED", False)
     if use_g1_spatial_rtc:
         if not use_g1_spatial_absolute_previous40 or use_g1_spatial_residual_previous40:
@@ -200,9 +191,7 @@ if __name__ == "__main__":
     use_g1_spatial_overlap40_condition = (
         use_g1_spatial_residual_previous40 or use_g1_spatial_absolute_previous40
     )
-    g1_spatial_visual_history_frames = env_int(
-        "G1_SPATIAL_VISUAL_HISTORY_FRAMES", 1
-    )
+    g1_spatial_visual_history_frames = env_int("G1_SPATIAL_VISUAL_HISTORY_FRAMES", 1)
     if g1_spatial_visual_history_frames not in (1, 3):
         raise ValueError(
             "G1_SPATIAL_VISUAL_HISTORY_FRAMES must be 1 or 3; "
@@ -212,14 +201,10 @@ if __name__ == "__main__":
     # independent inputs.  In particular, the no-previous ABI deliberately
     # keeps three image frames while removing the previous trajectory tokens.
     if use_g1_spatial_previous_chunk and not use_g1_spatial_receding_v2:
-        raise ValueError(
-            "G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING requires the receding-v2 head"
-        )
+        raise ValueError("G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING requires the receding-v2 head")
     if use_g1_spatial_overlap40_condition:
         if not use_g1_spatial_previous_chunk or not use_g1_spatial_receding_v2:
-            raise ValueError(
-                "The previous40 ABI requires receding-v2 previous-chunk conditioning"
-            )
+            raise ValueError("The previous40 ABI requires receding-v2 previous-chunk conditioning")
         if g1_spatial_tracker_window_horizon != 10:
             raise ValueError(
                 "Previous40 is an H60/tracker10-only ABI; "
@@ -228,9 +213,7 @@ if __name__ == "__main__":
     if env_bool("G1_SPATIAL_REF_HEAD", False) or use_g1_spatial_receding_v2:
         config.model.use_g1_spatial_ref_head = True
         config.model.use_g1_spatial_receding_v2_head = use_g1_spatial_receding_v2
-        config.model.g1_spatial_previous_chunk_conditioning = (
-            use_g1_spatial_previous_chunk
-        )
+        config.model.g1_spatial_previous_chunk_conditioning = use_g1_spatial_previous_chunk
         config.model.g1_spatial_previous_chunk_dropout_prob = env_float(
             "G1_SPATIAL_PREVIOUS_CHUNK_DROPOUT_PROB", 0.10
         )
@@ -241,15 +224,19 @@ if __name__ == "__main__":
         if config.model.g1_spatial_rtc_soft_overlap and not use_g1_spatial_rtc:
             raise ValueError("Soft overlap requires RTC20")
         config.model.g1_spatial_rtc_prefix_steps = 20
-        rtc_predicted_prefix = env_bool('G1_SPATIAL_RTC_PREDICTED_PREFIX', False)
-        if rtc_predicted_prefix and (not use_g1_spatial_rtc or
-                not os.environ.get('G1_SPATIAL_FEEDBACK_REQUESTS') or
-                not os.environ.get('G1_SPATIAL_PREDICTED_PREVIOUS_CACHE')):
-            raise ValueError('Predicted RTC prefixes require RTC and explicit demand/cache paths')
+        rtc_predicted_prefix = env_bool("G1_SPATIAL_RTC_PREDICTED_PREFIX", False)
+        if rtc_predicted_prefix and (
+            not use_g1_spatial_rtc
+            or not os.environ.get("G1_SPATIAL_FEEDBACK_REQUESTS")
+            or not os.environ.get("G1_SPATIAL_PREDICTED_PREVIOUS_CACHE")
+        ):
+            raise ValueError("Predicted RTC prefixes require RTC and explicit demand/cache paths")
         config.model.g1_spatial_rtc_training_prefix_source = (
-            'mixed_predicted' if rtc_predicted_prefix else 'demonstration')
+            "mixed_predicted" if rtc_predicted_prefix else "demonstration"
+        )
         config.model.g1_spatial_rtc_predicted_prefix_fraction = (
-            env_float('G1_SPATIAL_FEEDBACK_FRACTION', .12) if rtc_predicted_prefix else 0.)
+            env_float("G1_SPATIAL_FEEDBACK_FRACTION", 0.12) if rtc_predicted_prefix else 0.0
+        )
         config.model.g1_spatial_previous_chunk_horizon = env_int(
             "G1_SPATIAL_PREVIOUS_CHUNK_HORIZON",
             40 if use_g1_spatial_overlap40_condition else 0,
@@ -258,23 +245,17 @@ if __name__ == "__main__":
             "aligned_overlap40_right_trivialized_so3_residual_v2"
             if use_g1_spatial_residual_previous40
             else (
-                "aligned_overlap40_absolute_output_v1"
-                if use_g1_spatial_absolute_previous40
-                else ""
+                "aligned_overlap40_absolute_output_v1" if use_g1_spatial_absolute_previous40 else ""
             )
         )
         config.model.g1_spatial_rotation_residual_convention = (
             "right_trivialized_xyzw" if use_g1_spatial_residual_previous40 else ""
         )
-        config.model.g1_spatial_absolute_action_output = bool(
-            use_g1_spatial_overlap40_condition
-        )
+        config.model.g1_spatial_absolute_action_output = bool(use_g1_spatial_overlap40_condition)
         if use_g1_spatial_overlap40_condition and (
             config.model.g1_spatial_previous_chunk_horizon != 40
         ):
-            raise ValueError(
-                "Previous40 requires G1_SPATIAL_PREVIOUS_CHUNK_HORIZON=40"
-            )
+            raise ValueError("Previous40 requires G1_SPATIAL_PREVIOUS_CHUNK_HORIZON=40")
         config.model.g1_spatial_previous_chunk_noise_probability = env_float(
             "G1_SPATIAL_PREVIOUS_CHUNK_NOISE_PROBABILITY",
             0.70 if use_g1_spatial_overlap40_condition else 0.0,
@@ -304,9 +285,7 @@ if __name__ == "__main__":
                 ),
             ):
                 if not 0.0 <= probability <= 1.0:
-                    raise ValueError(
-                        f"{probability_name} must be in [0,1], got {probability}"
-                    )
+                    raise ValueError(f"{probability_name} must be in [0,1], got {probability}")
             if abs(mode_probability_sum - 1.0) > 1e-6:
                 raise ValueError(
                     "Previous40 noisy/clean/dropout probabilities must sum to 1; "
@@ -326,7 +305,9 @@ if __name__ == "__main__":
             "G1_SPATIAL_PREVIOUS_NOISE_MIN_ACTION_SCALE", 1e-5
         )
         if not 0 <= config.model.g1_spatial_previous_noise_min_action_scale < float("inf"):
-            raise ValueError("G1_SPATIAL_PREVIOUS_NOISE_MIN_ACTION_SCALE must be finite and non-negative")
+            raise ValueError(
+                "G1_SPATIAL_PREVIOUS_NOISE_MIN_ACTION_SCALE must be finite and non-negative"
+            )
         for field_name, env_name, default in (
             (
                 "g1_spatial_previous_position_noise_std_m",
@@ -409,9 +390,7 @@ if __name__ == "__main__":
                         f"Previous40 {quantity_name} noise clip ({clip}) must be "
                         f"at least its std ({std})"
                     )
-        config.model.g1_spatial_visual_history_frames = (
-            g1_spatial_visual_history_frames
-        )
+        config.model.g1_spatial_visual_history_frames = g1_spatial_visual_history_frames
         temporal_dropout_text = os.environ.get(
             "G1_SPATIAL_TEMPORAL_IMAGE_DROPOUT_PROBS",
             "" if g1_spatial_visual_history_frames == 1 else "0.15,0.10,0.0",
@@ -427,9 +406,7 @@ if __name__ == "__main__":
                 f"per visual frame; got {temporal_dropout}"
             )
         if any(value < 0.0 or value >= 1.0 for value in temporal_dropout):
-            raise ValueError(
-                "Temporal image dropout probabilities must be in [0, 1)"
-            )
+            raise ValueError("Temporal image dropout probabilities must be in [0, 1)")
         if temporal_dropout and temporal_dropout[-1] != 0.0:
             raise ValueError("The current query image must never be dropped")
         config.model.g1_spatial_temporal_image_dropout_probs = temporal_dropout
@@ -440,9 +417,7 @@ if __name__ == "__main__":
         config.model.max_action_dim = env_int("G1_SPATIAL_MAX_ACTION_DIM", 62)
         config.model.action_horizon = env_int(
             "G1_SPATIAL_ACTION_HORIZON",
-            g1_spatial_expected_action_horizon
-            if use_g1_spatial_receding_v2
-            else 15,
+            g1_spatial_expected_action_horizon if use_g1_spatial_receding_v2 else 15,
         )
         default_state_history_length = env_int_list_len("G1_SPATIAL_STATE_DELTA_INDICES", 5)
         config.model.state_history_length = env_int(
@@ -504,38 +479,65 @@ if __name__ == "__main__":
         config.model.g1_spatial_state_rotation_start = env_int(
             "G1_SPATIAL_STATE_ROTATION_START", 47
         )
-        config.model.g1_spatial_state_rotation_end = env_int(
-            "G1_SPATIAL_STATE_ROTATION_END", 71
+        config.model.g1_spatial_state_rotation_end = env_int("G1_SPATIAL_STATE_ROTATION_END", 71)
+        config.model.g1_spatial_state_gravity_hands_only = env_bool(
+            "G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY"
         )
-        config.model.g1_spatial_state_gravity_hands_only = env_bool("G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY")
-        config.model.g1_spatial_state_pelvis_anchor_pose = env_bool("G1_SPATIAL_STATE_PELVIS_ANCHOR_POSE")
-        config.model.g1_spatial_state_measured_sixpoint_pose = env_bool("G1_SPATIAL_STATE_MEASURED_SIXPOINT_POSE")
+        config.model.g1_spatial_state_pelvis_anchor_pose = env_bool(
+            "G1_SPATIAL_STATE_PELVIS_ANCHOR_POSE"
+        )
+        config.model.g1_spatial_state_measured_sixpoint_pose = env_bool(
+            "G1_SPATIAL_STATE_MEASURED_SIXPOINT_POSE"
+        )
         config.model.g1_spatial_rtc_action_prior = env_bool("G1_SPATIAL_RTC_ACTION_PRIOR")
         config.model.g1_spatial_self_forcing_anchor = env_bool("G1_SPATIAL_SELF_FORCING_ANCHOR")
-        config.model.g1_spatial_unified_temporal_consistency = env_bool("G1_SPATIAL_UNIFIED_TEMPORAL_CONSISTENCY")
-        config.model.g1_spatial_unified_temporal_loss_weight = env_float("G1_SPATIAL_UNIFIED_TEMPORAL_LOSS_WEIGHT", .01)
-        config.model.g1_spatial_unified_temporal_max_total_fraction = .20
-        if config.model.g1_spatial_state_measured_sixpoint_pose and not config.model.g1_spatial_state_pelvis_anchor_pose:
+        config.model.g1_spatial_unified_temporal_consistency = env_bool(
+            "G1_SPATIAL_UNIFIED_TEMPORAL_CONSISTENCY"
+        )
+        config.model.g1_spatial_unified_temporal_loss_weight = env_float(
+            "G1_SPATIAL_UNIFIED_TEMPORAL_LOSS_WEIGHT", 0.01
+        )
+        config.model.g1_spatial_unified_temporal_max_total_fraction = 0.20
+        if (
+            config.model.g1_spatial_state_measured_sixpoint_pose
+            and not config.model.g1_spatial_state_pelvis_anchor_pose
+        ):
             raise ValueError("Measured six-point state requires current ground-anchor state27")
-        if config.model.g1_spatial_unified_temporal_consistency and not config.model.g1_spatial_rtc_action_prior:
+        if (
+            config.model.g1_spatial_unified_temporal_consistency
+            and not config.model.g1_spatial_rtc_action_prior
+        ):
             raise ValueError("Unified temporal profile requires the matching action-prior bridge")
         from gr00t.data.state_action.g1_state_noise import validate_state_noise
+
         config.model.g1_spatial_state_noise = validate_state_noise(
-            __import__('json').loads(os.environ.get('G1_SPATIAL_STATE_NOISE_JSON', '{}')))
-        if config.model.g1_spatial_state_noise and not config.model.g1_spatial_state_pelvis_anchor_pose:
-            raise ValueError('Physical state noise requires current ground-anchor state27')
-        if config.model.g1_spatial_state_pelvis_anchor_pose and not config.model.g1_spatial_state_gravity_hands_only:
-            raise ValueError('Ground-anchor state30 requires measured gravity/hands')
-        config.model.g1_spatial_rotation_flow_reference = "identity" if config.model.g1_spatial_state_gravity_hands_only else "measured_key_rotations"
-        config.model.g1_spatial_query_anchor_source = os.environ.get("G1_SPATIAL_QUERY_ANCHOR_SOURCE", "measured_pelvis")
-        if config.model.g1_spatial_query_anchor_source not in ("measured_pelvis", "reference_pelvis"):
+            __import__("json").loads(os.environ.get("G1_SPATIAL_STATE_NOISE_JSON", "{}"))
+        )
+        if (
+            config.model.g1_spatial_state_noise
+            and not config.model.g1_spatial_state_pelvis_anchor_pose
+        ):
+            raise ValueError("Physical state noise requires current ground-anchor state27")
+        if (
+            config.model.g1_spatial_state_pelvis_anchor_pose
+            and not config.model.g1_spatial_state_gravity_hands_only
+        ):
+            raise ValueError("Ground-anchor state30 requires measured gravity/hands")
+        config.model.g1_spatial_rotation_flow_reference = (
+            "identity"
+            if config.model.g1_spatial_state_gravity_hands_only
+            else "measured_key_rotations"
+        )
+        config.model.g1_spatial_query_anchor_source = os.environ.get(
+            "G1_SPATIAL_QUERY_ANCHOR_SOURCE", "measured_pelvis"
+        )
+        if config.model.g1_spatial_query_anchor_source not in (
+            "measured_pelvis",
+            "reference_pelvis",
+        ):
             raise ValueError("Unknown G1_SPATIAL_QUERY_ANCHOR_SOURCE")
-        config.model.g1_spatial_state_gripper_start = env_int(
-            "G1_SPATIAL_STATE_GRIPPER_START", 77
-        )
-        config.model.g1_spatial_state_gripper_end = env_int(
-            "G1_SPATIAL_STATE_GRIPPER_END", 79
-        )
+        config.model.g1_spatial_state_gripper_start = env_int("G1_SPATIAL_STATE_GRIPPER_START", 77)
+        config.model.g1_spatial_state_gripper_end = env_int("G1_SPATIAL_STATE_GRIPPER_END", 79)
         config.model.g1_spatial_rotation_base_noise_std_rad = env_float(
             "G1_SPATIAL_ROTATION_BASE_NOISE_STD_RAD", 0.5
         )
@@ -728,7 +730,7 @@ if __name__ == "__main__":
             if expected_history not in (1, 3, 5):
                 raise ValueError("Spatial state supports explicit history1,3or legacy5frames")
             if config.model.g1_spatial_state_pelvis_anchor_pose and expected_history != 1:
-                raise ValueError('Ground-anchor state27 requires current state only')
+                raise ValueError("Ground-anchor state27 requires current state only")
             checks = {
                 "max_action_dim": (config.model.max_action_dim, 62),
                 "action_horizon": (
@@ -736,7 +738,18 @@ if __name__ == "__main__":
                     g1_spatial_expected_action_horizon,
                 ),
                 "state_history_length": (config.model.state_history_length, expected_history),
-                "g1_spatial_condition_dim": (config.model.g1_spatial_condition_dim, 69 if config.model.g1_spatial_state_measured_sixpoint_pose else 27 if config.model.g1_spatial_state_pelvis_anchor_pose else 23 if env_bool("G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY") else 76 if env_bool("G1_SPATIAL_STATE_POSITION_ROTATION_ONLY") else 79),
+                "g1_spatial_condition_dim": (
+                    config.model.g1_spatial_condition_dim,
+                    69
+                    if config.model.g1_spatial_state_measured_sixpoint_pose
+                    else 27
+                    if config.model.g1_spatial_state_pelvis_anchor_pose
+                    else 23
+                    if env_bool("G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY")
+                    else 76
+                    if env_bool("G1_SPATIAL_STATE_POSITION_ROTATION_ONLY")
+                    else 79,
+                ),
                 "g1_spatial_reference_step_s": (
                     config.model.g1_spatial_reference_step_s,
                     0.02,
@@ -750,16 +763,10 @@ if __name__ == "__main__":
             if invalid:
                 raise ValueError(f"Spatial receding v2 fixed ABI mismatch: {invalid}")
             if config.model.g1_spatial_action_groups != expected_groups:
-                raise ValueError(
-                    "Spatial receding v2 action groups must be exactly 18+24+20"
-                )
-            previous_dropout = float(
-                config.model.g1_spatial_previous_chunk_dropout_prob
-            )
+                raise ValueError("Spatial receding v2 action groups must be exactly 18+24+20")
+            previous_dropout = float(config.model.g1_spatial_previous_chunk_dropout_prob)
             if not 0.0 <= previous_dropout < 1.0:
-                raise ValueError(
-                    "G1_SPATIAL_PREVIOUS_CHUNK_DROPOUT_PROB must be in [0,1)"
-                )
+                raise ValueError("G1_SPATIAL_PREVIOUS_CHUNK_DROPOUT_PROB must be in [0,1)")
 
     config.training.experiment_name = ft_config.experiment_name
     config.training.start_from_checkpoint = ft_config.base_model_path
@@ -771,7 +778,12 @@ if __name__ == "__main__":
     config.training.lr_scheduler_min_lr = ft_config.lr_scheduler_min_lr
     config.training.gradient_accumulation_steps = ft_config.gradient_accumulation_steps
     if os.environ.get("GROOT_FULL_MODEL_FINETUNE") == "1":
-        assert ft_config.tune_llm and ft_config.tune_visual and ft_config.tune_projector and ft_config.tune_diffusion_model
+        assert (
+            ft_config.tune_llm
+            and ft_config.tune_visual
+            and ft_config.tune_projector
+            and ft_config.tune_diffusion_model
+        )
         assert config.model.state_history_length == 1
         config.training.gradient_checkpointing = True
     config.training.output_dir = ft_config.output_dir
@@ -799,4 +811,3 @@ if __name__ == "__main__":
     config.training.skip_weight_loading = ft_config.skip_weight_loading
 
     run(config)
-

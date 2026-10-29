@@ -140,7 +140,9 @@ class PolicyHorizonSpec:
 
         action_delta = list(modality_config["action"].delta_indices)
         action_chunk_horizon = getattr(modality_config["action"], "action_chunk_horizon", None)
-        action_horizon = int(action_chunk_horizon) if action_chunk_horizon is not None else len(action_delta)
+        action_horizon = (
+            int(action_chunk_horizon) if action_chunk_horizon is not None else len(action_delta)
+        )
         if action_horizon < 1:
             raise ValueError("policy declared an empty action.delta_indices.")
         # MultiStepWrapper.step and the DROID client both index the predicted

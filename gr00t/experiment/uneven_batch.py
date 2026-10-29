@@ -3,7 +3,7 @@
 
 def rank_batch_size(global_pairs, world_size, rank):
     if not (global_pairs >= world_size > 0 and 0 <= rank < world_size):
-        raise ValueError('Invalid global batch/world/rank')
+        raise ValueError("Invalid global batch/world/rank")
     base, extra = divmod(global_pairs, world_size)
     return base + int(rank < extra)
 

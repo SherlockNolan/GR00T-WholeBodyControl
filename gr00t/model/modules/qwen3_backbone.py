@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import nullcontext
 import logging
 import os
-from contextlib import nullcontext
 
 from huggingface_hub.errors import GatedRepoError
 import torch

@@ -11,23 +11,15 @@ from pathlib import Path
 import random
 from typing import Any
 
-import numpy as np
-import torch
-import tyro
-
+from eval_g1_spatial_open_loop import ACTION_GROUPS, _quaternion_angle_deg, _to_observation
 from gr00t.data.dataset.lerobot_episode_loader import LeRobotEpisodeLoader
 from gr00t.data.dataset.sharded_single_step_dataset import extract_step_data
 from gr00t.data.embodiment_tags import EmbodimentTag
-from gr00t.model.modules.g1_spatial_ref_head import (
-    g1_spatial_async_overlap_consistency_losses,
-)
+from gr00t.model.modules.g1_spatial_ref_head import g1_spatial_async_overlap_consistency_losses
 from gr00t.policy.gr00t_policy import Gr00tPolicy
-
-from eval_g1_spatial_open_loop import (
-    ACTION_GROUPS,
-    _quaternion_angle_deg,
-    _to_observation,
-)
+import numpy as np
+import torch
+import tyro
 
 
 GROUPS = OrderedDict((name, width) for name, width in ACTION_GROUPS.items())
@@ -68,22 +60,16 @@ def _pair_indices(trajectory: Any, count: int, region: str) -> list[int]:
         transitions = np.flatnonzero(np.asarray(closed, dtype=bool))
         if transitions.size:
             center = int(candidates[int(transitions[0])])
-            candidates = candidates[
-                (candidates >= center - 2) & (candidates <= center)
-            ]
+            candidates = candidates[(candidates >= center - 2) & (candidates <= center)]
     elif region == "late":
         late_start = max(4, int(np.floor(0.55 * (length - 1))))
         candidates = candidates[candidates >= late_start]
     elif region != "uniform":
-        raise ValueError(
-            f"Unknown --pair-region {region!r}; expected uniform, late, or grasp"
-        )
+        raise ValueError(f"Unknown --pair-region {region!r}; expected uniform, late, or grasp")
     if candidates.size == 0:
         return []
     count = min(max(1, int(count)), candidates.size)
-    offsets = np.unique(
-        np.linspace(0, candidates.size - 1, count, dtype=np.int64)
-    )
+    offsets = np.unique(np.linspace(0, candidates.size - 1, count, dtype=np.int64))
     return candidates[offsets].astype(int).tolist()
 
 
@@ -101,10 +87,7 @@ def _action_array(action: dict[str, Any]) -> np.ndarray:
 
 def _target_array(trajectory: Any, index: int) -> np.ndarray:
     return np.concatenate(
-        [
-            np.asarray(trajectory[f"action.{name}"].iloc[index], dtype=np.float32)
-            for name in GROUPS
-        ],
+        [np.asarray(trajectory[f"action.{name}"].iloc[index], dtype=np.float32) for name in GROUPS],
         axis=-1,
     )
 
@@ -125,8 +108,7 @@ def _teacher_forced_metrics(predicted: np.ndarray, target: np.ndarray) -> dict[s
     target_rot = target[..., slices["future_heading_key_rot"]]
     rotation_deg = _quaternion_angle_deg(pred_rot, target_rot)
     extra_error = (
-        predicted[..., slices["extra_control_target"]]
-        - target[..., slices["extra_control_target"]]
+        predicted[..., slices["extra_control_target"]] - target[..., slices["extra_control_target"]]
     )
     hand_pred = predicted[..., slices["extra_control_target"]][..., 6:]
     hand_target = target[..., slices["extra_control_target"]][..., 6:]
@@ -216,9 +198,7 @@ def main(args: Args) -> None:
                     embodiment,
                     allow_padding=False,
                 )
-                predicted, _ = policy.get_action(
-                    _to_observation(step_data, modality_configs)
-                )
+                predicted, _ = policy.get_action(_to_observation(step_data, modality_configs))
                 pair_predictions.append(_action_array(predicted))
             current_predictions.append(pair_predictions[0])
             following_predictions.append(pair_predictions[1])

@@ -46,9 +46,7 @@ def write_cache(video_path, root, frames, *, decoder_version=None):
     """Publish a full, unaugmented video as uint8 NHWC, with atomic readiness."""
     if frames.dtype != np.uint8 or frames.ndim != 4 or frames.shape[-1] != 3:
         raise ValueError("Decoded video cache requires complete uint8 NHWC RGB frames")
-    array_path, meta_path, recipe = cache_paths(
-        video_path, root, decoder_version=decoder_version
-    )
+    array_path, meta_path, recipe = cache_paths(video_path, root, decoder_version=decoder_version)
     array_path.parent.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(Path(video_path).read_bytes()).hexdigest()
     with tempfile.NamedTemporaryFile(dir=array_path.parent, delete=False) as handle:
@@ -108,9 +106,7 @@ def read_cached_frames(video_path, indices, decoder_kwargs=None, *, decoder_vers
         if strict:
             raise ValueError("Decoded RGB cache does not support these decoder options")
         return None
-    array_path, meta_path, recipe = cache_paths(
-        video_path, root, decoder_version=decoder_version
-    )
+    array_path, meta_path, recipe = cache_paths(video_path, root, decoder_version=decoder_version)
     if not array_path.is_file() or not meta_path.is_file():
         if strict:
             raise FileNotFoundError(f"Missing or stale decoded video cache: {video_path}")

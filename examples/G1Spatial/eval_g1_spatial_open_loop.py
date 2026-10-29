@@ -14,15 +14,14 @@ from pathlib import Path
 import random
 from typing import Any
 
-import numpy as np
-import torch
-import tyro
-
 from gr00t.data.dataset.lerobot_episode_loader import LeRobotEpisodeLoader
 from gr00t.data.dataset.sharded_single_step_dataset import extract_step_data
 from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.data.utils import parse_observation_gr00t
 from gr00t.policy.gr00t_policy import Gr00tPolicy
+import numpy as np
+import torch
+import tyro
 
 
 ACTION_GROUPS = {
@@ -60,9 +59,7 @@ def _sample_indices(length: int, count: int) -> list[int]:
     if len(candidates) == 0:
         return []
     count = min(max(1, int(count)), len(candidates))
-    offsets = np.unique(
-        np.linspace(0, len(candidates) - 1, count, dtype=np.int64)
-    ).astype(int)
+    offsets = np.unique(np.linspace(0, len(candidates) - 1, count, dtype=np.int64)).astype(int)
     return candidates[offsets].astype(int).tolist()
 
 
@@ -106,9 +103,7 @@ def main(args: Args) -> None:
         device="cuda" if torch.cuda.is_available() else "cpu",
     )
     policy.model.action_head.num_inference_timesteps = int(args.denoising_steps)
-    policy.model.action_head.config.g1_spatial_project_quat_actions = bool(
-        True
-    )
+    policy.model.action_head.config.g1_spatial_project_quat_actions = bool(True)
     policy.model.action_head.config.g1_spatial_project_quat_each_denoising_step = bool(
         args.project_quat_every_step
     )
@@ -184,9 +179,7 @@ def main(args: Args) -> None:
     # Sign-invariant SO(3) metric for the matching prediction/label pairs.
     angles = _quaternion_angle_deg(np.concatenate(rotation_pred), np.concatenate(rotation_target))
     group_metrics["future_heading_key_rot"]["mean_geodesic_deg"] = float(angles.mean())
-    group_metrics["future_heading_key_rot"]["p95_geodesic_deg"] = float(
-        np.quantile(angles, 0.95)
-    )
+    group_metrics["future_heading_key_rot"]["p95_geodesic_deg"] = float(np.quantile(angles, 0.95))
 
     extra = errors["extra_control_target"]
     if extra:

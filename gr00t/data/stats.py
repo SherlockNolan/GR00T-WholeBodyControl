@@ -171,9 +171,7 @@ def calculate_dataset_statistics(
         features = list(all_low_dim_data.columns)
     for le_modality in features:
         print(f"Computing statistics for {le_modality}...")
-        np_data = np.vstack(
-            [as_float32_array(x) for x in all_low_dim_data[le_modality]]
-        )
+        np_data = np.vstack([as_float32_array(x) for x in all_low_dim_data[le_modality]])
         dataset_statistics[le_modality] = dict(
             mean=np.mean(np_data, axis=0).tolist(),
             std=np.std(np_data, axis=0).tolist(),

@@ -5,14 +5,13 @@ import copy
 import io
 import json
 import math
+from pathlib import Path
 import statistics
 import time
-from pathlib import Path
-
-import torch
-from safetensors import safe_open
 
 from gr00t.experiment.optimizer_runtime import restore_fused_adamw_runtime
+from safetensors import safe_open
+import torch
 
 
 def main():
@@ -39,14 +38,15 @@ def main():
             selected.append(item)
             count += item[2]
     assert count > 0 and len(selected) > 2
-    first = [torch.nn.Parameter(torch.randn(shape, device="cuda") * .02)
-             for _, shape, _ in selected]
+    first = [
+        torch.nn.Parameter(torch.randn(shape, device="cuda") * 0.02) for _, shape, _ in selected
+    ]
     second = [torch.nn.Parameter(parameter.detach().clone()) for parameter in first]
     for a, b in zip(first, second):
-        gradient = torch.randn_like(a) * .01
+        gradient = torch.randn_like(a) * 0.01
         a.grad = gradient
         b.grad = gradient
-    kwargs = dict(lr=2e-5, betas=(.9, .999), eps=1e-8, weight_decay=7e-5)
+    kwargs = dict(lr=2e-5, betas=(0.9, 0.999), eps=1e-8, weight_decay=7e-5)
     standard = torch.optim.AdamW(first, **kwargs)
     fused = torch.optim.AdamW(second, fused=True, **kwargs)
     for _ in range(5):
@@ -57,8 +57,9 @@ def main():
     for a, b in zip(first, second):
         torch.testing.assert_close(a, b, rtol=2e-6, atol=5e-7)
         for key in ("exp_avg", "exp_avg_sq"):
-            torch.testing.assert_close(standard.state[a][key], fused.state[b][key],
-                                       rtol=2e-6, atol=1e-9)
+            torch.testing.assert_close(
+                standard.state[a][key], fused.state[b][key], rtol=2e-6, atol=1e-9
+            )
     # Simulate loading an ordinary AdamW checkpoint into the fused optimizer.
     resumed_parameters = [torch.nn.Parameter(parameter.detach().clone()) for parameter in first]
     resumed = torch.optim.AdamW(resumed_parameters, fused=True, **kwargs)
@@ -74,8 +75,9 @@ def main():
     for original, parameter in zip(first, resumed_parameters):
         parameter.grad = original.grad
         for key in ("exp_avg", "exp_avg_sq"):
-            torch.testing.assert_close(standard.state[original][key], resumed.state[parameter][key],
-                                       rtol=0, atol=0)
+            torch.testing.assert_close(
+                standard.state[original][key], resumed.state[parameter][key], rtol=0, atol=0
+            )
         assert standard.state[original]["step"].item() == resumed.state[parameter]["step"].item()
     standard.step()
     resumed.step()
@@ -102,10 +104,14 @@ def main():
                 dispatch[name].append((time.process_time() - cpu) / 3)
     report = {
         "scope": "optimizer only, concurrent with active training; not whole-step speedup",
-        "parameters": count, "tensors": len(selected), "pixel_or_model_changes": False,
-        "torch_version": torch.__version__, "max_abs_parameter_error": difference,
+        "parameters": count,
+        "tensors": len(selected),
+        "pixel_or_model_changes": False,
+        "torch_version": torch.__version__,
+        "max_abs_parameter_error": difference,
         "parameter_and_moment_equivalence_passed": True,
-        "ordinary_checkpoint_resume_passed": True, "resume_runtime": audit,
+        "ordinary_checkpoint_resume_passed": True,
+        "resume_runtime": audit,
         "median_wall_ms": {key: 1000 * statistics.median(value) for key, value in timings.items()},
         "median_cpu_ms": {key: 1000 * statistics.median(value) for key, value in dispatch.items()},
         "all_wall_ms": {key: [1000 * v for v in value] for key, value in timings.items()},

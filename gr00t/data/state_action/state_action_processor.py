@@ -422,9 +422,10 @@ class StateActionProcessor:
             else:
                 params = self.norm_params[embodiment_tag]["action"][joint_group]
                 if (
-                self.modality_configs[embodiment_tag]["action"].mean_std_embedding_keys is not None
-                and joint_group
-                in self.modality_configs[embodiment_tag]["action"].mean_std_embedding_keys
+                    self.modality_configs[embodiment_tag]["action"].mean_std_embedding_keys
+                    is not None
+                    and joint_group
+                    in self.modality_configs[embodiment_tag]["action"].mean_std_embedding_keys
                 ):
                     normalized = normalize_values_meanstd(action[joint_group], params)
                 else:

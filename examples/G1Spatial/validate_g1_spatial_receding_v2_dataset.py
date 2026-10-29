@@ -26,29 +26,26 @@ EXPECTED_STATE_GROUPS = {
 }
 POSITION_ROTATION_ONLY = os.environ.get("G1_SPATIAL_STATE_POSITION_ROTATION_ONLY") == "1"
 GRAVITY_HANDS_ONLY = os.environ.get("G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY") == "1"
-MEASURED_SIXPOINT_POSE = os.environ.get('G1_SPATIAL_STATE_MEASURED_SIXPOINT_POSE') == '1'
+MEASURED_SIXPOINT_POSE = os.environ.get("G1_SPATIAL_STATE_MEASURED_SIXPOINT_POSE") == "1"
 PELVIS_ANCHOR_POSE = os.environ.get("G1_SPATIAL_STATE_PELVIS_ANCHOR_POSE") == "1"
 if PELVIS_ANCHOR_POSE and not GRAVITY_HANDS_ONLY:
-    raise ValueError('Ground-anchor state27 requires the reduced measured-hands profile selector')
+    raise ValueError("Ground-anchor state27 requires the reduced measured-hands profile selector")
 if POSITION_ROTATION_ONLY:
     EXPECTED_STATE_GROUPS["proprio"] = 26
 if GRAVITY_HANDS_ONLY:
     EXPECTED_STATE_GROUPS = {"proprio": 3, "wrist_pos": 6, "hand_joint_pos": 14}
     if PELVIS_ANCHOR_POSE:
-        EXPECTED_STATE_GROUPS = {"wrist_pos":6,"hand_joint_pos":14}
-        EXPECTED_STATE_GROUPS.update(pelvis_heading_xy_world_z_pos=3,pelvis_heading_rot=4)
+        EXPECTED_STATE_GROUPS = {"wrist_pos": 6, "hand_joint_pos": 14}
+        EXPECTED_STATE_GROUPS.update(pelvis_heading_xy_world_z_pos=3, pelvis_heading_rot=4)
         if MEASURED_SIXPOINT_POSE:
             EXPECTED_STATE_GROUPS.update(measured_key_pos=18, measured_key_rot=24)
 
-TRACKER_WINDOW_HORIZON = int(
-    os.environ.get("G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON", "10")
-)
+TRACKER_WINDOW_HORIZON = int(os.environ.get("G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON", "10"))
 if TRACKER_WINDOW_HORIZON not in (10, 20, 30):
     raise ValueError("Spatial v2 tracker horizon must be 10, 20 or 30")
 ACTION_HORIZON = 60 + TRACKER_WINDOW_HORIZON - 10
 HORIZON_SUFFIX = (
-    "" if TRACKER_WINDOW_HORIZON == 10
-    else f"_{ACTION_HORIZON}x{TRACKER_WINDOW_HORIZON}"
+    "" if TRACKER_WINDOW_HORIZON == 10 else f"_{ACTION_HORIZON}x{TRACKER_WINDOW_HORIZON}"
 )
 EXPECTED = {
     "schema": f"g1_groot_spatial_receding_horizon_v2_hand_joints{HORIZON_SUFFIX}",
@@ -170,18 +167,14 @@ def validate_dataset(
     if manifest.get("query_anchor_source", "measured_pelvis") != expected_anchor:
         raise ValueError("Dataset/training query_anchor_source mismatch")
     expected_contract = dict(EXPECTED)
-    allow_unused_previous_superset = (
-        os.environ.get("G1_SPATIAL_ALLOW_UNUSED_PREVIOUS_DATASET_FIELDS", "0")
-        .strip()
-        .lower()
-        in {"1", "true", "yes", "on"}
-    )
+    allow_unused_previous_superset = os.environ.get(
+        "G1_SPATIAL_ALLOW_UNUSED_PREVIOUS_DATASET_FIELDS", "0"
+    ).strip().lower() in {"1", "true", "yes", "on"}
     if residual_previous40 and absolute_previous40:
         raise ValueError("residual and absolute previous40 modes are mutually exclusive")
     overlap40_condition = residual_previous40 or absolute_previous40
     legacy_absolute_storage = bool(
-        absolute_previous40
-        and manifest.get("schema") == RESIDUAL_PREVIOUS_SCHEMA
+        absolute_previous40 and manifest.get("schema") == RESIDUAL_PREVIOUS_SCHEMA
     )
     if overlap40_condition:
         if not previous_chunk_conditioning:
@@ -212,9 +205,7 @@ def validate_dataset(
         else:
             valid = actual == expected
         if not valid:
-            raise ValueError(
-                f"dataset {key}={actual!r}; expected {expected!r}"
-            )
+            raise ValueError(f"dataset {key}={actual!r}; expected {expected!r}")
     if residual_previous40 or legacy_absolute_storage:
         previous_checks = {
             "previous_chunk_conditioning": True,
@@ -232,15 +223,11 @@ def validate_dataset(
             "rotation_residual_composition": (
                 "right_trivialized_q_absolute_equals_q_base_times_q_delta_xyzw"
             ),
-            "rotation_residual_target": (
-                "q_delta_equals_inverse_q_base_mul_q_target_xyzw"
-            ),
+            "rotation_residual_target": ("q_delta_equals_inverse_q_base_mul_q_target_xyzw"),
         }
         for key, expected in previous_checks.items():
             if manifest.get(key) != expected:
-                raise ValueError(
-                    f"dataset {key}={manifest.get(key)!r}; expected {expected!r}"
-                )
+                raise ValueError(f"dataset {key}={manifest.get(key)!r}; expected {expected!r}")
     elif absolute_previous40:
         previous_checks = {
             "previous_chunk_conditioning": True,
@@ -255,9 +242,7 @@ def validate_dataset(
         }
         for key, expected in previous_checks.items():
             if manifest.get(key) != expected:
-                raise ValueError(
-                    f"dataset {key}={manifest.get(key)!r}; expected {expected!r}"
-                )
+                raise ValueError(f"dataset {key}={manifest.get(key)!r}; expected {expected!r}")
         residual_only = {
             "residual_base_shape",
             "residual_base_extension",
@@ -275,8 +260,7 @@ def validate_dataset(
         previous_checks = {
             "previous_chunk_conditioning": True,
             "previous_chunk_alignment": (
-                f"previous_rows_20_{ACTION_HORIZON - 1}_"
-                f"to_current_rows_0_{ACTION_HORIZON - 21}"
+                f"previous_rows_20_{ACTION_HORIZON - 1}_to_current_rows_0_{ACTION_HORIZON - 21}"
             ),
             "previous_chunk_frame": "current_query_pelvis_heading_xy_world_z",
             "previous_chunk_shape": [ACTION_HORIZON, 62],
@@ -284,9 +268,7 @@ def validate_dataset(
         }
         for key, expected in previous_checks.items():
             if manifest.get(key) != expected:
-                raise ValueError(
-                    f"dataset {key}={manifest.get(key)!r}; expected {expected!r}"
-                )
+                raise ValueError(f"dataset {key}={manifest.get(key)!r}; expected {expected!r}")
     manifest_action_groups = manifest.get("action_groups")
     if (
         not isinstance(manifest_action_groups, dict)
@@ -297,25 +279,41 @@ def validate_dataset(
             f"dataset action_groups={manifest.get('action_groups')!r}; expected {EXPECTED_GROUPS!r}"
         )
     if POSITION_ROTATION_ONLY:
-        if manifest.get("state_profile") != "position_rotation_only_v1" or manifest.get("effective_state_dim") != 76 or manifest.get("state_contains_velocity") is not False or manifest.get("state_history") != 1:
+        if (
+            manifest.get("state_profile") != "position_rotation_only_v1"
+            or manifest.get("effective_state_dim") != 76
+            or manifest.get("state_contains_velocity") is not False
+            or manifest.get("state_history") != 1
+        ):
             raise ValueError("Expected explicit current-only position/rotation76 state manifest")
     if GRAVITY_HANDS_ONLY:
-        profile='hands_pelvis_measured_sixpoint_ground69_v1' if MEASURED_SIXPOINT_POSE else 'hands_pelvis_ground27_v1' if PELVIS_ANCHOR_POSE else 'gravity_hands_joint23_v1'
-        width=69 if MEASURED_SIXPOINT_POSE else 27 if PELVIS_ANCHOR_POSE else 23
-        if (manifest.get("state_profile") != profile or manifest.get("effective_state_dim") != width
-                or manifest.get("state_contains_velocity") is not False or manifest.get("state_history") != 1
-                or manifest.get("state_contains_keypoint_pose") is not MEASURED_SIXPOINT_POSE
-                or manifest.get("state_measured_hand_joint_angles") is not True
-                or manifest.get("rotation_flow_reference") != "identity"):
+        profile = (
+            "hands_pelvis_measured_sixpoint_ground69_v1"
+            if MEASURED_SIXPOINT_POSE
+            else "hands_pelvis_ground27_v1"
+            if PELVIS_ANCHOR_POSE
+            else "gravity_hands_joint23_v1"
+        )
+        width = 69 if MEASURED_SIXPOINT_POSE else 27 if PELVIS_ANCHOR_POSE else 23
+        if (
+            manifest.get("state_profile") != profile
+            or manifest.get("effective_state_dim") != width
+            or manifest.get("state_contains_velocity") is not False
+            or manifest.get("state_history") != 1
+            or manifest.get("state_contains_keypoint_pose") is not MEASURED_SIXPOINT_POSE
+            or manifest.get("state_measured_hand_joint_angles") is not True
+            or manifest.get("rotation_flow_reference") != "identity"
+        ):
             raise ValueError("Expected explicit measured gravity/wrist/finger23 state manifest")
         if PELVIS_ANCHOR_POSE and (
-                manifest.get('state_contains_pelvis_anchor_pose') is not True
-                or manifest.get('state_pose_anchor_frame') != 'query_ground_xy_yaw_v1'
-                or manifest.get('state_pose_anchor_z') != 0.0
-                or manifest.get('state_pelvis_quat_order') != 'xyzw'
-                or manifest.get('state_pose_history_frame') != 'current_query_ground_anchor'
-                or manifest.get('state_contains_projected_gravity') is not False):
-            raise ValueError('State27 must use current-only ground XY/yaw pose without gravity')
+            manifest.get("state_contains_pelvis_anchor_pose") is not True
+            or manifest.get("state_pose_anchor_frame") != "query_ground_xy_yaw_v1"
+            or manifest.get("state_pose_anchor_z") != 0.0
+            or manifest.get("state_pelvis_quat_order") != "xyzw"
+            or manifest.get("state_pose_history_frame") != "current_query_ground_anchor"
+            or manifest.get("state_contains_projected_gravity") is not False
+        ):
+            raise ValueError("State27 must use current-only ground XY/yaw pose without gravity")
     manifest_state_groups = manifest.get("state_groups")
     if (
         not isinstance(manifest_state_groups, dict)
@@ -328,9 +326,7 @@ def validate_dataset(
     modality = _read_json(dataset / "meta" / "modality.json")
     action = modality.get("action", {})
     if list(action) != list(EXPECTED_GROUPS):
-        raise ValueError(
-            f"modality action order={list(action)}; expected {list(EXPECTED_GROUPS)}"
-        )
+        raise ValueError(f"modality action order={list(action)}; expected {list(EXPECTED_GROUPS)}")
     for name, width in EXPECTED_GROUPS.items():
         entry = action[name]
         if int(entry.get("end", -1)) - int(entry.get("start", -1)) != width:
@@ -382,9 +378,8 @@ def validate_dataset(
             available = bool(np.asarray(row[previous_keys[2]]).reshape(-1)[0])
             if previous.shape != (previous_horizon, 62) or mask.shape != (previous_horizon,):
                 raise ValueError(f"invalid previous-chunk tensors in {parquet}")
-            if (
-                (not overlap40_condition and mask[ACTION_HORIZON - 20 :].any())
-                or available != bool(mask.any())
+            if (not overlap40_condition and mask[ACTION_HORIZON - 20 :].any()) or available != bool(
+                mask.any()
             ):
                 raise ValueError(f"invalid previous-chunk mask/availability in {parquet}")
     return manifest
@@ -410,25 +405,19 @@ def main() -> None:
     parser.add_argument(
         "--previous-chunk-conditioning",
         action="store_true",
-        default=os.environ.get("G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING", "0")
-        .strip()
-        .lower()
+        default=os.environ.get("G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING", "0").strip().lower()
         in {"1", "true", "yes", "on"},
     )
     parser.add_argument(
         "--residual-previous40",
         action="store_true",
-        default=os.environ.get("G1_SPATIAL_RESIDUAL_PREVIOUS40", "0")
-        .strip()
-        .lower()
+        default=os.environ.get("G1_SPATIAL_RESIDUAL_PREVIOUS40", "0").strip().lower()
         in {"1", "true", "yes", "on"},
     )
     parser.add_argument(
         "--absolute-previous40",
         action="store_true",
-        default=os.environ.get("G1_SPATIAL_ABSOLUTE_PREVIOUS40", "0")
-        .strip()
-        .lower()
+        default=os.environ.get("G1_SPATIAL_ABSOLUTE_PREVIOUS40", "0").strip().lower()
         in {"1", "true", "yes", "on"},
     )
     args = parser.parse_args()
@@ -445,4 +434,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

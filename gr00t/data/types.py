@@ -193,9 +193,7 @@ class ModalityConfig:
                         rep=_parse_enum(
                             action_config["rep"], ActionRepresentation, "action_configs.rep"
                         ),
-                        type=_parse_enum(
-                            action_config["type"], ActionType, "action_configs.type"
-                        ),
+                        type=_parse_enum(action_config["type"], ActionType, "action_configs.type"),
                         format=_parse_enum(
                             action_config["format"], ActionFormat, "action_configs.format"
                         ),

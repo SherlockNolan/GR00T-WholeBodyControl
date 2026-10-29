@@ -86,13 +86,23 @@ class Gr00tN1d7Pipeline(ModelPipeline):
             import fcntl
             import subprocess
             import time
+
             initialization_lock = open(lock_path, "a")
             fcntl.flock(initialization_lock.fileno(), fcntl.LOCK_EX)
             healthy = 0
             while healthy < 3:
-                row = subprocess.check_output(["vmstat", "1", "2"], text=True).splitlines()[-1].split()
-                ok = 100-int(row[14]) < 60 and int(row[0]) < os.cpu_count() and int(row[1]) < 8 and os.getloadavg()[0] < os.cpu_count()
-                healthy = healthy+1 if ok else 0
+                row = (
+                    subprocess.check_output(["vmstat", "1", "2"], text=True)
+                    .splitlines()[-1]
+                    .split()
+                )
+                ok = (
+                    100 - int(row[14]) < 60
+                    and int(row[0]) < os.cpu_count()
+                    and int(row[1]) < 8
+                    and os.getloadavg()[0] < os.cpu_count()
+                )
+                healthy = healthy + 1 if ok else 0
                 if not ok:
                     time.sleep(5)
         skip_weight_loading = getattr(self.config.training, "skip_weight_loading", False)
@@ -166,22 +176,34 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                     return str(key[0] if isinstance(key, (list, tuple)) and key else key)
 
                 ignored_missing = [
-                    key for key in other_missing if key_name(key).startswith(expected_missing_prefixes)
+                    key
+                    for key in other_missing
+                    if key_name(key).startswith(expected_missing_prefixes)
                 ]
                 ignored_unexpected = [
-                    key for key in unexpected_keys if key_name(key).startswith(expected_unexpected_prefixes)
+                    key
+                    for key in unexpected_keys
+                    if key_name(key).startswith(expected_unexpected_prefixes)
                 ]
                 ignored_mismatched = [
-                    key for key in mismatched_keys if key_name(key).startswith(expected_mismatched_prefixes)
+                    key
+                    for key in mismatched_keys
+                    if key_name(key).startswith(expected_mismatched_prefixes)
                 ]
                 other_missing = [
-                    key for key in other_missing if not key_name(key).startswith(expected_missing_prefixes)
+                    key
+                    for key in other_missing
+                    if not key_name(key).startswith(expected_missing_prefixes)
                 ]
                 unexpected_keys = [
-                    key for key in unexpected_keys if not key_name(key).startswith(expected_unexpected_prefixes)
+                    key
+                    for key in unexpected_keys
+                    if not key_name(key).startswith(expected_unexpected_prefixes)
                 ]
                 mismatched_keys = [
-                    key for key in mismatched_keys if not key_name(key).startswith(expected_mismatched_prefixes)
+                    key
+                    for key in mismatched_keys
+                    if not key_name(key).startswith(expected_mismatched_prefixes)
                 ]
                 if ignored_missing or ignored_unexpected or ignored_mismatched:
                     logging.info(
@@ -206,7 +228,9 @@ class Gr00tN1d7Pipeline(ModelPipeline):
 
             if allow_g1_spatial_mismatch:
                 missing_names = [key_name(key) for key in missing_keys]
-                mismatched_names = [key_name(key) for key in loading_info.get("mismatched_keys", [])]
+                mismatched_names = [
+                    key_name(key) for key in loading_info.get("mismatched_keys", [])
+                ]
                 if any(
                     name.startswith("action_head.g1_spatial_conditioner.")
                     for name in missing_names + mismatched_names
@@ -229,15 +253,12 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                     model.action_head.action_decoder.reset_extra_head_parameters()
                     logging.info("Initialized upgraded G1 wrist/hand-joint flow decoder")
                 if any(
-                    name.startswith("action_head.action_encoder.W1.")
-                    for name in mismatched_names
+                    name.startswith("action_head.action_encoder.W1.") for name in mismatched_names
                 ):
                     model.action_head.action_encoder.W1.reset_parameters()
                     logging.info("Initialized mismatched G1 action encoder input parameters")
                 if any(
-                    name.startswith(
-                        "action_head.g1_spatial_previous_chunk_segment_embedding"
-                    )
+                    name.startswith("action_head.g1_spatial_previous_chunk_segment_embedding")
                     for name in missing_names + mismatched_names
                 ):
                     segment_embedding = (
@@ -254,12 +275,8 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                     # leaving it untouched can feed uninitialised (and in bf16,
                     # often non-finite) values into every DiT token.
                     with torch.no_grad():
-                        torch.nn.init.normal_(
-                            segment_embedding, mean=0.0, std=0.02
-                        )
-                    logging.info(
-                        "Initialized missing G1 previous-chunk segment embedding"
-                    )
+                        torch.nn.init.normal_(segment_embedding, mean=0.0, std=0.02)
+                    logging.info("Initialized missing G1 previous-chunk segment embedding")
 
             # from_pretrained materialization can reset requires_grad. Reapply
             # the requested finetuning policy after all checkpoint weights exist.
@@ -288,28 +305,45 @@ class Gr00tN1d7Pipeline(ModelPipeline):
         if os.environ.get("GROOT_FULL_MODEL_FINETUNE") == "1":
             assert self.config.model.tune_llm and self.config.model.tune_visual
             assert self.config.model.tune_projector and self.config.model.tune_diffusion_model
+
             def audit_first_gradient(name):
                 seen = False
+
                 def hook(gradient):
                     nonlocal seen
                     if not seen:
-                        assert torch.isfinite(gradient).all(), f"Nonfinite full-model gradient: {name}"
-                        logging.info("FULL_MODEL_GRAD %s max_abs=%g", name, gradient.detach().abs().max().item())
+                        assert torch.isfinite(gradient).all(), (
+                            f"Nonfinite full-model gradient: {name}"
+                        )
+                        logging.info(
+                            "FULL_MODEL_GRAD %s max_abs=%g",
+                            name,
+                            gradient.detach().abs().max().item(),
+                        )
                         seen = True
                     return gradient
+
                 return hook
-            for name, module in (("vision", model.backbone._visual_model()), ("language", model.backbone._language_model())):
+
+            for name, module in (
+                ("vision", model.backbone._visual_model()),
+                ("language", model.backbone._language_model()),
+            ):
                 assert module is not None
                 assert all(p.requires_grad for p in module.parameters()), f"Partially frozen {name}"
                 next(module.parameters()).register_hook(audit_first_gradient(name))
             for group in ("backbone.", "action_head."):
-                count = sum(p.numel() for name, p in model.named_parameters() if name.startswith(group) and p.requires_grad)
+                count = sum(
+                    p.numel()
+                    for name, p in model.named_parameters()
+                    if name.startswith(group) and p.requires_grad
+                )
                 assert count > 0, f"Full-model finetune unexpectedly froze {group}"
                 logging.info("FULL_MODEL_TRAINABLE %s %d", group, count)
 
         if os.environ.get("G1_ACTION_HEAD_ONLY") == "1":
             if self.config.model.tune_llm or self.config.model.tune_visual:
-                raise ValueError('Action-head-only mode must disable visual and language tuning')
+                raise ValueError("Action-head-only mode must disable visual and language tuning")
             model.backbone.requires_grad_(False)
             model.backbone.eval()
             unexpected = [
@@ -322,21 +356,34 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                     "GR00T action-head-only comparison found trainable non-action parameters: "
                     f"{unexpected[:20]}"
                 )
-            trainable = [name for name, parameter in model.named_parameters() if parameter.requires_grad]
+            trainable = [
+                name for name, parameter in model.named_parameters() if parameter.requires_grad
+            ]
             if not trainable:
-                raise RuntimeError("GR00T action-head-only comparison selected no trainable parameters")
+                raise RuntimeError(
+                    "GR00T action-head-only comparison selected no trainable parameters"
+                )
             logging.info("GR00T action-head-only audit passed with %d tensors", len(trainable))
-            logging.info('ACTION_HEAD_ONLY_TRAINABLE backbone=0 action_head=%d',
-                         sum(p.numel() for p in model.action_head.parameters() if p.requires_grad))
+            logging.info(
+                "ACTION_HEAD_ONLY_TRAINABLE backbone=0 action_head=%d",
+                sum(p.numel() for p in model.action_head.parameters() if p.requires_grad),
+            )
             seen = False
+
             def audit_head_gradient(gradient):
                 nonlocal seen
                 if not seen:
-                    assert torch.isfinite(gradient).all(), 'Nonfinite action-head gradient'
-                    assert all(p.grad is None and not p.requires_grad for p in model.backbone.parameters())
-                    logging.info('ACTION_HEAD_ONLY_GRAD finite; backbone_frozen_no_grad; max_abs=%g',gradient.detach().abs().max().item())
+                    assert torch.isfinite(gradient).all(), "Nonfinite action-head gradient"
+                    assert all(
+                        p.grad is None and not p.requires_grad for p in model.backbone.parameters()
+                    )
+                    logging.info(
+                        "ACTION_HEAD_ONLY_GRAD finite; backbone_frozen_no_grad; max_abs=%g",
+                        gradient.detach().abs().max().item(),
+                    )
                     seen = True
                 return gradient
+
             model.action_head.action_encoder.W1.W.register_hook(audit_head_gradient)
 
         if initialization_lock is not None:
@@ -480,4 +527,3 @@ class Gr00tN1d7Pipeline(ModelPipeline):
 
 
 register_model(Gr00tN1d7Config, Gr00tN1d7Pipeline)
-

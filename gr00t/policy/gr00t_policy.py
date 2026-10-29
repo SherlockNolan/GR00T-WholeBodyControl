@@ -406,16 +406,10 @@ class Gr00tPolicy(BasePolicy):
 
         previous_key = "g1_spatial_previous_chunk_aligned_action"
         residual_previous_key = "g1_spatial_residual_previous_chunk_aligned_action"
-        metadata_keys = set(
-            getattr(self.modality_configs["action"], "metadata_keys", None) or []
-        )
-        configured_previous_keys = metadata_keys.intersection(
-            {previous_key, residual_previous_key}
-        )
+        metadata_keys = set(getattr(self.modality_configs["action"], "metadata_keys", None) or [])
+        configured_previous_keys = metadata_keys.intersection({previous_key, residual_previous_key})
         if len(configured_previous_keys) > 1:
-            raise ValueError(
-                "Spatial v2 modality mixes legacy and residual previous-chunk ABIs"
-            )
+            raise ValueError("Spatial v2 modality mixes legacy and residual previous-chunk ABIs")
         if configured_previous_keys:
             assert isinstance(observation.get("metadata"), dict), (
                 "Previous-chunk conditioned Spatial v2 requires observation.metadata"
@@ -441,9 +435,7 @@ class Gr00tPolicy(BasePolicy):
             previous40 = residual or absolute_previous40
             conditioned_horizon = 40 if previous40 else action_horizon
             if previous40 and action_horizon != 60:
-                raise ValueError(
-                    "Previous40 policy input is valid only for action_horizon=60"
-                )
+                raise ValueError("Previous40 policy input is valid only for action_horizon=60")
             conditioned_key = residual_previous_key if residual else previous_key
             mask_key = (
                 "g1_spatial_residual_previous_chunk_valid_mask"

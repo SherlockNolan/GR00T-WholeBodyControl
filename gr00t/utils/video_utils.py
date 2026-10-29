@@ -82,7 +82,9 @@ def _get_frames_by_indices_imageio(
     try:
         import imageio.v2 as imageio
     except ImportError as exc:
-        raise ImportError(f"{_TORCHCODEC_INSTALL_HINT} imageio fallback is also unavailable.") from exc
+        raise ImportError(
+            f"{_TORCHCODEC_INSTALL_HINT} imageio fallback is also unavailable."
+        ) from exc
 
     reader = imageio.get_reader(video_path)
     try:

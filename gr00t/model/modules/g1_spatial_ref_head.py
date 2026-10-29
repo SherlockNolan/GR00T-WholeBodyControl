@@ -221,9 +221,7 @@ def g1_spatial_physics_losses(
 
         quat_proj = canonicalize_quat_sequence_xyzw(quat)
         if quat_proj.shape[-3] > 1:
-            dots = (quat_proj[..., 1:, :, :] * quat_proj[..., :-1, :, :]).sum(
-                dim=-1, keepdim=True
-            )
+            dots = (quat_proj[..., 1:, :, :] * quat_proj[..., :-1, :, :]).sum(dim=-1, keepdim=True)
             pair_valid = quat_valid[..., 1:, :, :] * quat_valid[..., :-1, :, :]
             losses["quat_geodesic_smooth"] = ((1.0 - dots.abs()).square() * pair_valid).sum() / (
                 pair_valid.sum() + 1e-6
@@ -301,15 +299,15 @@ def g1_spatial_keypoint_position_losses(
     target = target_physical[..., group_slice].reshape(
         *normalized_action_estimate.shape[:-1], width // 3, 3
     )
-    coordinate_mask = action_mask[..., group_slice].reshape(
-        *normalized_action_estimate.shape[:-1], width // 3, 3
-    ).to(dtype=predicted.dtype)
+    coordinate_mask = (
+        action_mask[..., group_slice]
+        .reshape(*normalized_action_estimate.shape[:-1], width // 3, 3)
+        .to(dtype=predicted.dtype)
+    )
     point_mask = (coordinate_mask.mean(dim=-1) > 0).to(dtype=predicted.dtype)
     losses["keypoint_position_mse"] = (
         (predicted - target).square().sum(dim=-1) * point_mask
-    ).sum() / (
-        point_mask.sum() + 1e-6
-    )
+    ).sum() / (point_mask.sum() + 1e-6)
 
     keypoint_count = width // 3
     pair_predicted = predicted.unsqueeze(-2) - predicted.unsqueeze(-3)
@@ -402,9 +400,7 @@ def so3_right_relative_quat_xyzw(
 
     base = normalize_quat_xyzw(base)
     target = normalize_quat_xyzw(target)
-    relative = normalize_quat_xyzw(
-        _quat_multiply_xyzw(_quat_conjugate_xyzw(base), target)
-    )
+    relative = normalize_quat_xyzw(_quat_multiply_xyzw(_quat_conjugate_xyzw(base), target))
     return torch.where(relative[..., 3:4] < 0.0, -relative, relative)
 
 
@@ -446,8 +442,7 @@ def canonicalize_quat_sequence_to_anchor_xyzw(
 
     if quat.ndim < 3 or quat.shape[-1] != 4:
         raise ValueError(
-            "Quaternion sequence must have shape [..., T, K, 4], got "
-            f"{tuple(quat.shape)}"
+            f"Quaternion sequence must have shape [..., T, K, 4], got {tuple(quat.shape)}"
         )
     if quat.shape[-3] <= 0:
         raise ValueError("Quaternion sequence must contain at least one timestep")
@@ -551,12 +546,8 @@ def _heading_xy_world_z_to_world(
     x_local = positions[..., 0]
     y_local = positions[..., 1]
     world = positions.clone()
-    world[..., 0] = (
-        cosine * x_local - sine * y_local + anchor_xy_yaw[:, 0].view(-1, 1, 1)
-    )
-    world[..., 1] = (
-        sine * x_local + cosine * y_local + anchor_xy_yaw[:, 1].view(-1, 1, 1)
-    )
+    world[..., 0] = cosine * x_local - sine * y_local + anchor_xy_yaw[:, 0].view(-1, 1, 1)
+    world[..., 1] = sine * x_local + cosine * y_local + anchor_xy_yaw[:, 1].view(-1, 1, 1)
     # Z is already an absolute world coordinate in the G1 action ABI.
     return world
 
@@ -566,9 +557,7 @@ def _heading_rotation_to_world(
     anchor_xy_yaw: torch.Tensor,
 ) -> torch.Tensor:
     yaw = anchor_xy_yaw[:, 2].view(-1, 1, 1)
-    heading = torch.zeros(
-        (*yaw.shape, 4), device=rotations.device, dtype=rotations.dtype
-    )
+    heading = torch.zeros((*yaw.shape, 4), device=rotations.device, dtype=rotations.dtype)
     heading[..., 2] = torch.sin(0.5 * yaw)
     heading[..., 3] = torch.cos(0.5 * yaw)
     return normalize_quat_xyzw(_quat_multiply_xyzw(heading, rotations))
@@ -674,9 +663,7 @@ def g1_spatial_async_overlap_consistency_losses(
     physical = estimate * scale + offset
     mask = action_mask.to(device=device, dtype=work_dtype)
     anchor = query_anchor_xy_yaw.to(device=device, dtype=work_dtype).reshape(-1, 3)
-    origin_time = trajectory_origin_time_s.to(
-        device=device, dtype=work_dtype
-    ).reshape(-1)
+    origin_time = trajectory_origin_time_s.to(device=device, dtype=work_dtype).reshape(-1)
     slices = action_group_slices(groups)
 
     current_origin = origin_time[:pair_count]
@@ -708,9 +695,9 @@ def g1_spatial_async_overlap_consistency_losses(
     right_index = (left_index + 1).clamp(0, horizon - 1)
     if activation_step is None:
         decay = max(float(decay_s), 1e-6)
-        horizon_weight = torch.exp(
-            -following_indices * float(reference_step_s) / decay
-        ).view(1, horizon)
+        horizon_weight = torch.exp(-following_indices * float(reference_step_s) / decay).view(
+            1, horizon
+        )
     else:
         activation_step = int(activation_step)
         if activation_step < 0 or activation_step >= horizon:
@@ -740,30 +727,25 @@ def g1_spatial_async_overlap_consistency_losses(
         width = int(groups[position_name])
         if width % 3 != 0:
             raise ValueError(f"{position_name} must contain xyz keypoints")
-        positions = physical[..., position_slice].reshape(
-            2 * pair_count, horizon, width // 3, 3
-        )
+        positions = physical[..., position_slice].reshape(2 * pair_count, horizon, width // 3, 3)
         positions = _heading_xy_world_z_to_world(positions, anchor)
-        current_position = _linear_time_gather(
-            positions[:pair_count], current_sample_indices
-        )
+        current_position = _linear_time_gather(positions[:pair_count], current_sample_indices)
         following_position = positions[pair_count:]
 
-        position_mask = mask[..., position_slice].reshape(
-            2 * pair_count, horizon, width // 3, 3
-        ).mean(dim=-1)
+        position_mask = (
+            mask[..., position_slice].reshape(2 * pair_count, horizon, width // 3, 3).mean(dim=-1)
+        )
         current_position_mask = position_mask[:pair_count]
-        left_mask = torch.gather(current_position_mask, 1, left_index[:, :, None].expand(
-            pair_count, horizon, width // 3
-        ))
-        right_mask = torch.gather(current_position_mask, 1, right_index[:, :, None].expand(
-            pair_count, horizon, width // 3
-        ))
+        left_mask = torch.gather(
+            current_position_mask, 1, left_index[:, :, None].expand(pair_count, horizon, width // 3)
+        )
+        right_mask = torch.gather(
+            current_position_mask,
+            1,
+            right_index[:, :, None].expand(pair_count, horizon, width // 3),
+        )
         position_valid_unweighted = (
-            valid_time[:, :, None].float()
-            * left_mask
-            * right_mask
-            * position_mask[pair_count:]
+            valid_time[:, :, None].float() * left_mask * right_mask * position_mask[pair_count:]
         )
         position_valid = position_valid_unweighted * horizon_weight[:, :, None]
         position_error_m = (current_position - following_position).norm(dim=-1)
@@ -772,20 +754,19 @@ def g1_spatial_async_overlap_consistency_losses(
             torch.zeros_like(position_error_m),
             reduction="none",
         )
-        losses["position_normalized_huber"] = (
-            position_normalized_huber * position_valid
-        ).sum() / (position_valid.sum() + 1e-6)
+        losses["position_normalized_huber"] = (position_normalized_huber * position_valid).sum() / (
+            position_valid.sum() + 1e-6
+        )
         losses["position_rmse_m"] = torch.sqrt(
-            (position_error_m.square() * position_valid).sum()
-            / (position_valid.sum() + 1e-6)
+            (position_error_m.square() * position_valid).sum() / (position_valid.sum() + 1e-6)
         )
         if horizon > 1:
-            current_velocity = (
-                current_position[:, 1:] - current_position[:, :-1]
-            ) / float(reference_step_s)
-            following_velocity = (
-                following_position[:, 1:] - following_position[:, :-1]
-            ) / float(reference_step_s)
+            current_velocity = (current_position[:, 1:] - current_position[:, :-1]) / float(
+                reference_step_s
+            )
+            following_velocity = (following_position[:, 1:] - following_position[:, :-1]) / float(
+                reference_step_s
+            )
             velocity_error = (current_velocity - following_velocity).norm(dim=-1)
             velocity_valid = (
                 position_valid_unweighted[:, 1:]
@@ -801,23 +782,18 @@ def g1_spatial_async_overlap_consistency_losses(
                 velocity_huber * velocity_valid
             ).sum() / (velocity_valid.sum() + 1e-6)
             losses["position_velocity_rmse_m_s"] = torch.sqrt(
-                (velocity_error.square() * velocity_valid).sum()
-                / (velocity_valid.sum() + 1e-6)
+                (velocity_error.square() * velocity_valid).sum() / (velocity_valid.sum() + 1e-6)
             )
         if horizon > 2:
             current_acceleration = (
-                current_position[:, 2:]
-                - 2.0 * current_position[:, 1:-1]
-                + current_position[:, :-2]
+                current_position[:, 2:] - 2.0 * current_position[:, 1:-1] + current_position[:, :-2]
             ) / float(reference_step_s) ** 2
             following_acceleration = (
                 following_position[:, 2:]
                 - 2.0 * following_position[:, 1:-1]
                 + following_position[:, :-2]
             ) / float(reference_step_s) ** 2
-            acceleration_error = (
-                current_acceleration - following_acceleration
-            ).norm(dim=-1)
+            acceleration_error = (current_acceleration - following_acceleration).norm(dim=-1)
             acceleration_valid = (
                 position_valid_unweighted[:, 2:]
                 * position_valid_unweighted[:, 1:-1]
@@ -850,42 +826,41 @@ def g1_spatial_async_overlap_consistency_losses(
             estimate[..., rotation_slice].reshape(2 * pair_count, horizon, width // 4, 4)
         )
         rotations = _heading_rotation_to_world(rotations, anchor)
-        current_rotation = _so3_time_gather(
-            rotations[:pair_count], current_sample_indices
-        )
+        current_rotation = _so3_time_gather(rotations[:pair_count], current_sample_indices)
         following_rotation = rotations[pair_count:]
 
-        rotation_mask = mask[..., rotation_slice].reshape(
-            2 * pair_count, horizon, width // 4, 4
-        ).mean(dim=-1)
+        rotation_mask = (
+            mask[..., rotation_slice].reshape(2 * pair_count, horizon, width // 4, 4).mean(dim=-1)
+        )
         current_rotation_mask = rotation_mask[:pair_count]
-        left_mask = torch.gather(current_rotation_mask, 1, left_index[:, :, None].expand(
-            pair_count, horizon, width // 4
-        ))
-        right_mask = torch.gather(current_rotation_mask, 1, right_index[:, :, None].expand(
-            pair_count, horizon, width // 4
-        ))
+        left_mask = torch.gather(
+            current_rotation_mask, 1, left_index[:, :, None].expand(pair_count, horizon, width // 4)
+        )
+        right_mask = torch.gather(
+            current_rotation_mask,
+            1,
+            right_index[:, :, None].expand(pair_count, horizon, width // 4),
+        )
         rotation_valid_unweighted = (
-            valid_time[:, :, None].float()
-            * left_mask
-            * right_mask
-            * rotation_mask[pair_count:]
+            valid_time[:, :, None].float() * left_mask * right_mask * rotation_mask[pair_count:]
         )
         rotation_valid = rotation_valid_unweighted * horizon_weight[:, :, None]
-        rotation_error_rad = so3_relative_log_xyzw(
-            current_rotation, following_rotation
-        ).norm(dim=-1)
+        rotation_error_rad = so3_relative_log_xyzw(current_rotation, following_rotation).norm(
+            dim=-1
+        )
         rotation_normalized_huber = F.smooth_l1_loss(
             rotation_error_rad / float(rotation_tolerance_rad),
             torch.zeros_like(rotation_error_rad),
             reduction="none",
         )
-        losses["rotation_normalized_huber"] = (
-            rotation_normalized_huber * rotation_valid
-        ).sum() / (rotation_valid.sum() + 1e-6)
+        losses["rotation_normalized_huber"] = (rotation_normalized_huber * rotation_valid).sum() / (
+            rotation_valid.sum() + 1e-6
+        )
         losses["rotation_mean_deg"] = (
-            rotation_error_rad * rotation_valid
-        ).sum() / (rotation_valid.sum() + 1e-6) * (180.0 / torch.pi)
+            (rotation_error_rad * rotation_valid).sum()
+            / (rotation_valid.sum() + 1e-6)
+            * (180.0 / torch.pi)
+        )
         if horizon > 1:
             current_rotation_increment = so3_right_relative_quat_xyzw(
                 current_rotation[:, :-1], current_rotation[:, 1:]
@@ -929,9 +904,7 @@ def g1_spatial_async_overlap_consistency_losses(
         control_slice = slices[control_name]
         wrist_slice = slice(control_slice.start, control_slice.start + 6)
         wrists = physical[..., wrist_slice]
-        current_wrist = _linear_time_gather(
-            wrists[:pair_count], current_sample_indices
-        )
+        current_wrist = _linear_time_gather(wrists[:pair_count], current_sample_indices)
         following_wrist = wrists[pair_count:]
         wrist_mask = mask[..., wrist_slice]
         current_wrist_mask = wrist_mask[:pair_count]
@@ -959,20 +932,18 @@ def g1_spatial_async_overlap_consistency_losses(
             torch.zeros_like(wrist_error),
             reduction="none",
         )
-        losses["wrist_normalized_huber"] = (
-            wrist_normalized_huber * wrist_valid
-        ).sum() / (wrist_valid.sum() + 1e-6)
-        losses["wrist_mae_rad"] = (
-            wrist_error.abs() * wrist_valid
-        ).sum() / (wrist_valid.sum() + 1e-6)
+        losses["wrist_normalized_huber"] = (wrist_normalized_huber * wrist_valid).sum() / (
+            wrist_valid.sum() + 1e-6
+        )
+        losses["wrist_mae_rad"] = (wrist_error.abs() * wrist_valid).sum() / (
+            wrist_valid.sum() + 1e-6
+        )
 
     if control_name in groups and int(groups[control_name]) > 6:
         control_slice = slices[control_name]
         hand_slice = slice(control_slice.start + 6, control_slice.stop)
         hand_joints = physical[..., hand_slice]
-        current_hand = _linear_time_gather(
-            hand_joints[:pair_count], current_sample_indices
-        )
+        current_hand = _linear_time_gather(hand_joints[:pair_count], current_sample_indices)
         following_hand = hand_joints[pair_count:]
 
         hand_mask = mask[..., hand_slice]
@@ -1001,12 +972,12 @@ def g1_spatial_async_overlap_consistency_losses(
             torch.zeros_like(hand_error),
             reduction="none",
         )
-        losses["hand_joint_normalized_huber"] = (
-            hand_normalized_huber * hand_valid
-        ).sum() / (hand_valid.sum() + 1e-6)
-        losses["hand_joint_mae_rad"] = (
-            hand_error.abs() * hand_valid
-        ).sum() / (hand_valid.sum() + 1e-6)
+        losses["hand_joint_normalized_huber"] = (hand_normalized_huber * hand_valid).sum() / (
+            hand_valid.sum() + 1e-6
+        )
+        losses["hand_joint_mae_rad"] = (hand_error.abs() * hand_valid).sum() / (
+            hand_valid.sum() + 1e-6
+        )
 
     return losses
 
@@ -1050,7 +1021,9 @@ def g1_spatial_rotation_losses(
     )
     target = physical_action_target.to(
         device=normalized_action_estimate.device, dtype=normalized_action_estimate.dtype
-    )[..., group_slice].reshape(*normalized_action_estimate.shape[:-1], width // int(quat_width), int(quat_width))
+    )[..., group_slice].reshape(
+        *normalized_action_estimate.shape[:-1], width // int(quat_width), int(quat_width)
+    )
     predicted = normalize_quat_xyzw(predicted_raw)
     target = normalize_quat_xyzw(target)
     mask = action_mask[..., group_slice].reshape(
@@ -1348,7 +1321,9 @@ class G1SpatialActionDecoder(nn.Module):
         if not counts:
             return 1
         if len(set(counts)) != 1:
-            raise ValueError(f"Inconsistent G1 keypoint counts inferred from action groups: {counts}")
+            raise ValueError(
+                f"Inconsistent G1 keypoint counts inferred from action groups: {counts}"
+            )
         return counts[0]
 
     @property

@@ -67,13 +67,9 @@ g1_spatial_config = {
         action_chunk_horizon=15,
         paired_step_offset=1 if G1_ASYNC_CONSISTENCY_ENABLED else None,
         paired_validity_key=(
-            "g1_spatial_consistency_valid_with_next"
-            if G1_ASYNC_CONSISTENCY_ENABLED
-            else None
+            "g1_spatial_consistency_valid_with_next" if G1_ASYNC_CONSISTENCY_ENABLED else None
         ),
-        paired_focus_action_key=(
-            "extra_control_target" if G1_ASYNC_CONSISTENCY_ENABLED else None
-        ),
+        paired_focus_action_key=("extra_control_target" if G1_ASYNC_CONSISTENCY_ENABLED else None),
         paired_focus_channel=-1,
         paired_focus_threshold=0.5,
         paired_focus_pre_steps=G1_GRASP_PAIR_PRE_STEPS,

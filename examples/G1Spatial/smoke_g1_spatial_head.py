@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 
+import importlib.util
 import json
 from pathlib import Path
 import sys
 import types
-import importlib.util
 
 import torch
 

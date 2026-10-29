@@ -35,11 +35,11 @@ from transformers.utils import cached_file
 from gr00t.configs.data.embodiment_configs import ModalityConfig
 from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.data.interfaces import BaseProcessor
-from gr00t.data.state_action.state_action_processor import StateActionProcessor
 from gr00t.data.state_action.g1_state_noise import augment_ground_state27, validate_state_noise
-from .g1_stereo_crop import crop_source, validate_profile
+from gr00t.data.state_action.state_action_processor import StateActionProcessor
 from gr00t.data.utils import parse_modality_configs, to_json_serializable
 
+from .g1_stereo_crop import crop_source, validate_profile
 from .image_augmentations import (
     apply_with_replay,
     build_image_transformations,
@@ -69,6 +69,7 @@ def mean_std_physical_decode_params(
     offset = torch.where(nonconstant, mean_tensor, torch.zeros_like(mean_tensor))
     scale = torch.where(nonconstant, std_tensor, torch.ones_like(std_tensor))
     return offset, scale
+
 
 ### Projector-index assignments, declared as ``{projector_index: {tags}}``.
 #
@@ -346,7 +347,9 @@ class Gr00tN1d7Processor(BaseProcessor):
         self.state_dropout_prob = state_dropout_prob
         self.g1_spatial_state_noise = validate_state_noise(g1_spatial_state_noise)
         self.g1_spatial_video_source_crop_profile = validate_profile(
-            g1_spatial_video_source_crop_profile or os.environ.get('G1_SPATIAL_VIDEO_SOURCE_CROP_PROFILE'))
+            g1_spatial_video_source_crop_profile
+            or os.environ.get("G1_SPATIAL_VIDEO_SOURCE_CROP_PROFILE")
+        )
         self.temporal_image_dropout_probs = [
             float(value) for value in (temporal_image_dropout_probs or [])
         ]
@@ -582,8 +585,18 @@ class Gr00tN1d7Processor(BaseProcessor):
 
         # Process images: observation values are (B, T, H, W, C) numpy arrays
         image_keys = modality_config["video"].modality_keys
-        images_dict = {view: torch.from_numpy(np.asarray(crop_source(
-            observation[f"video.{view}"],view,getattr(self,'g1_spatial_video_source_crop_profile',None)))) for view in image_keys}
+        images_dict = {
+            view: torch.from_numpy(
+                np.asarray(
+                    crop_source(
+                        observation[f"video.{view}"],
+                        view,
+                        getattr(self, "g1_spatial_video_source_crop_profile", None),
+                    )
+                )
+            )
+            for view in image_keys
+        }
         images = torch.stack(
             [images_dict[view] for view in image_keys], dim=2
         )  # (B, T, V, H, W, C)
@@ -783,20 +796,35 @@ class Gr00tN1d7Processor(BaseProcessor):
 
         # Only conditioning sees observation noise. Labels and any relative
         # action conversion above ALWAYS use the clean measured state.
-        if self.training and self.g1_spatial_state_noise and float(self.g1_spatial_state_noise.get("probability", 0)) > 0:
+        if (
+            self.training
+            and self.g1_spatial_state_noise
+            and float(self.g1_spatial_state_noise.get("probability", 0)) > 0
+        ):
             normalization_std = None
-            if self.g1_spatial_state_noise.get('relative_std', 0.0) > 0:
-                state_statistics = self.state_action_processor.norm_params[embodiment_tag.value]['state']
-                normalization_std = {key: state_statistics[key]['std'] for key in
-                                     ('wrist_pos', 'hand_joint_pos', 'pelvis_heading_xy_world_z_pos')}
+            if self.g1_spatial_state_noise.get("relative_std", 0.0) > 0:
+                state_statistics = self.state_action_processor.norm_params[embodiment_tag.value][
+                    "state"
+                ]
+                normalization_std = {
+                    key: state_statistics[key]["std"]
+                    for key in ("wrist_pos", "hand_joint_pos", "pelvis_heading_xy_world_z_pos")
+                }
             noisy_state = augment_ground_state27(
-                state_data, self.g1_spatial_state_noise, training=True,
-                normalization_std=normalization_std)
+                state_data,
+                self.g1_spatial_state_noise,
+                training=True,
+                normalization_std=normalization_std,
+            )
             norm_state_dict = self.state_action_processor.apply_state(
-                noisy_state, embodiment_tag.value)
-            if not getattr(self, '_g1_state_noise_audited', False):
-                logger.warning('G1_STATE_NOISE_ACTIVE physical_before_normalization train_only '
-                               'xyzw_left_SO3_anchor %s', self.g1_spatial_state_noise)
+                noisy_state, embodiment_tag.value
+            )
+            if not getattr(self, "_g1_state_noise_audited", False):
+                logger.warning(
+                    "G1_STATE_NOISE_ACTIVE physical_before_normalization train_only "
+                    "xyzw_left_SO3_anchor %s",
+                    self.g1_spatial_state_noise,
+                )
                 self._g1_state_noise_audited = True
 
         # Concatenate states with optional dropout/noise augmentation
@@ -851,30 +879,41 @@ class Gr00tN1d7Processor(BaseProcessor):
         transformed_inputs = {
             "state": normalized_states.to(torch.get_default_dtype()),
         }
-        if self.training and os.environ.get('G1_SPATIAL_SELF_FORCING_ANCHOR') == '1':
+        if self.training and os.environ.get("G1_SPATIAL_SELF_FORCING_ANCHOR") == "1":
             if self.state_dropout_prob:
-                raise ValueError('Self-forcing late reanchoring requires non-dropped state inputs')
+                raise ValueError("Self-forcing late reanchoring requires non-dropped state inputs")
             # State-only observation noise is applied above in physical units.
             # Late reanchoring transforms that observed state, while action
             # targets and the committed reference anchor remain clean.
-            state_config = self.modality_configs[embodiment_tag.value]['state']
+            state_config = self.modality_configs[embodiment_tag.value]["state"]
             identity = set(state_config.identity_embedding_keys or [])
             mean_std = set(state_config.mean_std_embedding_keys or [])
-            params = self.state_action_processor.norm_params[embodiment_tag.value]['state']
-            offsets,scales = [],[]
+            params = self.state_action_processor.norm_params[embodiment_tag.value]["state"]
+            offsets, scales = [], []
             for key in state_keys:
                 if key in identity:
-                    offset = torch.zeros_like(torch.from_numpy(params[key]['mean']))
+                    offset = torch.zeros_like(torch.from_numpy(params[key]["mean"]))
                     scale = torch.ones_like(offset)
                 elif key in mean_std:
-                    offset,scale = mean_std_physical_decode_params(params[key]['mean'],params[key]['std'])
+                    offset, scale = mean_std_physical_decode_params(
+                        params[key]["mean"], params[key]["std"]
+                    )
                 else:
-                    raise ValueError('Self-forcing state affine supports mean/std and identity only')
-                offsets.append(offset);scales.append(scale)
-            offset,scale = torch.cat(offsets),torch.cat(scales)
-            transformed_inputs['g1_spatial_state_width'] = torch.tensor(offset.numel(),dtype=torch.int64)
-            transformed_inputs['g1_spatial_state_offset'] = torch.cat((offset,torch.zeros(self.max_state_dim-offset.numel()))).float()
-            transformed_inputs['g1_spatial_state_scale'] = torch.cat((scale,torch.ones(self.max_state_dim-scale.numel()))).float()
+                    raise ValueError(
+                        "Self-forcing state affine supports mean/std and identity only"
+                    )
+                offsets.append(offset)
+                scales.append(scale)
+            offset, scale = torch.cat(offsets), torch.cat(scales)
+            transformed_inputs["g1_spatial_state_width"] = torch.tensor(
+                offset.numel(), dtype=torch.int64
+            )
+            transformed_inputs["g1_spatial_state_offset"] = torch.cat(
+                (offset, torch.zeros(self.max_state_dim - offset.numel()))
+            ).float()
+            transformed_inputs["g1_spatial_state_scale"] = torch.cat(
+                (scale, torch.ones(self.max_state_dim - scale.numel()))
+            ).float()
         if normalized_actions is not None:
             transformed_inputs["action"] = normalized_actions.to(torch.get_default_dtype())
             # G1 geometry losses use physical heading-XY/world-Z coordinates.
@@ -886,7 +925,9 @@ class Gr00tN1d7Processor(BaseProcessor):
                 raw_actions = torch.cat(
                     [
                         raw_actions,
-                        torch.zeros(raw_actions.shape[0], self.max_action_dim - raw_actions.shape[1]),
+                        torch.zeros(
+                            raw_actions.shape[0], self.max_action_dim - raw_actions.shape[1]
+                        ),
                     ],
                     dim=-1,
                 )
@@ -898,17 +939,21 @@ class Gr00tN1d7Processor(BaseProcessor):
                 raw_actions = torch.cat(
                     [
                         raw_actions,
-                        torch.zeros(self.max_action_horizon - raw_actions.shape[0], self.max_action_dim),
+                        torch.zeros(
+                            self.max_action_horizon - raw_actions.shape[0], self.max_action_dim
+                        ),
                     ],
                     dim=0,
                 )
-                transformed_inputs["g1_spatial_action_target"] = raw_actions.to(torch.get_default_dtype())
-                action_params = self.state_action_processor.norm_params[embodiment_tag.value]["action"]
+                transformed_inputs["g1_spatial_action_target"] = raw_actions.to(
+                    torch.get_default_dtype()
+                )
+                action_params = self.state_action_processor.norm_params[embodiment_tag.value][
+                    "action"
+                ]
                 action_config = self.modality_configs[embodiment_tag.value]["action"]
                 identity_keys = set(getattr(action_config, "identity_embedding_keys", None) or [])
-                mean_std_keys = set(
-                    getattr(action_config, "mean_std_embedding_keys", None) or []
-                )
+                mean_std_keys = set(getattr(action_config, "mean_std_embedding_keys", None) or [])
                 offsets = []
                 scales = []
                 for key in action_keys:
@@ -946,34 +991,29 @@ class Gr00tN1d7Processor(BaseProcessor):
             transformed_inputs["action_mask"] = action_mask
         transformed_inputs["embodiment_id"] = self.embodiment_id_mapping[embodiment_tag.value]
         legacy_previous_chunk_key = "g1_spatial_previous_chunk_aligned_action"
-        residual_previous_chunk_key = (
-            "g1_spatial_residual_previous_chunk_aligned_action"
-        )
+        residual_previous_chunk_key = "g1_spatial_residual_previous_chunk_aligned_action"
         present_previous_keys = [
             key
             for key in (legacy_previous_chunk_key, residual_previous_chunk_key)
             if key in content.metadata
         ]
         if len(present_previous_keys) > 1:
-            raise ValueError(
-                "Spatial v2 sample mixes legacy and residual previous-chunk ABIs"
-            )
+            raise ValueError("Spatial v2 sample mixes legacy and residual previous-chunk ABIs")
         previous_chunk_key = present_previous_keys[0] if present_previous_keys else None
         if previous_chunk_key is not None:
-            raw_previous = np.asarray(
-                content.metadata[previous_chunk_key], dtype=np.float32
-            )
+            raw_previous = np.asarray(content.metadata[previous_chunk_key], dtype=np.float32)
             expected_widths = [
-                int(np.asarray(
-                    self.state_action_processor.norm_params[embodiment_tag.value]["action"][key]["mean"]
-                ).size)
+                int(
+                    np.asarray(
+                        self.state_action_processor.norm_params[embodiment_tag.value]["action"][
+                            key
+                        ]["mean"]
+                    ).size
+                )
                 for key in action_keys
             ]
             expected_width = sum(expected_widths)
-            if (
-                previous_chunk_key == residual_previous_chunk_key
-                and expected_width != 62
-            ):
+            if previous_chunk_key == residual_previous_chunk_key and expected_width != 62:
                 raise ValueError(
                     "Residual previous40 is a [40,62] ABI; action modality "
                     f"width is {expected_width}"
@@ -989,8 +1029,7 @@ class Gr00tN1d7Processor(BaseProcessor):
                 previous_horizon = self.max_action_horizon
             if previous_horizon == 40 and expected_width != 62:
                 raise ValueError(
-                    "Previous40 is a [40,62] ABI; action modality width is "
-                    f"{expected_width}"
+                    f"Previous40 is a [40,62] ABI; action modality width is {expected_width}"
                 )
             if raw_previous.shape != (previous_horizon, expected_width):
                 raise ValueError(
@@ -1029,10 +1068,7 @@ class Gr00tN1d7Processor(BaseProcessor):
             if key in present_previous_keys:
                 continue
             array = np.asarray(value)
-            if not (
-                np.issubdtype(array.dtype, np.number)
-                or np.issubdtype(array.dtype, np.bool_)
-            ):
+            if not (np.issubdtype(array.dtype, np.number) or np.issubdtype(array.dtype, np.bool_)):
                 raise TypeError(
                     f"Loss-only metadata {key!r} must be numeric, got dtype {array.dtype}"
                 )
@@ -1091,10 +1127,18 @@ class Gr00tN1d7Processor(BaseProcessor):
         language: str,
     ):
         temporal_stacked_images = {}
-        if getattr(self,'g1_spatial_video_source_crop_profile',None):
-            if masks is not None:raise ValueError('Outer-square RGB profile does not accept ambiguous masks')
-            images={key:[Image.fromarray(np.asarray(crop_source(img,key,
-                self.g1_spatial_video_source_crop_profile))) for img in images[key]] for key in image_keys}
+        if getattr(self, "g1_spatial_video_source_crop_profile", None):
+            if masks is not None:
+                raise ValueError("Outer-square RGB profile does not accept ambiguous masks")
+            images = {
+                key: [
+                    Image.fromarray(
+                        np.asarray(crop_source(img, key, self.g1_spatial_video_source_crop_profile))
+                    )
+                    for img in images[key]
+                ]
+                for key in image_keys
+            }
 
         if self.temporal_image_dropout_probs:
             expected = len(self.temporal_image_dropout_probs)
@@ -1128,9 +1172,7 @@ class Gr00tN1d7Processor(BaseProcessor):
 
         if self.use_albumentations:
             # Use albumentations transforms
-            replay = (
-                self._paired_image_replay if self._paired_image_replay_active else None
-            )
+            replay = self._paired_image_replay if self._paired_image_replay_active else None
             for view in image_keys:
                 assert view in images, f"{view} not in {images}"
                 if masks is not None:

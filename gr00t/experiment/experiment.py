@@ -73,9 +73,11 @@ def warn_configs(config: Config):
     # updates to batch size
     _assert_num_gpus_matches_world_size(config.training.num_gpus)
     if os.environ.get("GROOT_ALLOW_UNEVEN_DDP_BATCH") == "1":
-        if (config.training.num_gpus > 1 and not config.training.use_ddp) or config.training.gradient_accumulation_steps != 1:
+        if (
+            config.training.num_gpus > 1 and not config.training.use_ddp
+        ) or config.training.gradient_accumulation_steps != 1:
             raise ValueError("Exact uneven global batches require DDP with accumulation1")
-        os.environ['GROOT_DDP_GLOBAL_PAIRS'] = str(config.training.global_batch_size)
+        os.environ["GROOT_DDP_GLOBAL_PAIRS"] = str(config.training.global_batch_size)
     else:
         assert config.training.global_batch_size % config.training.num_gpus == 0, (
             "global_batch_size must be divisible by num_gpus"
@@ -270,10 +272,16 @@ def run(config: Config):
     if config.training.per_gpu_batch_size is None:
         if os.environ.get("GROOT_ALLOW_UNEVEN_DDP_BATCH") == "1":
             from gr00t.experiment.uneven_batch import rank_batch_size
+
             per_device_train_batch_size = rank_batch_size(
-                config.training.global_batch_size, config.training.num_gpus, int(os.environ.get('RANK', '0')))
+                config.training.global_batch_size,
+                config.training.num_gpus,
+                int(os.environ.get("RANK", "0")),
+            )
         else:
-            per_device_train_batch_size = config.training.global_batch_size // config.training.num_gpus
+            per_device_train_batch_size = (
+                config.training.global_batch_size // config.training.num_gpus
+            )
     else:
         per_device_train_batch_size = config.training.per_gpu_batch_size
 
@@ -283,9 +291,7 @@ def run(config: Config):
         if config.training.lr_scheduler_min_lr < 0:
             raise ValueError("lr_scheduler_min_lr must be non-negative")
         if config.training.lr_scheduler_min_lr > config.training.learning_rate:
-            raise ValueError(
-                "lr_scheduler_min_lr cannot exceed the peak learning_rate"
-            )
+            raise ValueError("lr_scheduler_min_lr cannot exceed the peak learning_rate")
         lr_scheduler_kwargs["min_lr"] = config.training.lr_scheduler_min_lr
 
     training_args = TrainingArguments(
@@ -309,7 +315,9 @@ def run(config: Config):
         bf16=config.training.bf16,
         tf32=config.training.tf32,
         gradient_checkpointing=config.training.gradient_checkpointing,
-        gradient_checkpointing_kwargs=({"use_reentrant": False} if os.environ.get("GROOT_FULL_MODEL_FINETUNE") == "1" else None),
+        gradient_checkpointing_kwargs=(
+            {"use_reentrant": False} if os.environ.get("GROOT_FULL_MODEL_FINETUNE") == "1" else None
+        ),
         optim=config.training.optim,
         dataloader_num_workers=config.training.dataloader_num_workers,
         report_to="wandb" if config.training.use_wandb else "none",
@@ -319,9 +327,7 @@ def run(config: Config):
         # embodiments unused in a given batch.  Native DDP must discover those
         # parameters; otherwise it fails on the second iteration even though
         # the selected embodiment's loss and gradients are valid.
-        ddp_find_unused_parameters=(
-            os.environ.get("GROOT_DDP_FIND_UNUSED_PARAMETERS", "0") == "1"
-        ),
+        ddp_find_unused_parameters=(os.environ.get("GROOT_DDP_FIND_UNUSED_PARAMETERS", "0") == "1"),
         ddp_bucket_cap_mb=config.training.ddp_bucket_cap_mb,
         eval_strategy=config.training.eval_strategy,
         eval_steps=config.training.eval_steps,
@@ -419,4 +425,3 @@ def run(config: Config):
     if eval_dataset is not None and hasattr(eval_dataset, "close"):
         eval_dataset.close()
     logging.info("Training completed!")
-

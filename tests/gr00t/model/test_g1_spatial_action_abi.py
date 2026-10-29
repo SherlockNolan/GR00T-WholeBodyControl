@@ -3,10 +3,8 @@
 from collections import OrderedDict
 
 from gr00t.configs.model.gr00t_n1d7 import Gr00tN1d7Config
+from gr00t.model.gr00t_n1d7.processing_gr00t_n1d7 import mean_std_physical_decode_params
 from gr00t.model.modules.g1_spatial_ref_head import parse_action_groups
-from gr00t.model.gr00t_n1d7.processing_gr00t_n1d7 import (
-    mean_std_physical_decode_params,
-)
 import numpy as np
 
 
@@ -39,15 +37,6 @@ def test_explicit_group_order_is_serialized_and_honored():
         }
     )
 
-
-def test_zero_variance_physical_decode_matches_passthrough_normalization():
-    offset, scale = mean_std_physical_decode_params(
-        np.asarray([0.0, 0.5, 1.0], dtype=np.float32),
-        np.asarray([0.0, 0.25, 0.0], dtype=np.float32),
-    )
-
-    np.testing.assert_allclose(offset.numpy(), [0.0, 0.5, 0.0])
-    np.testing.assert_allclose(scale.numpy(), [1.0, 0.25, 1.0])
     serialized = config.to_dict()
 
     assert serialized["g1_spatial_action_group_order"] == CANONICAL
@@ -61,3 +50,13 @@ def test_zero_variance_physical_decode_matches_passthrough_normalization():
         )
         == CANONICAL
     )
+
+
+def test_zero_variance_physical_decode_matches_passthrough_normalization():
+    offset, scale = mean_std_physical_decode_params(
+        np.asarray([0.0, 0.5, 1.0], dtype=np.float32),
+        np.asarray([0.0, 0.25, 0.0], dtype=np.float32),
+    )
+
+    np.testing.assert_allclose(offset.numpy(), [0.0, 0.5, 0.0])
+    np.testing.assert_allclose(scale.numpy(), [1.0, 0.25, 1.0])

@@ -6,10 +6,9 @@ from __future__ import annotations
 import json
 import os
 
+from examples.G1Spatial.benchmark_g1_spatial_latency import load_action_head_classes
 import torch
 from transformers.feature_extraction_utils import BatchFeature
-
-from examples.G1Spatial.benchmark_g1_spatial_latency import load_action_head_classes
 
 
 def main() -> None:
@@ -17,21 +16,24 @@ def main() -> None:
     # numerical smoke test should not depend on optional Albumentations or
     # LeRobot runtime packages.
     Gr00tN1d7Config, Gr00tN1d7ActionHead = load_action_head_classes()
-    from gr00t.model.modules.g1_spatial_receding_v2_head import (
-        finalize_receding_v2_action_output,
-    )
-    residual_previous40 = os.environ.get(
-        "G1_SPATIAL_RESIDUAL_PREVIOUS40", "0"
-    ).strip().lower() in {"1", "true", "yes", "on"}
-    absolute_previous40 = os.environ.get(
-        "G1_SPATIAL_ABSOLUTE_PREVIOUS40", "0"
-    ).strip().lower() in {"1", "true", "yes", "on"}
+    from gr00t.model.modules.g1_spatial_receding_v2_head import finalize_receding_v2_action_output
+
+    residual_previous40 = os.environ.get("G1_SPATIAL_RESIDUAL_PREVIOUS40", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    absolute_previous40 = os.environ.get("G1_SPATIAL_ABSOLUTE_PREVIOUS40", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
     if residual_previous40 and absolute_previous40:
         raise ValueError("residual and absolute previous40 modes are mutually exclusive")
     overlap40_condition = residual_previous40 or absolute_previous40
-    tracker_horizon = int(
-        os.environ.get("G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON", "10")
-    )
+    tracker_horizon = int(os.environ.get("G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON", "10"))
     if tracker_horizon not in (10, 20, 30):
         raise ValueError("tracker horizon must be 10, 20 or 30")
     action_horizon = 60 + tracker_horizon - 10
@@ -58,23 +60,15 @@ def main() -> None:
         g1_spatial_previous_rotation_noise_clip_rad=(0.15 if overlap40_condition else 0.0),
         g1_spatial_previous_wrist_noise_std_rad=(0.02 if overlap40_condition else 0.0),
         g1_spatial_previous_wrist_noise_clip_rad=(0.06 if overlap40_condition else 0.0),
-        g1_spatial_previous_hand_joint_noise_std_rad=(
-            0.03 if overlap40_condition else 0.0
-        ),
-        g1_spatial_previous_hand_joint_noise_clip_rad=(
-            0.10 if overlap40_condition else 0.0
-        ),
+        g1_spatial_previous_hand_joint_noise_std_rad=(0.03 if overlap40_condition else 0.0),
+        g1_spatial_previous_hand_joint_noise_clip_rad=(0.10 if overlap40_condition else 0.0),
         g1_spatial_residual_previous40=residual_previous40,
         g1_spatial_absolute_previous40=absolute_previous40,
         g1_spatial_previous_chunk_horizon=40 if overlap40_condition else 0,
         g1_spatial_previous_chunk_abi=(
             "aligned_overlap40_right_trivialized_so3_residual_v2"
             if residual_previous40
-            else (
-                "aligned_overlap40_absolute_output_v1"
-                if absolute_previous40
-                else ""
-            )
+            else ("aligned_overlap40_absolute_output_v1" if absolute_previous40 else "")
         ),
         g1_spatial_rotation_residual_convention=(
             "right_trivialized_xyzw" if residual_previous40 else ""
@@ -222,9 +216,7 @@ def main() -> None:
     action_pred = head.get_action(inference_backbone, inference_inputs)["action_pred"]
     assert action_pred.shape == (2, action_horizon, 62)
     assert torch.isfinite(action_pred).all()
-    quaternion_norm = action_pred[..., 18:42].reshape(2, action_horizon, 6, 4).norm(
-        dim=-1
-    )
+    quaternion_norm = action_pred[..., 18:42].reshape(2, action_horizon, 6, 4).norm(dim=-1)
     torch.testing.assert_close(
         quaternion_norm,
         torch.ones_like(quaternion_norm),
@@ -241,11 +233,7 @@ def main() -> None:
     )
     assert finalized_absolute is direct_prediction
     hard_previous_identity_gain = float(
-        (finalized_absolute[..., :18] - direct_prediction[..., :18])
-        .abs()
-        .max()
-        .item()
-        / 0.05
+        (finalized_absolute[..., :18] - direct_prediction[..., :18]).abs().max().item() / 0.05
     )
     assert hard_previous_identity_gain == 0.0
     print(
@@ -261,9 +249,7 @@ def main() -> None:
                 "valid_rows_per_sample": valid_rows,
                 "finite_gradients": finite_gradients,
                 "inference_absolute_action_shape": list(action_pred.shape),
-                "inference_quaternion_norm_max_error": float(
-                    (quaternion_norm - 1.0).abs().max()
-                ),
+                "inference_quaternion_norm_max_error": float((quaternion_norm - 1.0).abs().max()),
                 "hard_previous_identity_gain": hard_previous_identity_gain,
                 "metric_keys": sorted(metrics),
             },

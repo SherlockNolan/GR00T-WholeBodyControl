@@ -1,13 +1,11 @@
 from collections import OrderedDict
 
-import torch
-
 from gr00t.model.modules.g1_spatial_ref_head import (
     G1SpatialActionDecoder,
     canonicalize_quat_sequence_to_anchor_xyzw,
     g1_spatial_async_overlap_consistency_losses,
-    g1_spatial_keypoint_position_losses,
     g1_spatial_extra_control_losses,
+    g1_spatial_keypoint_position_losses,
     g1_spatial_rotation_geodesic_loss,
     g1_spatial_rotation_losses,
     rectified_flow_endpoint,
@@ -18,6 +16,7 @@ from gr00t.model.modules.g1_spatial_ref_head import (
     so3_right_relative_quat_xyzw,
     so3_sample_uniform_quat_xyzw,
 )
+import torch
 
 
 GROUPS = OrderedDict(
@@ -48,8 +47,14 @@ def _consistent_async_pair(delta_s: float = 0.28):
     anchors = torch.tensor([[0.0, 0.0, 0.0], [1.0, -0.3, 0.4]])
     trajectory_origin = torch.tensor([0.0, delta_s])
     point_offsets = torch.tensor(
-        [[0.00, 0.00, 0.80], [0.10, 0.10, 0.90], [0.10, -0.10, 0.90],
-         [-0.05, 0.12, 0.10], [-0.05, -0.12, 0.10], [0.00, 0.00, 1.10]]
+        [
+            [0.00, 0.00, 0.80],
+            [0.10, 0.10, 0.90],
+            [0.10, -0.10, 0.90],
+            [-0.05, 0.12, 0.10],
+            [-0.05, -0.12, 0.10],
+            [0.00, 0.00, 1.10],
+        ]
     )
 
     for batch_index, start in enumerate((0.0, delta_s)):
@@ -65,9 +70,7 @@ def _consistent_async_pair(delta_s: float = 0.28):
         local[..., 1] = -sine * relative[..., 0] + cosine * relative[..., 1]
         estimate[batch_index, :, :18] = local.reshape(horizon, 18)
 
-        inverse_heading = torch.tensor(
-            [0.0, 0.0, -torch.sin(0.5 * yaw), torch.cos(0.5 * yaw)]
-        )
+        inverse_heading = torch.tensor([0.0, 0.0, -torch.sin(0.5 * yaw), torch.cos(0.5 * yaw)])
         estimate[batch_index, :, 18:42] = inverse_heading.repeat(horizon, 6)
         estimate[batch_index, :, 42:48] = (0.1 * time)[:, None].repeat(1, 6)
         estimate[batch_index, :, 48:62] = (0.25 * time)[:, None].repeat(1, 14)
@@ -177,12 +180,8 @@ def test_so3_right_residual_uses_base_then_delta_for_noncommuting_rotations():
 
     recovered_delta = so3_right_relative_quat_xyzw(base, target)
     reconstructed = so3_right_compose_quat_xyzw(base, recovered_delta)
-    assert torch.allclose(
-        so3_relative_log_xyzw(delta, recovered_delta), torch.zeros(3), atol=1e-6
-    )
-    assert torch.allclose(
-        so3_relative_log_xyzw(target, reconstructed), torch.zeros(3), atol=1e-6
-    )
+    assert torch.allclose(so3_relative_log_xyzw(delta, recovered_delta), torch.zeros(3), atol=1e-6)
+    assert torch.allclose(so3_relative_log_xyzw(target, reconstructed), torch.zeros(3), atol=1e-6)
 
     # Left composition is physically different for these noncommuting axes.
     wrong_left_composition = so3_right_compose_quat_xyzw(delta, base)
@@ -301,9 +300,12 @@ def test_rotation_geodesic_loss_is_sign_invariant_and_supervised():
     )
     assert torch.allclose(loss, torch.zeros(()), atol=1e-5)
     estimate[..., start] = 1.0
-    assert g1_spatial_rotation_geodesic_loss(
-        estimate, target, action_offset, action_scale, GROUPS, torch.ones_like(estimate)
-    ) > 0
+    assert (
+        g1_spatial_rotation_geodesic_loss(
+            estimate, target, action_offset, action_scale, GROUPS, torch.ones_like(estimate)
+        )
+        > 0
+    )
 
 
 def test_rotation_geodesic_loss_uses_identity_embedded_quaternions_directly():
@@ -314,7 +316,7 @@ def test_rotation_geodesic_loss_uses_identity_embedded_quaternions_directly():
     start, end = 18, 42
     # Quaternion actions are identity-embedded, so the model action slice is
     # already physical and must not be transformed by min/max statistics.
-    estimate[..., start : end : 4] = 0.0
+    estimate[..., start:end:4] = 0.0
     estimate[..., start + 1 : end : 4] = 0.0
     estimate[..., start + 2 : end : 4] = 0.0
     estimate[..., start + 3 : end : 4] = 1.0
@@ -394,9 +396,9 @@ def test_physical_trajectory_losses_supervise_the_last_of_all_15_steps():
     pos = g1_spatial_keypoint_position_losses(
         estimate, target, action_offset, action_scale, GROUPS, mask
     )["keypoint_position_mse"]
-    rot = g1_spatial_rotation_losses(
-        estimate, target, action_offset, action_scale, GROUPS, mask
-    )["absolute_geodesic_rad2"]
+    rot = g1_spatial_rotation_losses(estimate, target, action_offset, action_scale, GROUPS, mask)[
+        "absolute_geodesic_rad2"
+    ]
     wrist = g1_spatial_extra_control_losses(
         estimate, target, action_offset, action_scale, GROUPS, mask
     )["wrist_mse_rad2"]

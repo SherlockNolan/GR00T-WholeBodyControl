@@ -81,9 +81,7 @@ def test_temporal_image_dropout_repeats_newer_frame_and_never_current():
         "gr00t.model.gr00t_n1d7.processing_gr00t_n1d7.random.random",
         side_effect=[0.0, 1.0],
     ):
-        result = processor._get_vlm_inputs(
-            ["ego_view"], images, None, image_transform, "task"
-        )
+        result = processor._get_vlm_inputs(["ego_view"], images, None, image_transform, "task")
     assert result == {"ok": True}
     assert captured["images"][:, 0, 0, 0].tolist() == [20, 20, 30]
 

@@ -29,8 +29,8 @@ pipeline is bottlenecked by data loading or by the model's computation.
 
 from __future__ import annotations
 
-import logging
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -196,7 +196,10 @@ class ResumeSaveIntervalCallback(TrainerCallback):
             raise ValueError("Resume save interval requires a matching resumed run")
         state.save_steps = self.save_steps
         logging.info("Resumed at step %s with save_steps=%s", state.global_step, state.save_steps)
-        print(f"[resume-save-interval] step={state.global_step} save_steps={state.save_steps}", flush=True)
+        print(
+            f"[resume-save-interval] step={state.global_step} save_steps={state.save_steps}",
+            flush=True,
+        )
         return control
 
 
@@ -214,21 +217,36 @@ class ResumeTailLearningRateCallback(TrainerCallback):
         if optimizer is None or lr_scheduler is None:
             raise ValueError("Resume LR override requires restored optimizer and scheduler")
         minimum_lr = float(os.environ.get("GROOT_RESUME_TAIL_MIN_LR", "1e-6"))
-        if not 0 <= minimum_lr <= self.learning_rate or not self.origin_step <= self.expected_step < args.max_steps:
+        if (
+            not 0 <= minimum_lr <= self.learning_rate
+            or not self.origin_step <= self.expected_step < args.max_steps
+        ):
             raise ValueError("Invalid continuation LR floor or final step")
         ratio = minimum_lr / self.learning_rate
+
         def tail_factor(step):
-            progress = min(1.0, max(0.0, (step-self.origin_step)/(args.max_steps-self.origin_step)))
-            return ratio + (1-ratio) * 0.5 * (1+math.cos(math.pi*progress))
+            progress = min(
+                1.0, max(0.0, (step - self.origin_step) / (args.max_steps - self.origin_step))
+            )
+            return ratio + (1 - ratio) * 0.5 * (1 + math.cos(math.pi * progress))
+
         lr_scheduler.lr_lambdas = [tail_factor] * len(optimizer.param_groups)
         current_lr = self.learning_rate * tail_factor(state.global_step)
         for group in optimizer.param_groups:
-            group['lr'] = current_lr
-            group['initial_lr'] = self.learning_rate
+            group["lr"] = current_lr
+            group["initial_lr"] = self.learning_rate
         lr_scheduler.base_lrs = [self.learning_rate] * len(optimizer.param_groups)
         lr_scheduler._last_lr = [current_lr] * len(optimizer.param_groups)
         state.save_steps = args.save_steps
-        logging.info("Restored step %s; preserved cosine origin=%s, current LR=%s, floor=%s at step %s; save_steps=%s", state.global_step, self.origin_step, current_lr, minimum_lr, args.max_steps, state.save_steps)
+        logging.info(
+            "Restored step %s; preserved cosine origin=%s, current LR=%s, floor=%s at step %s; save_steps=%s",
+            state.global_step,
+            self.origin_step,
+            current_lr,
+            minimum_lr,
+            args.max_steps,
+            state.save_steps,
+        )
         return control
 
 
@@ -262,18 +280,12 @@ class Gr00tTrainer(Trainer):
         self._importance_enabled = os.environ.get(
             "G1_SPATIAL_ADAPTIVE_IMPORTANCE_SAMPLING", "0"
         ).strip().lower() in {"1", "true", "yes", "on"}
-        self._importance_state_path = os.environ.get(
-            "G1_SPATIAL_IMPORTANCE_STATE_PATH", ""
-        ).strip()
+        self._importance_state_path = os.environ.get("G1_SPATIAL_IMPORTANCE_STATE_PATH", "").strip()
         self._importance_update_steps = int(
             os.environ.get("G1_SPATIAL_IMPORTANCE_UPDATE_STEPS", "500")
         )
-        self._importance_ema = float(
-            os.environ.get("G1_SPATIAL_IMPORTANCE_EMA", "0.90")
-        )
-        self._importance_eta = float(
-            os.environ.get("G1_SPATIAL_IMPORTANCE_ETA", "0.70")
-        )
+        self._importance_ema = float(os.environ.get("G1_SPATIAL_IMPORTANCE_EMA", "0.90"))
+        self._importance_eta = float(os.environ.get("G1_SPATIAL_IMPORTANCE_ETA", "0.70"))
         self._importance_min_weight = float(
             os.environ.get("G1_SPATIAL_IMPORTANCE_MIN_WEIGHT", "0.50")
         )
@@ -283,14 +295,20 @@ class Gr00tTrainer(Trainer):
         self._importance_interval_stats: dict[int, list[float]] = {}
         self._importance_ema_scores: dict[int, float] = {}
         self._importance_last_update_step = -1
-        self._importance_granularity = os.environ.get("G1_SPATIAL_IMPORTANCE_GRANULARITY", "progress")
-        self._importance_exposure_counts: dict[int,int] = {}
+        self._importance_granularity = os.environ.get(
+            "G1_SPATIAL_IMPORTANCE_GRANULARITY", "progress"
+        )
+        self._importance_exposure_counts: dict[int, int] = {}
         if self._importance_state_path and Path(self._importance_state_path).exists():
             saved = json.loads(Path(self._importance_state_path).read_text())
             if saved.get("granularity", "progress") != self._importance_granularity:
                 raise ValueError("Importance state granularity mismatch; use a new state path")
-            self._importance_ema_scores = {int(k):float(v) for k,v in saved.get("ema_quality_scores",{}).items()}
-            self._importance_exposure_counts = {int(k):int(v) for k,v in saved.get("exposure_counts",{}).items()}
+            self._importance_ema_scores = {
+                int(k): float(v) for k, v in saved.get("ema_quality_scores", {}).items()
+            }
+            self._importance_exposure_counts = {
+                int(k): int(v) for k, v in saved.get("exposure_counts", {}).items()
+            }
         if self._importance_enabled:
             if not self._importance_state_path:
                 raise ValueError(
@@ -303,47 +321,72 @@ class Gr00tTrainer(Trainer):
             if not 0.0 < self._importance_min_weight <= self._importance_max_weight:
                 raise ValueError("invalid importance weight bounds")
             if self._importance_granularity == "query":
-                catalog_path = Path(self._importance_state_path+".catalog.json")
+                catalog_path = Path(self._importance_state_path + ".catalog.json")
                 catalog_ids = {int(k) for k in json.loads(catalog_path.read_text())["groups"]}
                 if not set(self._importance_ema_scores).issubset(catalog_ids):
                     raise ValueError("Query importance state belongs to another training dataset")
             self.add_callback(ImportanceFlushCallback(self))
 
     def _load_optimizer_and_scheduler(self, checkpoint):
-        if checkpoint is None or os.environ.get('GROOT_RESUME_ACTION_HEAD_FROM_FULL') != '1':
+        if checkpoint is None or os.environ.get("GROOT_RESUME_ACTION_HEAD_FROM_FULL") != "1":
             result = super()._load_optimizer_and_scheduler(checkpoint)
-            if checkpoint is not None and os.environ.get('GROOT_OPTIMIZER') == 'adamw_torch_fused':
+            if checkpoint is not None and os.environ.get("GROOT_OPTIMIZER") == "adamw_torch_fused":
                 from gr00t.experiment.optimizer_runtime import restore_fused_adamw_runtime
-                logging.info('FUSED_ADAMW_RESUME_RUNTIME %s', restore_fused_adamw_runtime(self.optimizer))
+
+                logging.info(
+                    "FUSED_ADAMW_RESUME_RUNTIME %s", restore_fused_adamw_runtime(self.optimizer)
+                )
             return result
-        if (os.environ.get('G1_ACTION_HEAD_ONLY') != '1' or self.is_deepspeed_enabled
-            or self.is_fsdp_enabled or str(self.args.optim.value) != 'adamw_torch'):
-            raise ValueError('Full-to-head optimizer migration supports only audited head-only AdamW/DDP')
+        if (
+            os.environ.get("G1_ACTION_HEAD_ONLY") != "1"
+            or self.is_deepspeed_enabled
+            or self.is_fsdp_enabled
+            or str(self.args.optim.value) != "adamw_torch"
+        ):
+            raise ValueError(
+                "Full-to-head optimizer migration supports only audited head-only AdamW/DDP"
+            )
         from gr00t.experiment.action_head_resume import prepare_action_head_optimizer_view
-        view = Path(self.args.output_dir)/'action_head_optimizer_resume'
+
+        view = Path(self.args.output_dir) / "action_head_optimizer_resume"
         if self.accelerator.is_main_process:
-            receipt = prepare_action_head_optimizer_view(checkpoint,view,self.model,self.optimizer,
-                                                        self.get_decay_parameter_names(self.model))
-            logging.info('ACTION_HEAD_OPTIMIZER_SUBSET %s', {k:v for k,v in receipt.items() if k!='target_names'})
+            receipt = prepare_action_head_optimizer_view(
+                checkpoint,
+                view,
+                self.model,
+                self.optimizer,
+                self.get_decay_parameter_names(self.model),
+            )
+            logging.info(
+                "ACTION_HEAD_OPTIMIZER_SUBSET %s",
+                {k: v for k, v in receipt.items() if k != "target_names"},
+            )
         self.accelerator.wait_for_everyone()
         # Reuse HF loading for AdamW and the original scheduler. Model/TrainerState
         # and per-rank RNG still restore from the untouched original checkpoint.
         super()._load_optimizer_and_scheduler(str(view))
-        expected = int(os.environ['GROOT_EXPECTED_RESUME_STEP'])
+        expected = int(os.environ["GROOT_EXPECTED_RESUME_STEP"])
         if self.lr_scheduler.last_epoch != expected:
-            raise ValueError('Head-only transition lost the original scheduler step')
-        logging.info('ACTION_HEAD_OPTIMIZER_RESUMED step=%s groups=%s lr=%s', expected,
-                     [len(g['params']) for g in self.optimizer.param_groups],self.lr_scheduler.get_last_lr())
+            raise ValueError("Head-only transition lost the original scheduler step")
+        logging.info(
+            "ACTION_HEAD_OPTIMIZER_RESUMED step=%s groups=%s lr=%s",
+            expected,
+            [len(g["params"]) for g in self.optimizer.param_groups],
+            self.lr_scheduler.get_last_lr(),
+        )
 
     def _flush_importance_feedback(self):
         if not self._importance_enabled:
             return
         self._importance_force_flush = True
         try:
-            self._record_importance_feedback({
-                "importance_group_ids": torch.empty(0,dtype=torch.int64),
-                "importance_quality_scores": torch.empty(0),
-            }, torch.tensor(0.0))
+            self._record_importance_feedback(
+                {
+                    "importance_group_ids": torch.empty(0, dtype=torch.int64),
+                    "importance_quality_scores": torch.empty(0),
+                },
+                torch.tensor(0.0),
+            )
         finally:
             self._importance_force_flush = False
 
@@ -363,19 +406,17 @@ class Gr00tTrainer(Trainer):
         for group_id, score in zip(group_ids.tolist(), scores.tolist()):
             if not math.isfinite(score):
                 raise FloatingPointError(f"Non-finite importance score for group {group_id}")
-            accumulator = self._importance_interval_stats.setdefault(
-                int(group_id), [0.0, 0.0]
-            )
+            accumulator = self._importance_interval_stats.setdefault(int(group_id), [0.0, 0.0])
             accumulator[0] += float(score)
             accumulator[1] += 1.0
 
         step = int(self.state.global_step)
-        if (
-            step <= 0
-            or (not getattr(self, "_importance_force_flush", False) and (
+        if step <= 0 or (
+            not getattr(self, "_importance_force_flush", False)
+            and (
                 step % self._importance_update_steps != 0
                 or step == self._importance_last_update_step
-            ))
+            )
         ):
             return
         self._importance_last_update_step = step
@@ -401,13 +442,14 @@ class Gr00tTrainer(Trainer):
             if count <= 0:
                 continue
             current = score_sum / count
-            self._importance_exposure_counts[group_id] = self._importance_exposure_counts.get(group_id,0)+int(count)
+            self._importance_exposure_counts[group_id] = self._importance_exposure_counts.get(
+                group_id, 0
+            ) + int(count)
             previous = self._importance_ema_scores.get(group_id)
             self._importance_ema_scores[group_id] = (
                 current
                 if previous is None
-                else self._importance_ema * previous
-                + (1.0 - self._importance_ema) * current
+                else self._importance_ema * previous + (1.0 - self._importance_ema) * current
             )
 
         if self.args.process_index != 0 or not self._importance_ema_scores:
@@ -434,8 +476,12 @@ class Gr00tTrainer(Trainer):
         payload = {
             "schema": "g1_spatial_adaptive_importance_v2",
             "granularity": self._importance_granularity,
-            "score": "noise_corrected_normalized_reconstruction_loss_mean_and_top10pct" if self._importance_granularity == "query" else "physical_quality",
-            "exposure_counts": {str(k):v for k,v in sorted(self._importance_exposure_counts.items())},
+            "score": "noise_corrected_normalized_reconstruction_loss_mean_and_top10pct"
+            if self._importance_granularity == "query"
+            else "physical_quality",
+            "exposure_counts": {
+                str(k): v for k, v in sorted(self._importance_exposure_counts.items())
+            },
             "global_step": step,
             "update_steps": self._importance_update_steps,
             "ema": self._importance_ema,
@@ -447,9 +493,7 @@ class Gr00tTrainer(Trainer):
             "weights": {str(key): value for key, value in sorted(weights.items())},
         }
         temporary = state_path.with_suffix(state_path.suffix + f".tmp.{os.getpid()}")
-        temporary.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
+        temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(temporary, state_path)
         self.log(
             {
@@ -500,7 +544,11 @@ class Gr00tTrainer(Trainer):
         if os.environ.get("GROOT_ENFORCE_CONFIGURED_BATCH") == "1":
             self._train_batch_size = self.args.per_device_train_batch_size
             self.state.train_batch_size = self._train_batch_size
-            logging.info("Enforced per-rank query-pair batch=%s, world size=%s", self._train_batch_size, self.args.world_size)
+            logging.info(
+                "Enforced per-rank query-pair batch=%s, world size=%s",
+                self._train_batch_size,
+                self.args.world_size,
+            )
 
         dataloader_params = {
             # HF restores the old per-rank batch on resume, even when the
@@ -529,7 +577,9 @@ class Gr00tTrainer(Trainer):
         silently starting fresh.
         """
         if resume_from_checkpoint is True:
-            latest_checkpoint = os.environ.get("GROOT_RESUME_CHECKPOINT_PATH") or get_last_checkpoint(self.args.output_dir)
+            latest_checkpoint = os.environ.get(
+                "GROOT_RESUME_CHECKPOINT_PATH"
+            ) or get_last_checkpoint(self.args.output_dir)
             if latest_checkpoint is None:
                 raise ValueError(
                     f"No valid checkpoint found in output directory ({self.args.output_dir})"
@@ -560,7 +610,13 @@ class Gr00tTrainer(Trainer):
                 raise ValueError("Continuation LR requires a checkpoint and positive finite LR")
             if str(self.args.lr_scheduler_type.value) != "cosine_with_min_lr":
                 raise ValueError("GROOT_RESUME_TAIL_INITIAL_LR requires cosine_with_min_lr")
-            self.add_callback(ResumeTailLearningRateCallback(lr, expected_step, int(os.environ.get('GROOT_RESUME_TAIL_ORIGIN_STEP', expected_step))))
+            self.add_callback(
+                ResumeTailLearningRateCallback(
+                    lr,
+                    expected_step,
+                    int(os.environ.get("GROOT_RESUME_TAIL_ORIGIN_STEP", expected_step)),
+                )
+            )
 
         return super().train(resume_from_checkpoint=latest_checkpoint, **kwargs)
 
@@ -605,27 +661,47 @@ class Gr00tTrainer(Trainer):
                 if wrapped is not None and wrapped is not candidate:
                     pending.append(wrapped)
         if os.environ.get("G1_SPATIAL_FEEDBACK_REQUESTS"):
-            rtc = bool(getattr(getattr(spatial_action_head, 'config', None), 'g1_spatial_rtc_enabled', False))
-            rtc_feedback = os.environ.get('G1_SPATIAL_RTC_PREDICTED_PREFIX', '0') == '1'
-            prefix_source = getattr(getattr(spatial_action_head, 'config', None), 'g1_spatial_rtc_training_prefix_source', 'demonstration')
-            if rtc != rtc_feedback or (rtc and prefix_source != 'mixed_predicted'):
+            rtc = bool(
+                getattr(
+                    getattr(spatial_action_head, "config", None), "g1_spatial_rtc_enabled", False
+                )
+            )
+            rtc_feedback = os.environ.get("G1_SPATIAL_RTC_PREDICTED_PREFIX", "0") == "1"
+            prefix_source = getattr(
+                getattr(spatial_action_head, "config", None),
+                "g1_spatial_rtc_training_prefix_source",
+                "demonstration",
+            )
+            if rtc != rtc_feedback or (rtc and prefix_source != "mixed_predicted"):
                 if rtc or rtc_feedback:
-                    raise ValueError('RTC demand injection must explicitly enable mixed_predicted prefix training')
+                    raise ValueError(
+                        "RTC demand injection must explicitly enable mixed_predicted prefix training"
+                    )
             feedback_step_path = os.environ.get("G1_SPATIAL_FEEDBACK_STEP_PATH")
             step = int(self.state.global_step)
-            if (feedback_step_path and self.args.process_index == 0
-                    and step % 25 == 0
-                    and step != getattr(self, "_feedback_last_published_step", -1)):
+            if (
+                feedback_step_path
+                and self.args.process_index == 0
+                and step % 25 == 0
+                and step != getattr(self, "_feedback_last_published_step", -1)
+            ):
                 from gr00t.data.query_adaptive import atomic_json
+
                 atomic_json(feedback_step_path, {"global_step": step})
                 self._feedback_last_published_step = step
             if not hasattr(self, "_late_feedback"):
                 from gr00t.data.demand_previous import LateFeedback
+
                 self._late_feedback = LateFeedback(self.train_dataset, rtc_prefix_only=rtc)
             self._late_feedback.apply(inputs["inputs"], self.state.global_step)
-        elif (spatial_action_head is not None and
-              getattr(spatial_action_head.config,'g1_spatial_rtc_training_prefix_source','demonstration') == 'mixed_predicted'):
-            raise ValueError('Mixed RTC training requires live demand requests and fresh producers')
+        elif (
+            spatial_action_head is not None
+            and getattr(
+                spatial_action_head.config, "g1_spatial_rtc_training_prefix_source", "demonstration"
+            )
+            == "mixed_predicted"
+        ):
+            raise ValueError("Mixed RTC training requires live demand requests and fresh producers")
 
         # Use parent implementation to preserve built-in functionality.
         loss, outputs = super().compute_loss(
@@ -703,10 +779,14 @@ class Gr00tTrainer(Trainer):
                     pred_sample,
                 )
 
-        if model.training and os.environ.get('GROOT_ALLOW_UNEVEN_DDP_BATCH') == '1':
+        if model.training and os.environ.get("GROOT_ALLOW_UNEVEN_DDP_BATCH") == "1":
             from gr00t.experiment.uneven_batch import ddp_mean_weight
-            weight = ddp_mean_weight(int(os.environ['GROOT_DDP_GLOBAL_PAIRS']),
-                                     self.args.world_size, self.args.process_index)
+
+            weight = ddp_mean_weight(
+                int(os.environ["GROOT_DDP_GLOBAL_PAIRS"]),
+                self.args.world_size,
+                self.args.process_index,
+            )
             loss = loss * weight
         return (loss, outputs) if return_outputs else loss
 

@@ -14,15 +14,14 @@ from pathlib import Path
 import random
 from typing import Any
 
-import numpy as np
-import torch
-import tyro
-
 from gr00t.data.dataset.lerobot_episode_loader import LeRobotEpisodeLoader
 from gr00t.data.dataset.sharded_single_step_dataset import extract_step_data
 from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.data.utils import parse_observation_gr00t
 from gr00t.policy.gr00t_policy import Gr00tPolicy
+import numpy as np
+import torch
+import tyro
 
 
 ACTION_GROUPS = {
@@ -112,7 +111,9 @@ def main(args: Args) -> None:
                 target = np.stack(
                     [
                         np.asarray(value, dtype=np.float32)
-                        for value in trajectory[f"action.{key}"].iloc[step_index : step_index + HORIZON]
+                        for value in trajectory[f"action.{key}"].iloc[
+                            step_index : step_index + HORIZON
+                        ]
                     ],
                     axis=0,
                 )

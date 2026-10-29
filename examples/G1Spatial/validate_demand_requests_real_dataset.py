@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+
 os.environ.setdefault("G1_SPATIAL_V2_OVERLAP_ENABLED", "1")
 os.environ.setdefault("G1_SPATIAL_PREVIOUS_CHUNK_CONDITIONING", "1")
 os.environ.setdefault("G1_SPATIAL_ABSOLUTE_PREVIOUS40", "1")
@@ -14,11 +15,11 @@ os.environ.setdefault("G1_SPATIAL_VISUAL_HISTORY_FRAMES", "3")
 os.environ.setdefault("G1_SPATIAL_IMPORTANCE_GRANULARITY", "query")
 os.environ.setdefault("G1_SPATIAL_PREDICTED_PREVIOUS_PROBABILITY", "0")
 
+from examples.G1Spatial.g1_spatial_receding_v2_config import g1_spatial_receding_v2_config
 from gr00t.data.dataset.sharded_single_step_dataset import ShardedSingleStepDataset
 from gr00t.data.demand_previous import publish_demand, requested_jobs
 from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.data.query_adaptive import atomic_json
-from examples.G1Spatial.g1_spatial_receding_v2_config import g1_spatial_receding_v2_config
 
 
 def main():
@@ -42,8 +43,13 @@ def main():
     )
     schedule = [(0, i) for i in range(min(3, len(dataset)))]
     mixture = SimpleNamespace(
-        seed=42, epoch=0, rank=0, worker_id=0, curr_shard_index=-1,
-        importance_uniform_fraction=0.30, datasets=[dataset],
+        seed=42,
+        epoch=0,
+        rank=0,
+        worker_id=0,
+        curr_shard_index=-1,
+        importance_uniform_fraction=0.30,
+        datasets=[dataset],
         worker_shard_sampling_schedule=schedule,
     )
     publish_demand(mixture)
@@ -54,8 +60,7 @@ def main():
         {"datasets": {dataset.query_fingerprint: {"entries": {}}}},
         checkpoint_step=0,
     )
-    allowed = {int(ep) for _, shard in schedule[:2]
-               for ep, _ in dataset.sharded_episodes[shard]}
+    allowed = {int(ep) for _, shard in schedule[:2] for ep, _ in dataset.sharded_episodes[shard]}
     assert requested and all(ep in allowed for _, ep in requested)
     assert len(requested) < len(dataset.episode_loader.episode_lengths)
     report = {
@@ -67,10 +72,14 @@ def main():
         "target_fraction": slot["target_fraction"],
         "prefetch_fraction": slot["prefetch_fraction"],
         "requested_episodes": len(requested),
-        "requested_causal_queries": sum(min(
-            int(dataset.episode_loader.episode_lengths[ep]),
-            next(item["through_query"] for item in slot["requests"] if item["episode"] == ep) + 1,
-        ) for _, ep in requested),
+        "requested_causal_queries": sum(
+            min(
+                int(dataset.episode_loader.episode_lengths[ep]),
+                next(item["through_query"] for item in slot["requests"] if item["episode"] == ep)
+                + 1,
+            )
+            for _, ep in requested
+        ),
         "full_dataset_causal_queries": sum(map(int, dataset.episode_loader.episode_lengths)),
     }
     assert report["requested_causal_queries"] < report["full_dataset_causal_queries"]
