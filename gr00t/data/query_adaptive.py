@@ -87,6 +87,8 @@ class PredictedPreviousCache:
             raise ValueError('Feedback cache schema/dataset mismatch')
         if not manifest.get('complete') or not manifest.get('checkpoint'):
             raise ValueError('Feedback cache generation is incomplete')
+        from gr00t.data.self_forcing_anchor import check_manifest
+        check_manifest(manifest)
         old_generations = dict(self.episode_generations)
         self.available_episodes = set(manifest["datasets"][self.fingerprint]["episodes"])
         entries = manifest['datasets'][self.fingerprint].get('entries', {})
@@ -134,6 +136,8 @@ class PredictedPreviousCache:
                 raise ValueError(f'Invalid predicted previous mask: {path}')
             if np.any(data['mask']*(1-data['available'])):
                 raise ValueError(f'Unavailable predicted previous has valid rows: {path}')
+            from gr00t.data.self_forcing_anchor import validate_episode
+            validate_episode(data,length)
             self.episodes[episode] = data
         return self.episodes[episode]
 

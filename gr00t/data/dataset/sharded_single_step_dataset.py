@@ -85,6 +85,12 @@ def extract_step_data(
         state_data[pose_key],state_data[rot_key]=reexpress_pelvis_history_in_query_anchor(
             state_data[pose_key],state_data[rot_key],roots,yaws,
             as_float32_array(episode_data[root_key].iloc[step_index]),float(episode_data[yaw_key].iloc[step_index]))
+    if 'measured_key_pos' in state_data:
+        from gr00t.data.state_action.g1_measured_sixpoint import reanchor_sixpoint
+        state_data['measured_key_pos'], state_data['measured_key_rot'] = reanchor_sixpoint(
+            state_data['measured_key_pos'], state_data['measured_key_rot'], roots, yaws,
+            as_float32_array(episode_data[root_key].iloc[step_index]),
+            float(episode_data[yaw_key].iloc[step_index]))
     action_data = step_data.get("action", {})
     language_data = step_data.get("language", {})
     assert len(language_data) == 1, f"Expected 1 language, got {len(language_data)}"
@@ -189,6 +195,8 @@ class ShardedSingleStepDataset(ShardedDataset):
             raise ValueError("Invalid predicted previous probability")
         cache_root = os.environ.get("G1_SPATIAL_PREDICTED_PREVIOUS_CACHE", "")
         self.predicted_previous_cache = None
+        if os.environ.get('G1_SPATIAL_SELF_FORCING_ANCHOR')=='1' and self.predicted_previous_probability:
+            raise ValueError('Self-forcing requires fresh late binding, not shard-preloaded feedback')
         if self.predicted_previous_probability:
             if not cache_root: raise ValueError("Predicted previous requires a committed cache")
             self.predicted_previous_cache = PredictedPreviousCache(cache_root, dataset_fingerprint(dataset_path))

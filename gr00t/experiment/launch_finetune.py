@@ -237,6 +237,9 @@ if __name__ == "__main__":
         config.model.g1_spatial_residual_previous40 = use_g1_spatial_residual_previous40
         config.model.g1_spatial_absolute_previous40 = use_g1_spatial_absolute_previous40
         config.model.g1_spatial_rtc_enabled = use_g1_spatial_rtc
+        config.model.g1_spatial_rtc_soft_overlap = env_bool("G1_SPATIAL_RTC_SOFT_OVERLAP", False)
+        if config.model.g1_spatial_rtc_soft_overlap and not use_g1_spatial_rtc:
+            raise ValueError("Soft overlap requires RTC20")
         config.model.g1_spatial_rtc_prefix_steps = 20
         rtc_predicted_prefix = env_bool('G1_SPATIAL_RTC_PREDICTED_PREFIX', False)
         if rtc_predicted_prefix and (not use_g1_spatial_rtc or
@@ -314,6 +317,16 @@ if __name__ == "__main__":
         )
         if config.model.g1_spatial_previous_noise_temporal_kernel <= 0:
             raise ValueError("G1_SPATIAL_PREVIOUS_NOISE_TEMPORAL_KERNEL must be positive")
+        config.model.g1_spatial_previous_noise_relative_std = env_float(
+            "G1_SPATIAL_PREVIOUS_NOISE_RELATIVE_STD", 0.0
+        )
+        if not 0 <= config.model.g1_spatial_previous_noise_relative_std < float("inf"):
+            raise ValueError("Previous relative noise std must be finite and nonnegative")
+        config.model.g1_spatial_previous_noise_min_action_scale = env_float(
+            "G1_SPATIAL_PREVIOUS_NOISE_MIN_ACTION_SCALE", 1e-5
+        )
+        if not 0 <= config.model.g1_spatial_previous_noise_min_action_scale < float("inf"):
+            raise ValueError("G1_SPATIAL_PREVIOUS_NOISE_MIN_ACTION_SCALE must be finite and non-negative")
         for field_name, env_name, default in (
             (
                 "g1_spatial_previous_position_noise_std_m",
@@ -496,6 +509,16 @@ if __name__ == "__main__":
         )
         config.model.g1_spatial_state_gravity_hands_only = env_bool("G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY")
         config.model.g1_spatial_state_pelvis_anchor_pose = env_bool("G1_SPATIAL_STATE_PELVIS_ANCHOR_POSE")
+        config.model.g1_spatial_state_measured_sixpoint_pose = env_bool("G1_SPATIAL_STATE_MEASURED_SIXPOINT_POSE")
+        config.model.g1_spatial_rtc_action_prior = env_bool("G1_SPATIAL_RTC_ACTION_PRIOR")
+        config.model.g1_spatial_self_forcing_anchor = env_bool("G1_SPATIAL_SELF_FORCING_ANCHOR")
+        config.model.g1_spatial_unified_temporal_consistency = env_bool("G1_SPATIAL_UNIFIED_TEMPORAL_CONSISTENCY")
+        config.model.g1_spatial_unified_temporal_loss_weight = env_float("G1_SPATIAL_UNIFIED_TEMPORAL_LOSS_WEIGHT", .01)
+        config.model.g1_spatial_unified_temporal_max_total_fraction = .20
+        if config.model.g1_spatial_state_measured_sixpoint_pose and not config.model.g1_spatial_state_pelvis_anchor_pose:
+            raise ValueError("Measured six-point state requires current ground-anchor state27")
+        if config.model.g1_spatial_unified_temporal_consistency and not config.model.g1_spatial_rtc_action_prior:
+            raise ValueError("Unified temporal profile requires the matching action-prior bridge")
         from gr00t.data.state_action.g1_state_noise import validate_state_noise
         config.model.g1_spatial_state_noise = validate_state_noise(
             __import__('json').loads(os.environ.get('G1_SPATIAL_STATE_NOISE_JSON', '{}')))
@@ -713,7 +736,7 @@ if __name__ == "__main__":
                     g1_spatial_expected_action_horizon,
                 ),
                 "state_history_length": (config.model.state_history_length, expected_history),
-                "g1_spatial_condition_dim": (config.model.g1_spatial_condition_dim, 27 if config.model.g1_spatial_state_pelvis_anchor_pose else 23 if env_bool("G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY") else 76 if env_bool("G1_SPATIAL_STATE_POSITION_ROTATION_ONLY") else 79),
+                "g1_spatial_condition_dim": (config.model.g1_spatial_condition_dim, 69 if config.model.g1_spatial_state_measured_sixpoint_pose else 27 if config.model.g1_spatial_state_pelvis_anchor_pose else 23 if env_bool("G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY") else 76 if env_bool("G1_SPATIAL_STATE_POSITION_ROTATION_ONLY") else 79),
                 "g1_spatial_reference_step_s": (
                     config.model.g1_spatial_reference_step_s,
                     0.02,

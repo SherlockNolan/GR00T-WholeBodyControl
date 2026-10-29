@@ -1,3 +1,14 @@
+# Current Spatial action-head contract — 2026-10-29
+
+Latest entrypoint: [current self-reference adapter](workspace_ops/current_selfref10/README.md).
+This selects current state69, hard RTC20, editable20 condition tokens, the cosine
+SO(3) source prior, clean-GT unified temporal objective (≤20% final total loss),
+and10% joint model-history/model-reference-anchor self-forcing. Preserve each
+backbone's native decoder and vision internals. Historical launchers below remain
+available for their original checkpoints; they do not select this new recipe.
+
+---
+
 # Latest unified Spatial RTC autoregressive training — 2026-10-26
 
 The current recipe is **RTC20 with 12% demand-generated predicted prefixes**.

@@ -72,9 +72,14 @@ def _assert_num_gpus_matches_world_size(num_gpus: int) -> None:
 def warn_configs(config: Config):
     # updates to batch size
     _assert_num_gpus_matches_world_size(config.training.num_gpus)
-    assert config.training.global_batch_size % config.training.num_gpus == 0, (
-        "global_batch_size must be divisible by num_gpus"
-    )
+    if os.environ.get("GROOT_ALLOW_UNEVEN_DDP_BATCH") == "1":
+        if (config.training.num_gpus > 1 and not config.training.use_ddp) or config.training.gradient_accumulation_steps != 1:
+            raise ValueError("Exact uneven global batches require DDP with accumulation1")
+        os.environ['GROOT_DDP_GLOBAL_PAIRS'] = str(config.training.global_batch_size)
+    else:
+        assert config.training.global_batch_size % config.training.num_gpus == 0, (
+            "global_batch_size must be divisible by num_gpus"
+        )
 
     if config.training.gradient_accumulation_steps > 1:
         logging.info(
@@ -263,7 +268,12 @@ def run(config: Config):
 
     # for now we will let per_gpu_batch_size override global_batch_size, in future we will deprecate per_gpu_batch_size
     if config.training.per_gpu_batch_size is None:
-        per_device_train_batch_size = config.training.global_batch_size // config.training.num_gpus
+        if os.environ.get("GROOT_ALLOW_UNEVEN_DDP_BATCH") == "1":
+            from gr00t.experiment.uneven_batch import rank_batch_size
+            per_device_train_batch_size = rank_batch_size(
+                config.training.global_batch_size, config.training.num_gpus, int(os.environ.get('RANK', '0')))
+        else:
+            per_device_train_batch_size = config.training.global_batch_size // config.training.num_gpus
     else:
         per_device_train_batch_size = config.training.per_gpu_batch_size
 

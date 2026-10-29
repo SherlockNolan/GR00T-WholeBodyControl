@@ -1,0 +1,117 @@
+{
+  "version": "current-selfref10-state69-20261029",
+  "reference_run": "g1-spatial-left800-selfref10-r54k-5gpu132-to75k-20261029",
+  "input": {
+    "state_dim": 69,
+    "state_history": 1,
+    "layout": {
+      "wrist": [
+        0,
+        6
+      ],
+      "finger": [
+        6,
+        20
+      ],
+      "pelvis_xyz": [
+        20,
+        23
+      ],
+      "pelvis_xyzw": [
+        23,
+        27
+      ],
+      "measured_sixpoint_xyz": [
+        27,
+        45
+      ],
+      "measured_sixpoint_xyzw": [
+        45,
+        69
+      ]
+    },
+    "camera_size": [
+      320,
+      320
+    ],
+    "views": [
+      "ego_left",
+      "ego_right"
+    ],
+    "frames_per_view": 3,
+    "crop": "stereo_outer_square_v1",
+    "pi05_encoder_native_size": [
+      224,
+      224
+    ]
+  },
+  "action": {
+    "horizon": 60,
+    "dim": 62,
+    "reference_dt_s": 0.02,
+    "query_ticks": 20,
+    "output": "absolute",
+    "quaternion_order": "xyzw",
+    "z": "world_absolute",
+    "anchor": "committed_model_reference_at_query_time"
+  },
+  "rtc": {
+    "hard_prefix": 20,
+    "soft_context": 20,
+    "soft_rows": [
+      20,
+      40
+    ],
+    "action_source_prior": true,
+    "editable_source_prior_max": 0.5,
+    "predicted_pair_fraction": 0.1,
+    "model_anchor_joint_injection": true,
+    "manual_previous_noise_probability": 0.0,
+    "previous_dropout": 0.0,
+    "target": "clean_demonstration"
+  },
+  "loss": {
+    "primary_position": 8.5,
+    "pair_within_position": 0.25,
+    "rotation_flow": 1.0,
+    "rotation_geodesic": 0.1,
+    "rotation_relative_effective": 0.005,
+    "wrist": 4.0,
+    "finger": 1.0,
+    "unified_temporal_weight": 0.00504118762977,
+    "temporal_max_final_total_fraction": 0.2,
+    "legacy_pair_temporal_objective": false,
+    "legacy_acceleration_penalty": false
+  },
+  "state_noise": {
+    "probability": 0.8,
+    "position_std_m": 0.01,
+    "rotation_std_rad": 0.02,
+    "wrist_std_rad": 0.01,
+    "finger_std_rad": 0.02,
+    "clip_std": 3.0,
+    "relative_std": 0.1
+  },
+  "state_token_dropout": 0.2,
+  "cache": {
+    "lookahead_steps": 500,
+    "prefetch_margin": 0.08,
+    "max_age_optimizer_steps": 6500,
+    "early_refresh_steps": 1000,
+    "demand_only": true,
+    "requires_current_run": true,
+    "requires_native_backbone": true,
+    "teacher_anchor_reset": false
+  },
+  "fresh_training": {
+    "steps": 50000,
+    "initial_lr": 2e-05,
+    "min_lr": 0.0,
+    "warmup_steps": 1000,
+    "effective_query_pairs": 132,
+    "effective_observation_rows": 264,
+    "sampling": "uniform_valid_adjacent_queries",
+    "action_head_only": true
+  },
+  "continuation_note": "The live GR00T 54k\u219275k optimizer/scheduler continuation is not a fresh native-backbone default."
+}

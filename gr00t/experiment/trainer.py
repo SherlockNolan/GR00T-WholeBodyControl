@@ -703,6 +703,11 @@ class Gr00tTrainer(Trainer):
                     pred_sample,
                 )
 
+        if model.training and os.environ.get('GROOT_ALLOW_UNEVEN_DDP_BATCH') == '1':
+            from gr00t.experiment.uneven_batch import ddp_mean_weight
+            weight = ddp_mean_weight(int(os.environ['GROOT_DDP_GLOBAL_PAIRS']),
+                                     self.args.world_size, self.args.process_index)
+            loss = loss * weight
         return (loss, outputs) if return_outputs else loss
 
     def training_step(self, model, inputs, num_items_in_batch=None):

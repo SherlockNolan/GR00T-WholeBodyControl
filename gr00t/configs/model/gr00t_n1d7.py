@@ -148,6 +148,13 @@ class Gr00tN1d7Config(PretrainedConfig):
     # Reuses aligned previous40 as transport, NOT as extra condition tokens.
     # Training-time RTC freezes only its first20 rows in the action stream.
     g1_spatial_rtc_enabled: bool = False
+    g1_spatial_rtc_soft_overlap: bool = False
+    g1_spatial_rtc_action_prior: bool = False
+    g1_spatial_self_forcing_anchor: bool = False
+    g1_spatial_state_measured_sixpoint_pose: bool = False
+    g1_spatial_unified_temporal_consistency: bool = False
+    g1_spatial_unified_temporal_loss_weight: float = 0.01
+    g1_spatial_unified_temporal_max_total_fraction: float = 0.20
     g1_spatial_rtc_prefix_steps: int = 20
     g1_spatial_rtc_training_prefix_source: str = "demonstration"
     g1_spatial_rtc_predicted_prefix_fraction: float = 0.0
@@ -158,6 +165,8 @@ class Gr00tN1d7Config(PretrainedConfig):
     g1_spatial_previous_chunk_noise_probability: float = 0.0
     g1_spatial_previous_chunk_clean_prob: float = 1.0
     g1_spatial_previous_noise_temporal_kernel: int = 7
+    g1_spatial_previous_noise_min_action_scale: float = 1e-5
+    g1_spatial_previous_noise_relative_std: float = 0.0
     # Physical noise magnitudes are checkpoint values, never paths to a local
     # calibration file.  A dedicated open-loop evaluator emits suitable
     # numeric values for a new run.

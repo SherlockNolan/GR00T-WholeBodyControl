@@ -115,6 +115,10 @@ def build(args, checkpoint):
 
 
 def rolling(args):
+    from gr00t.data.self_forcing_anchor import enabled, check_manifest, CONTRACT
+    forcing = enabled()
+    if forcing and not args.requests_path:
+        raise ValueError('Self-forcing requires a new demand-cache namespace')
     import gc
     from gr00t.data.rolling_previous import upgrade_manifest, commit_episode, run_episode_batch, latest_ready_checkpoint
     checkpoint=latest_ready_checkpoint(args.watch_checkpoints,args.model_path)
@@ -141,6 +145,9 @@ def rolling(args):
                 # freshness as step zero so the new policy can refresh it.
                 checkpoint_step=0
             signature={'path':str(checkpoint.resolve()),'step':checkpoint_step,'config':hashlib.sha256((checkpoint/'config.json').read_bytes()).hexdigest(),'weights':[(f,(checkpoint/f).stat().st_size,(checkpoint/f).stat().st_mtime_ns) for f in files],'seed':args.seed,'denoising_steps':args.denoising_steps,'generator_sha256':hashlib.sha256(Path(__file__).read_bytes()+Path(__file__).parents[2].joinpath('gr00t/data/rolling_previous.py').read_bytes()).hexdigest(),'batch_size':args.batch_size}
+            if forcing:
+                signature['self_forcing_anchor'] = CONTRACT
+                signature['self_forcing_code_sha256'] = hashlib.sha256(Path(__file__).parents[2].joinpath('gr00t/data/self_forcing_anchor.py').read_bytes()).hexdigest()
             generation=hashlib.sha256(json.dumps(signature,sort_keys=True).encode()).hexdigest()[:24]
             policy=Gr00tPolicy(embodiment_tag=EmbodimentTag.NEW_EMBODIMENT,model_path=str(checkpoint),device=args.device)
             if not policy.model.action_head.config.g1_spatial_absolute_previous40:raise ValueError('Rolling cache requires absolute previous40 checkpoint')
@@ -174,20 +181,22 @@ def rolling(args):
             manifest_path=args.output/'manifest.json'
             if manifest_path.exists():
                 manifest=upgrade_manifest(json.loads(manifest_path.read_text()))
+                check_manifest(manifest)
                 if set(manifest['datasets'])!=set(jobs):raise ValueError('Rolling dataset identity changed')
                 if manifest.get('denoising_steps')!=args.denoising_steps:raise ValueError('Cache denoising settings changed')
                 if rtc:
-                    from gr00t.data.demand_previous import RTC_PREFIX_CACHE_CONTRACT
-                    if manifest.get('rtc_prefix_conditioning') != RTC_PREFIX_CACHE_CONTRACT:
+                    from gr00t.data.demand_previous import rtc_cache_contract
+                    if manifest.get('rtc_prefix_conditioning') != rtc_cache_contract():
                         raise ValueError('Historical previous cache cannot bootstrap RTC prefix injection; use a fresh root')
                     if manifest.get('feedback_requests_path') != str(args.requests_path.resolve()):
                         raise ValueError('RTC cache belongs to another training request namespace')
             else:
                 manifest={'schema':'g1_predicted_previous_v2','generation':generation,'checkpoint':signature,'complete':True,'denoising_steps':args.denoising_steps,'datasets':{fp:{'episodes':[],'entries':{},'total_episodes':total} for fp,(loader,total) in jobs.items()}}
                 if rtc:
-                    from gr00t.data.demand_previous import RTC_PREFIX_CACHE_CONTRACT
-                    manifest['rtc_prefix_conditioning'] = dict(RTC_PREFIX_CACHE_CONTRACT)
+                    from gr00t.data.demand_previous import rtc_cache_contract
+                    manifest['rtc_prefix_conditioning'] = rtc_cache_contract()
                     manifest['feedback_requests_path'] = str(args.requests_path.resolve())
+                if forcing: manifest['self_forcing_anchor'] = dict(CONTRACT)
                 atomic_json(manifest_path,manifest)
             if args.requests_path:
                 manifest['feedback_policy'] = dict(mode='upcoming_shards', latest_checkpoint_step=signature['step'])
@@ -207,6 +216,10 @@ def rolling(args):
             request_details = requested_jobs(args.requests_path, jobs, manifest, signature['step'], details=True,
                                              ignore_other_datasets=args.ignore_other_datasets)
             pending = list(request_details)
+            # One divergent lane must not kill or starve other independent chains.
+            # Retry that episode only after a new checkpoint is admitted.
+            from gr00t.data.rolling_previous import unrejected_jobs
+            pending=unrejected_jobs(pending,manifest,signature['step'])
         if args.autotune_batch and not tuning_done:
             # Repeat the same representative episode prefix for each size;
             # this makes the two measurements comparable and independent of coverage.
@@ -244,11 +257,17 @@ def rolling(args):
             torch.cuda.reset_peak_memory_stats()
             batch=[(fp,ep,jobs[fp][0][ep]) for fp,ep in selected]
             load_seconds=time.monotonic()-batch_started
-            def commit(fp,ep,previous,mask,available):
+            def commit(fp,ep,previous,mask,available,query_anchors=None,through_query=None):
                 nonlocal commits
-                commit_episode(args.output,manifest,signature,generation,fp,ep,previous,mask,available,through_query=query_limits[(fp,ep)] if query_limits else None);commits+=1
-                print(json.dumps({'event':'episode_committed','generation':generation,'checkpoint_step':signature['step'],'dataset':fp,'episode':ep,'queries':min(len(previous),query_limits[(fp,ep)]+1) if query_limits else len(previous),'stored_queries':len(previous),'coverage_episodes':sum(len(d['episodes']) for d in manifest['datasets'].values())}),flush=True)
-            metrics=run_episode_batch(policy,configs,batch,args.seed,extract_step_data,_to_observation,_align_previous_prediction,EmbodimentTag.NEW_EMBODIMENT,commit,query_limits=query_limits)
+                commit_episode(args.output,manifest,signature,generation,fp,ep,previous,mask,available,through_query=through_query if through_query is not None else (query_limits[(fp,ep)] if query_limits else None),query_anchors=query_anchors);commits+=1
+                print(json.dumps({'event':'episode_committed','generation':generation,'checkpoint_step':signature['step'],'dataset':fp,'episode':ep,'queries':min(len(previous),through_query+1) if through_query is not None else (min(len(previous),query_limits[(fp,ep)]+1) if query_limits else len(previous)),'partial_prefix':through_query is not None,'stored_queries':len(previous),'coverage_episodes':sum(len(d['episodes']) for d in manifest['datasets'].values())}),flush=True)
+            def on_invalid(record):
+                record=dict(record,checkpoint_step=signature['step'],at=time.time())
+                key=f"{signature['step']}:{record['dataset']}:{record['episode']}"
+                manifest.setdefault('rejected_self_forcing',{})[key]=record
+                atomic_json(args.output/'manifest.json',manifest)
+                print(json.dumps(dict(event='lane_rejected',**record)),flush=True)
+            metrics=run_episode_batch(policy,configs,batch,args.seed,extract_step_data,_to_observation,_align_previous_prediction,EmbodimentTag.NEW_EMBODIMENT,commit,query_limits=query_limits,on_invalid=on_invalid if forcing else None)
             total_seconds=time.monotonic()-batch_started
             metrics.update(load_seconds=load_seconds,total_seconds=total_seconds,end_to_end_queries_per_second=metrics['queries']/total_seconds,gpu_peak_allocated_mib=torch.cuda.max_memory_allocated()/1048576,gpu_peak_reserved_mib=torch.cuda.max_memory_reserved()/1048576)
             print(json.dumps({'event':'batch_complete','batch_size':len(batch),'checkpoint_step':signature['step'],**metrics,'queries_per_second':metrics['queries']/metrics['seconds']}),flush=True)
@@ -282,7 +301,17 @@ def rolling(args):
             if args.ramp_batch and not args.autotune_batch and current_batch<args.batch_size:
                 # A single context; measure healthy host samples before enlarging tensors.
                 wait_for_safe_batch_admission()
-                current_batch=min(args.batch_size,current_batch*2)
+                next_batch = min(args.batch_size, current_batch*2)
+                free, total = torch.cuda.mem_get_info()
+                reserved = torch.cuda.memory_reserved()
+                predicted = reserved * (next_batch/current_batch) * 1.15
+                # Leave8GiB beyond current co-tenant allocations, cap this
+                # producer at110GiB. Stay at the last healthy measured batch.
+                if predicted > min(110*1024**3, free+reserved-8*1024**3):
+                    args.batch_size = current_batch
+                    print(json.dumps({'event':'batch_ramp_memory_cap','batch_size':current_batch}),flush=True)
+                else:
+                    current_batch = next_batch
                 print(json.dumps({'event':'batch_admitted','batch_size':current_batch}),flush=True)
                 # Recalculate the remaining selection after changing batch size.
                 break
@@ -296,6 +325,9 @@ def main():
     if args.denoising_steps<1 or args.poll_seconds<1 or (args.episodes_per_dataset is not None and args.episodes_per_dataset<1):raise ValueError('Invalid cache generation limits')
     torch.set_num_threads(2)
     if args.batch_size<1 or not 1<=args.initial_batch_size<=args.batch_size or args.refresh_episodes<args.batch_size:raise ValueError('Invalid rolling batch limits')
+    from gr00t.data.self_forcing_anchor import enabled
+    if enabled() and (not args.rolling or not args.requests_path):
+        raise ValueError('Self-forcing requires rolling demand generation')
     if args.rolling:
         rolling(args);return
     build(args,args.model_path);seen={str(args.model_path.resolve())}

@@ -196,6 +196,8 @@ def add_calibrated_receding_v2_previous_noise(
     hand_joint_std_rad: float,
     hand_joint_clip_rad: float,
     temporal_kernel: int = 7,
+    minimum_action_scale: float = 1e-5,
+    relative_std: float = 0.0,
     groups: OrderedDict[str, int] = V2_ACTION_GROUPS,
 ) -> torch.Tensor:
     """Perturb a clean absolute previous plan using physical open-loop scales.
@@ -204,7 +206,10 @@ def add_calibrated_receding_v2_previous_noise(
     normalization scale before it is added.  Rotation noise is a smooth
     body-frame tangent composed on the right, never quaternion-component
     Gaussian noise.  Only samples selected by ``noisy_sample_mask`` and valid
-    overlap rows are changed.
+    overlap rows are changed. Near-constant Euclidean channels are not perturbed:
+    a physical0.045rad noise divided by an exporter std floor1e-6 would otherwise
+    inject45000 normalized units. Random draws retain the original shapes so
+    ordinary channels and SO(3) corruption keep exactly the same RNG stream.
     """
 
     if previous_overlap.ndim != 3 or previous_overlap.shape[-1] != V2_ACTION_DIM:
@@ -229,6 +234,10 @@ def add_calibrated_receding_v2_previous_noise(
     )
     if any(float(value) < 0.0 for value in parameters):
         raise ValueError("Previous-plan noise scales and clips must be non-negative")
+    if not 0.0 <= float(minimum_action_scale) < float("inf"):
+        raise ValueError("Previous noise minimum action scale must be finite and non-negative")
+    if not 0.0 <= float(relative_std) < float("inf"):
+        raise ValueError("Previous relative noise standard deviation must be finite and non-negative")
 
     slices = _group_slices(groups)
     result = previous_overlap.clone()
@@ -256,16 +265,30 @@ def add_calibrated_receding_v2_previous_noise(
                 noise = noise * (float(clip) / magnitude.clamp_min(1e-8)).clamp(max=1.0)
         return noise
 
+    def normalize_euclidean_noise(noise, group_slice, physical_component_std):
+        raw_scale = action_scale[:, None, group_slice].to(device=result.device, dtype=result.dtype)
+        if float(relative_std) > 0:
+            # sigma_noise_i = min(physical_sigma, relative_std * data_sigma_i).
+            # Work directly in normalized units: do not form a huge noise/sigma
+            # intermediate on constant channels. Zero-scale channels get no noise.
+            scale = raw_scale.float().abs()
+            safe_scale = scale.clamp_min(torch.finfo(torch.float32).tiny)
+            normalized_std = (float(physical_component_std) / safe_scale).clamp_max(float(relative_std))
+            normalized = noise.float() / float(physical_component_std) * normalized_std
+            return torch.where(scale > 0, normalized, torch.zeros_like(normalized)).to(result.dtype)
+        active = raw_scale.abs() >= float(minimum_action_scale)
+        # Mask BEFORE dividing: FP16 could overflow toInf on inactive channels,
+        # and multiplyingInf by0 afterwards would produceNaN.
+        safe_scale = torch.where(active, raw_scale.clamp_min(1e-8), torch.ones_like(raw_scale))
+        return torch.where(active, noise / safe_scale, torch.zeros_like(noise))
+
     position_slice = slices["future_heading_xy_world_z_key_pos"]
     if float(position_std_m) > 0.0:
         noise_m = clipped_vector_noise(
             (batch, horizon, 6, 3), position_std_m, position_clip_m, 3
         ).reshape(batch, horizon, 18)
-        scale = action_scale[:, None, position_slice].to(
-            device=result.device, dtype=result.dtype
-        ).clamp_min(1e-8)
-        result[..., position_slice] = result[..., position_slice] + (
-            noise_m / scale
+        result[..., position_slice] = result[..., position_slice] + normalize_euclidean_noise(
+            noise_m, position_slice, float(position_std_m) / (3.0 ** 0.5)
         ) * apply_mask.unsqueeze(-1)
 
     rotation_slice = slices["future_heading_key_rot"]
@@ -292,11 +315,8 @@ def add_calibrated_receding_v2_previous_noise(
         noise_rad = clipped_vector_noise(
             (batch, horizon, width), std, clip, None
         )
-        scale = action_scale[:, None, group_slice].to(
-            device=result.device, dtype=result.dtype
-        ).clamp_min(1e-8)
-        result[..., group_slice] = result[..., group_slice] + (
-            noise_rad / scale
+        result[..., group_slice] = result[..., group_slice] + normalize_euclidean_noise(
+            noise_rad, group_slice, float(std)
         ) * apply_mask.unsqueeze(-1)
     return result
 
@@ -403,6 +423,20 @@ def _reset_tree(module: nn.Module) -> None:
                 reset()
 
 
+class Prefix27LayerNorm(nn.LayerNorm):
+    """Preserve pretrained state27 normalization while appending measured pose.
+
+    Pose extensions already use per-channel dataset normalization (rotations use
+    identity). Joint LayerNorm over69 would perturb the original27 even when new
+    input weights are zero and would not be a faithful50k continuation.
+    """
+    def __init__(self):
+        super().__init__(27)
+
+    def forward(self, x):
+        return torch.cat((super().forward(x[..., :27]), x[..., 27:]), dim=-1)
+
+
 class G1SpatialRecedingV2Conditioner(nn.Module):
     """Project the explicitly configured1or5 state frames into matching tokens."""
 
@@ -416,7 +450,7 @@ class G1SpatialRecedingV2Conditioner(nn.Module):
         zero_init: bool = False,
     ) -> None:
         super().__init__()
-        if int(condition_dim) not in (23, 27, 30, 76, 79):
+        if int(condition_dim) not in (23, 27, 30, 69, 76, 79):
             raise ValueError(f"Spatial v2 condition_dim={condition_dim}; expected explicit23,27,30,76or79")
         if int(max_history_length) not in (1, 3, 5):
             raise ValueError(
@@ -426,7 +460,7 @@ class G1SpatialRecedingV2Conditioner(nn.Module):
         self.max_history_length = int(max_history_length)
         self.zero_init = bool(zero_init)
         self.frame_projector = nn.Sequential(
-            nn.LayerNorm(self.condition_dim),
+            Prefix27LayerNorm() if self.condition_dim == 69 else nn.LayerNorm(self.condition_dim),
             nn.Linear(self.condition_dim, hidden_dim),
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim),

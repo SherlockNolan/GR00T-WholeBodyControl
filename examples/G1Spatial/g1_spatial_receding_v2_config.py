@@ -193,6 +193,14 @@ if G1_STATE_PELVIS_ANCHOR_POSE:
     state_config.mean_std_embedding_keys = ['wrist_pos','hand_joint_pos','pelvis_heading_xy_world_z_pos']
     state_config.identity_embedding_keys = ['pelvis_heading_rot']
 
+if os.environ.get("G1_SPATIAL_STATE_MEASURED_SIXPOINT_POSE", "0") == "1":
+    if not G1_STATE_PELVIS_ANCHOR_POSE:
+        raise ValueError("Measured six-point state requires the current state27 base")
+    state_config = g1_spatial_receding_v2_config['state']
+    state_config.modality_keys += ['measured_key_pos', 'measured_key_rot']
+    state_config.mean_std_embedding_keys += ['measured_key_pos']
+    state_config.identity_embedding_keys += ['measured_key_rot']
+
 register_modality_config(
     g1_spatial_receding_v2_config,
     embodiment_tag=EmbodimentTag.NEW_EMBODIMENT,

@@ -21,10 +21,13 @@ def validate_cache_state_contract(model_config: Any, modality_configs: dict[str,
     if not (pose or bool(getattr(model_config, 'g1_spatial_state_gravity_hands_only', False))):
         return  # Unchanged legacy profiles.
     manifest = json.loads((Path(dataset)/'meta/g1_spatial_receding_v2_manifest.json').read_text())
-    width, profile = (27, 'hands_pelvis_ground27_v1') if pose else (23, 'gravity_hands_joint23_v1')
+    measured = bool(getattr(model_config, 'g1_spatial_state_measured_sixpoint_pose', False))
+    width, profile = (69, 'hands_pelvis_measured_sixpoint_ground69_v1') if measured else (27, 'hands_pelvis_ground27_v1') if pose else (23, 'gravity_hands_joint23_v1')
     keys = ['wrist_pos', 'hand_joint_pos'] if pose else ['proprio', 'wrist_pos', 'hand_joint_pos']
     if pose:
         keys += ['pelvis_heading_xy_world_z_pos', 'pelvis_heading_rot']
+    if measured:
+        keys += ['measured_key_pos', 'measured_key_rot']
     if (getattr(model_config, 'g1_spatial_condition_dim', None) != width
             or manifest.get('effective_state_dim') != width or manifest.get('state_profile') != profile
             or list(modality_configs['state'].modality_keys) != keys):

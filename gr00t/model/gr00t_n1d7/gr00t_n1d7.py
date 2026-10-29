@@ -27,8 +27,10 @@ from transformers.feature_extraction_utils import BatchFeature
 import tree
 
 from gr00t.configs.model.gr00t_n1d7 import Gr00tN1d7Config
+from gr00t.model.modules.g1_spatial_temporal import blend_prior, unified_temporal_loss, budget_temporal_loss
 from gr00t.model.modules.g1_spatial_rtc import (
     prepare_rtc_prefix, clamp_rtc_prefix, rtc_token_timesteps, rtc_suffix_loss_mask,
+    rtc_plan_continuity_terms,
 )
 from gr00t.model.modules.g1_query_loss_priority import query_loss_priority
 from gr00t.model.modules.dit import AlternateVLDiT, DiT, SelfAttentionTransformer
@@ -506,7 +508,7 @@ class Gr00tN1d7ActionHead(nn.Module):
             # is recovered from metadata, labels, FK, or hidden side inputs.
             if getattr(self.config, "g1_spatial_rotation_flow_reference", None) != "identity":
                 raise ValueError("State23 requires the same identity SO(3) source at train/inference")
-            expected_width = 27 if bool(getattr(self.config, 'g1_spatial_state_pelvis_anchor_pose', False)) else 23
+            expected_width = 69 if bool(getattr(self.config, 'g1_spatial_state_measured_sixpoint_pose', False)) else 27 if bool(getattr(self.config, 'g1_spatial_state_pelvis_anchor_pose', False)) else 23
             expected_history = 1
             if self.config.g1_spatial_condition_dim != expected_width or state_history.shape[1] != expected_history:
                 raise ValueError(f"Gravity/hands profile requires {expected_history} frames with {expected_width} effective channels")
@@ -530,10 +532,9 @@ class Gr00tN1d7ActionHead(nn.Module):
     ) -> dict[str, torch.Tensor] | None:
         """Validate, augment and (for residual v2) extend the previous plan.
 
-        Residual-v2 samples choose exactly one training mode: dropped, noisy,
-        or clean.  The effective mask is shared by the condition tokens and
-        the residual base, so dropout cannot leave behind a hidden plan that
-        the decoder never observed.
+        Residual-v2 shares dropout with its residual base. RTC soft-overlap
+        instead drops only editable condition tokens: committed prefix rows
+        and the detached continuity target keep their original validity.
         """
 
         if self.g1_spatial_previous_chunk_segment_embedding is None:
@@ -602,7 +603,10 @@ class Gr00tN1d7ActionHead(nn.Module):
             previous.shape[0], device=previous.device, dtype=torch.bool
         )
         dropped_samples = torch.zeros_like(noisy_samples)
-        if overlap40_condition and self.training and not bool(getattr(self.config, "g1_spatial_rtc_enabled", False)):
+        if overlap40_condition and self.training and (
+            not bool(getattr(self.config, "g1_spatial_rtc_enabled", False))
+            or bool(getattr(self.config, "g1_spatial_rtc_soft_overlap", False))
+        ):
             dropout_probability = float(
                 getattr(self.config, "g1_spatial_previous_chunk_dropout_prob", 0.10)
             )
@@ -637,8 +641,12 @@ class Gr00tN1d7ActionHead(nn.Module):
             noisy_samples = noisy_samples & ~predicted_samples
             dropped_samples = dropped_samples & ~predicted_samples
             effective_keep = (~dropped_samples).to(previous.dtype).view(-1, 1)
-            valid = valid * effective_keep
-            available = available * effective_keep
+            condition_only_dropout = bool(getattr(self.config, "g1_spatial_rtc_enabled", False)) and bool(
+                getattr(self.config, "g1_spatial_rtc_soft_overlap", False)
+            )
+            if not condition_only_dropout:
+                valid = valid * effective_keep
+                available = available * effective_keep
             if bool(noisy_samples.any()):
                 if "g1_spatial_action_scale" not in action_input:
                     raise KeyError(
@@ -686,6 +694,12 @@ class Gr00tN1d7ActionHead(nn.Module):
                     temporal_kernel=int(
                         getattr(self.config, "g1_spatial_previous_noise_temporal_kernel", 7)
                     ),
+                    minimum_action_scale=float(
+                        getattr(self.config, "g1_spatial_previous_noise_min_action_scale", 1e-5)
+                    ),
+                    relative_std=float(
+                        getattr(self.config, "g1_spatial_previous_noise_relative_std", 0.0)
+                    ),
                     groups=self.g1_spatial_action_groups,
                 )
 
@@ -696,6 +710,12 @@ class Gr00tN1d7ActionHead(nn.Module):
             "noisy_samples": noisy_samples,
             "dropped_samples": dropped_samples,
         }
+        if bool(getattr(self.config, "g1_spatial_rtc_enabled", False)) and bool(
+            getattr(self.config, "g1_spatial_rtc_soft_overlap", False)
+        ):
+            condition_keep = (~dropped_samples).to(previous.dtype).view(-1, 1)
+            prepared["condition_valid"] = valid * condition_keep
+            prepared["condition_available"] = available * condition_keep
         if residual_previous40:
             current_rotations = self._g1_current_heading_key_rotations(state_history)
             base, canonical_previous = build_receding_v2_residual_base(
@@ -724,15 +744,25 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         if prepared is None:
             return None
-        if bool(getattr(self.config, "g1_spatial_rtc_enabled", False)):
-            # Transport is reused, but never append the old40 condition tokens.
+        rtc = bool(getattr(self.config, "g1_spatial_rtc_enabled", False))
+        editable_tokens = rtc and bool(getattr(self.config, "g1_spatial_rtc_soft_overlap", False))
+        if rtc and not editable_tokens:
             return None
-        previous = prepared["previous"]
+        # Previous40 is already old[20:60] aligned to THIS query. Its last20
+        # are old[40:60], corresponding to current editable actions[20:40].
+        # Expose them as condition tokens, never as clamped output actions.
+        previous = prepared["previous"].detach()
         valid = prepared["valid"]
         available = prepared["available"]
+        position_start = 0
+        if editable_tokens:
+            valid = prepared.get("condition_valid", valid)
+            available = prepared.get("condition_available", available)
+            previous, valid = previous[:, 20:40], valid[:, 20:40]
+            position_start = 20
         clean_timestep = torch.full(
             (previous.shape[0],),
-            int(self.num_timestep_buckets - 1),
+            int(self.num_timestep_buckets if editable_tokens else self.num_timestep_buckets - 1),
             device=previous.device,
             dtype=torch.long,
         )
@@ -753,7 +783,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                 mask = mask * keep
         features = features + self.g1_spatial_previous_chunk_segment_embedding.to(features)
         if self.config.add_pos_embed:
-            pos_ids = torch.arange(previous.shape[1], device=previous.device)
+            pos_ids = torch.arange(position_start, position_start + previous.shape[1], device=previous.device)
             features = features + self.position_embedding(pos_ids).unsqueeze(0)
         return features * mask.unsqueeze(-1)
 
@@ -871,6 +901,13 @@ class Gr00tN1d7ActionHead(nn.Module):
             actions, pair_count, self.sample_time
         )
 
+        if bool(getattr(self.config, "g1_spatial_rtc_action_prior", False)):
+            if not rtc_enabled or residual_previous40:
+                raise ValueError("Action-prior bridge requires absolute RTC20")
+            # Quaternion channels are constructed by the SO(3) flow below.
+            euclidean_source = noise.clone()
+            euclidean_source[..., 18:42] = noise.new_tensor([0, 0, 0, 1] * 6)
+            noise = blend_prior(euclidean_source, prepared_previous, source=True)
         noisy_trajectory = (1 - t) * noise + t * actions
         velocity = actions - noise
         g1_slices = None
@@ -923,6 +960,11 @@ class Gr00tN1d7ActionHead(nn.Module):
                 rotation_flow_base,
                 shared_rotation_noise,
             )
+            if bool(getattr(self.config, "g1_spatial_rtc_action_prior", False)):
+                source_actions = noise.clone()
+                source_actions[..., rotation_slice] = rotation_source.reshape(*actions.shape[:2], 24)
+                source_actions = blend_prior(source_actions, prepared_previous, source=True)
+                rotation_source = source_actions[..., rotation_slice].reshape(*actions.shape[:2], 6, 4)
             rotation_velocity = so3_relative_log_xyzw(rotation_source, rotation_target)
             rotation_t = so3_integrate_quat_xyzw(rotation_source, t.unsqueeze(-1) * rotation_velocity)
             noisy_trajectory = noisy_trajectory.clone()
@@ -995,6 +1037,7 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         # Slice out only the action portion of pred and target.
         action_mask = action_input.action_mask
+        temporal_valid_mask = action_mask
         if (
             self.g1_spatial_action_groups is not None
             and bool(
@@ -1115,6 +1158,23 @@ class Gr00tN1d7ActionHead(nn.Module):
             loss_metrics["metric/previous/valid_fraction"] = prepared_previous[
                 "valid"
             ].float().mean().detach()
+            noise_min_scale = float(getattr(self.config, "g1_spatial_previous_noise_min_action_scale", 1e-5))
+            noise_relative_std = float(getattr(self.config, "g1_spatial_previous_noise_relative_std", 0.0))
+            loss_metrics["metric/previous/noise_relative_std"] = actions.new_tensor(
+                noise_relative_std, dtype=torch.float32
+            )
+            loss_metrics["metric/state/noise_relative_std"] = actions.new_tensor(
+                float(getattr(self.config, "g1_spatial_state_noise", {}).get("relative_std", 0.0)),
+                dtype=torch.float32,
+            )
+            loss_metrics["metric/previous/noise_min_action_scale"] = actions.new_tensor(
+                noise_min_scale, dtype=torch.float32
+            )
+            if "g1_spatial_action_scale" in action_input:
+                loss_metrics["metric/previous/noise_lowvariance_channels"] = (
+                    action_input.g1_spatial_action_scale.reshape(actions.shape[0], -1).abs()
+                    < noise_min_scale
+                ).float().sum(-1).mean().detach()
         if self.g1_spatial_action_groups is not None and flow_loss_weight == 0.0:
             # This is not part of the Spatial objective.  It is opt-in because
             # the quaternion slice is generated by the separate SO(3) tangent
@@ -1253,12 +1313,13 @@ class Gr00tN1d7ActionHead(nn.Module):
             physics_loss = physics_loss + float(
                 getattr(self.config, "g1_spatial_quat_unit_loss_weight", 1.0)
             ) * physics_terms.get("quat_unit", torch.zeros_like(physics_loss))
-            physics_loss = physics_loss + float(
-                getattr(self.config, "g1_spatial_quat_smooth_loss_weight", 0.25)
-            ) * physics_terms.get("quat_geodesic_smooth", torch.zeros_like(physics_loss))
-            physics_loss = physics_loss + float(
-                getattr(self.config, "g1_spatial_temporal_accel_loss_weight", 0.01)
-            ) * physics_terms.get("temporal_accel", torch.zeros_like(physics_loss))
+            if not bool(getattr(self.config, "g1_spatial_unified_temporal_consistency", False)):
+                physics_loss = physics_loss + float(
+                    getattr(self.config, "g1_spatial_quat_smooth_loss_weight", 0.25)
+                ) * physics_terms.get("quat_geodesic_smooth", torch.zeros_like(physics_loss))
+                physics_loss = physics_loss + float(
+                    getattr(self.config, "g1_spatial_temporal_accel_loss_weight", 0.01)
+                ) * physics_terms.get("temporal_accel", torch.zeros_like(physics_loss))
             for name, term in physics_terms.items():
                 _require_finite_g1_tensor(f"physics_{name}", term)
                 loss_metrics[f"loss/physics/{name}"] = term.detach()
@@ -1477,7 +1538,32 @@ class Gr00tN1d7ActionHead(nn.Module):
                     ).detach()
                 loss = loss + extra_control_weight * extra_control_loss
                 _require_finite_g1_tensor("total_loss_with_extra_control", loss)
-        if pair_count > 0:
+        if bool(getattr(self.config, "g1_spatial_unified_temporal_consistency", False)):
+            if not rtc_enabled or prepared_previous is None:
+                raise ValueError("Unified temporal objective requires aligned RTC20 previous")
+            temporal_loss, temporal_diagnostics = unified_temporal_loss(
+                action_estimate, actions, temporal_valid_mask, rtc_mask,
+                action_input.g1_spatial_action_offset, action_input.g1_spatial_action_scale,
+                dt=float(self.config.g1_spatial_reference_step_s),
+            )
+            temporal_weight = float(self.config.g1_spatial_unified_temporal_loss_weight)
+            max_fraction = float(getattr(self.config, "g1_spatial_unified_temporal_max_total_fraction", .20))
+            if not 0 <= max_fraction <= .20:
+                raise ValueError("Unified temporal loss may not exceed 20% of total loss")
+            weighted_temporal, budget_scale = budget_temporal_loss(
+                loss, temporal_loss, temporal_weight, max_fraction)
+            loss_metrics.update(temporal_diagnostics)
+            loss_metrics["metric/trainer_step"] = loss.new_tensor(float(getattr(self, "_g1_spatial_trainer_global_step", 0)))
+            loss_metrics["loss/temporal_consistency"] = temporal_loss.detach()
+            loss_metrics["loss/temporal_consistency_raw_weighted"] = (temporal_weight * temporal_loss).detach()
+            loss_metrics["loss/temporal_consistency_weighted"] = weighted_temporal.detach()
+            loss_metrics["diagnostic/primary_before_temporal"] = loss.detach()
+            loss = loss + weighted_temporal
+            loss_metrics["metric/temporal/budget_scale"] = budget_scale.detach()
+            loss_metrics["metric/temporal/max_total_fraction"] = loss.new_tensor(max_fraction)
+            loss_metrics["metric/temporal/actual_total_fraction"] = weighted_temporal.detach() / loss.detach().clamp_min(1e-12)
+            _require_finite_g1_tensor("total_loss_with_unified_temporal", loss)
+        elif pair_count > 0:
             required_metadata = (
                 "g1_spatial_query_anchor_xy_yaw",
                 "g1_spatial_trajectory_origin_time_s",
@@ -1631,6 +1717,38 @@ class Gr00tN1d7ActionHead(nn.Module):
                     "rotation_velocity_normalized_huber", torch.zeros_like(loss)
                 )
             )
+            rtc_plan_weighted = {}
+            if rtc_enabled and bool(getattr(self.config, "g1_spatial_rtc_soft_overlap", False)):
+                soft_terms, seam_terms = rtc_plan_continuity_terms(
+                    action_estimate, prepared_previous, action_input.action_mask,
+                    action_input.g1_spatial_action_offset, action_input.g1_spatial_action_scale,
+                    self.g1_spatial_action_groups,
+                    reference_step_s=float(self.config.g1_spatial_reference_step_s),
+                    position_tolerance_m=float(self.config.g1_spatial_consistency_position_tolerance_m),
+                    rotation_tolerance_rad=float(self.config.g1_spatial_consistency_rotation_tolerance_rad),
+                    wrist_tolerance_rad=float(self.config.g1_spatial_consistency_wrist_tolerance_rad),
+                    hand_joint_tolerance_rad=float(self.config.g1_spatial_consistency_hand_joint_tolerance_rad),
+                    position_velocity_tolerance_m_s=float(self.config.g1_spatial_consistency_position_velocity_tolerance_m_s),
+                    position_acceleration_tolerance_m_s2=float(self.config.g1_spatial_consistency_position_acceleration_tolerance_m_s2),
+                    rotation_velocity_tolerance_rad_s=float(self.config.g1_spatial_consistency_rotation_velocity_tolerance_rad_s),
+                )
+                rtc_plan_weighted["soft_overlap"] = (
+                    position_consistency_weight * soft_terms["position_normalized_huber"]
+                    + rotation_consistency_weight * soft_terms["rotation_normalized_huber"]
+                    + wrist_consistency_weight * soft_terms["wrist_normalized_huber"]
+                    + hand_consistency_weight * soft_terms["hand_joint_normalized_huber"])
+                rtc_plan_weighted["switch"] = (
+                    position_velocity_consistency_weight * seam_terms["position_velocity_normalized_huber"]
+                    + position_acceleration_consistency_weight * seam_terms["position_acceleration_normalized_huber"]
+                    + rotation_velocity_consistency_weight * seam_terms["rotation_velocity_normalized_huber"]
+                    + wrist_consistency_weight * seam_terms["wrist_normalized_huber"]
+                    + hand_consistency_weight * seam_terms["hand_joint_normalized_huber"])
+                raw_async_consistency_loss = raw_async_consistency_loss + sum(rtc_plan_weighted.values())
+                for zone, terms in (("soft_overlap", soft_terms), ("switch", seam_terms)):
+                    for name, term in terms.items():
+                        _require_finite_g1_tensor(f"rtc_{zone}_{name}", term)
+                        loss_metrics[f"metric/rtc/{zone}/{name}"] = term.detach()
+                    loss_metrics[f"loss/rtc/{zone}_raw"] = rtc_plan_weighted[zone].detach()
             trainer_step = int(
                 getattr(self, "_g1_spatial_trainer_global_step", 0)
             )
@@ -1667,6 +1785,10 @@ class Gr00tN1d7ActionHead(nn.Module):
             async_consistency_loss = (
                 effective_consistency_scale * raw_async_consistency_loss
             )
+            for zone, term in rtc_plan_weighted.items():
+                loss_metrics[f"loss/rtc/{zone}_weighted"] = (effective_consistency_scale * term).detach()
+            loss_metrics["metric/rtc/soft_overlap_enabled"] = loss.new_tensor(
+                float(rtc_enabled and bool(getattr(self.config, "g1_spatial_rtc_soft_overlap", False))))
             for name, term in async_consistency_terms.items():
                 _require_finite_g1_tensor(f"async_consistency_{name}", term)
                 metric_prefix = "metric" if name in {
@@ -1958,6 +2080,8 @@ class Gr00tN1d7ActionHead(nn.Module):
                 raise ValueError("Spatial training-time RTC accepts aligned previous metadata, not raw action/legacy RTC options")
             prepared = self._prepare_g1_previous_chunk_condition(action_input, action_input.state)
             rtc_prefix, rtc_mask = prepare_rtc_prefix(prepared)
+            if bool(getattr(self.config, "g1_spatial_rtc_action_prior", False)):
+                actions = blend_prior(actions, prepared, source=True)
             actions = clamp_rtc_prefix(actions, rtc_prefix, rtc_mask)
             vel_strength = vel_strength * (~rtc_mask).unsqueeze(-1)
 

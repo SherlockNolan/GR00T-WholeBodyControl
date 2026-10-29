@@ -15,6 +15,13 @@ RTC_PREFIX_CACHE_CONTRACT = {
 }
 
 
+def rtc_cache_contract():
+    from gr00t.data.self_forcing_anchor import enabled
+    contract=dict(RTC_PREFIX_CACHE_CONTRACT)
+    if enabled():contract['coordinates']='model_reference_query_ground_xy_yaw_v1'
+    return contract
+
+
 def _feedback_max_age(environment_name):
     """Return the freshness bound; stale previous must never cross this cap."""
     value = int(os.environ.get(environment_name, str(HARD_MAX_FEEDBACK_CACHE_AGE_STEPS)))
@@ -177,6 +184,7 @@ class LateFeedback:
     """Inject paired history immediately before forward, not at shard preload."""
     def __init__(self, dataset, *, rtc_prefix_only=False):
         self.rtc_prefix_only = bool(rtc_prefix_only)
+        self.rtc_soft_overlap = self.rtc_prefix_only and os.environ.get("G1_SPATIAL_RTC_SOFT_OVERLAP", "0") == "1"
         self.readers = {}
         self.lengths = {}
         values = os.environ["G1_SPATIAL_PREDICTED_PREVIOUS_CACHE"].split(os.pathsep)
@@ -209,7 +217,7 @@ class LateFeedback:
                 missing_manifest = True
                 continue
             if (self.rtc_prefix_only and
-                    manifest.get('rtc_prefix_conditioning') != RTC_PREFIX_CACHE_CONTRACT):
+                    manifest.get('rtc_prefix_conditioning') != rtc_cache_contract()):
                 raise ValueError('RTC prefix feedback requires a fresh RTC20 demand-cache contract')
             if self.rtc_prefix_only:
                 requested = os.environ.get('G1_SPATIAL_FEEDBACK_REQUESTS')
@@ -271,6 +279,9 @@ class LateFeedback:
         selected = self.rng.permutation(candidates) if count else []
         committed = 0
         unavailable = 0
+        anchor_rows,anchors = [],[]
+        from gr00t.data.self_forcing_anchor import enabled,reanchor_batch
+        forcing = enabled()
         for i in selected:
             if committed >= count:
                 break
@@ -300,8 +311,15 @@ class LateFeedback:
                     # Cache values are already time/anchor aligned, in physical
                     # units. Leave the demonstrated tail and every target/state
                     # unchanged: they use this SAME dataset query anchor.
-                    target[:20,:62] = (prefix-offset)/scale
-                    if target.shape[-1] > 62: target[:20,62:] = 0
+                    rows = 40 if self.rtc_soft_overlap else 20
+                    if self.rtc_soft_overlap:
+                        selected_values = raw[torch.as_tensor(data["mask"][q] > .5, device=raw.device)]
+                        selected_norms = selected_values[:,18:42].float().reshape(-1,6,4).norm(dim=-1)
+                        if not bool(torch.isfinite(selected_values).all()) or not bool(torch.allclose(
+                                selected_norms, torch.ones_like(selected_norms), atol=.025, rtol=0)):
+                            raise ValueError("Invalid predicted editable-overlap plan")
+                    target[:rows,:62] = (raw[:rows]-offset)/scale
+                    if target.shape[-1] > 62: target[:rows,62:] = 0
                 else:
                     target.zero_()
                     target[..., :62] = (raw-offset)/scale
@@ -310,14 +328,19 @@ class LateFeedback:
                     destination = batch[key][row]
                     value = torch.as_tensor(data[array][q], device=destination.device,
                                             dtype=destination.dtype).reshape_as(destination)
-                    if self.rtc_prefix_only and array == 'mask': destination[:20].copy_(value[:20])
+                    if self.rtc_prefix_only and not self.rtc_soft_overlap and array == 'mask': destination[:20].copy_(value[:20])
                     else: destination.copy_(value)
+                if forcing:
+                    anchor_rows.append(row)
+                    anchors.append(data['query_anchors'][q])
                 flag[row] = 1
                 ages[row] = step-reader.episode_steps[ep]
             committed += 1
             # Keep each reader's decoded episode memory bounded.
             while len(reader.episodes) > 64:
                 reader.episodes.pop(next(iter(reader.episodes)))
+        if forcing:
+            reanchor_batch(batch,anchor_rows,anchors)
         batch["g1_spatial_predicted_previous"] = flag
         batch["g1_spatial_predicted_previous_eligible"] = torch.as_tensor(eligible, device=flag.device).reshape_as(flag)
         batch["g1_spatial_feedback_unavailable_fraction"] = torch.as_tensor(unavailable/max(n, 1), device=flag.device)

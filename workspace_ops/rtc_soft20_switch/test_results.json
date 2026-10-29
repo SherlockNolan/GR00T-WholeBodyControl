@@ -1,0 +1,13 @@
+{
+  "updated_at": 1793019133.4068909,
+  "tests": {
+    "conditioning_cache_geometry": 30,
+    "real_tiny_head_and_resume": 25
+  },
+  "new_tests": 9,
+  "train_forward_tokens": 81,
+  "shared_corruption_before_split": true,
+  "predicted_branch_bypasses_synthetic_noise": true,
+  "inference_new20_editable": true,
+  "no_new_parameter_tensors": true
+}

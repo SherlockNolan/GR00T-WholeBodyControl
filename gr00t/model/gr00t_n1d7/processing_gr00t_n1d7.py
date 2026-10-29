@@ -783,9 +783,15 @@ class Gr00tN1d7Processor(BaseProcessor):
 
         # Only conditioning sees observation noise. Labels and any relative
         # action conversion above ALWAYS use the clean measured state.
-        if self.training and self.g1_spatial_state_noise:
+        if self.training and self.g1_spatial_state_noise and float(self.g1_spatial_state_noise.get("probability", 0)) > 0:
+            normalization_std = None
+            if self.g1_spatial_state_noise.get('relative_std', 0.0) > 0:
+                state_statistics = self.state_action_processor.norm_params[embodiment_tag.value]['state']
+                normalization_std = {key: state_statistics[key]['std'] for key in
+                                     ('wrist_pos', 'hand_joint_pos', 'pelvis_heading_xy_world_z_pos')}
             noisy_state = augment_ground_state27(
-                state_data, self.g1_spatial_state_noise, training=True)
+                state_data, self.g1_spatial_state_noise, training=True,
+                normalization_std=normalization_std)
             norm_state_dict = self.state_action_processor.apply_state(
                 noisy_state, embodiment_tag.value)
             if not getattr(self, '_g1_state_noise_audited', False):
@@ -845,6 +851,30 @@ class Gr00tN1d7Processor(BaseProcessor):
         transformed_inputs = {
             "state": normalized_states.to(torch.get_default_dtype()),
         }
+        if self.training and os.environ.get('G1_SPATIAL_SELF_FORCING_ANCHOR') == '1':
+            if self.state_dropout_prob:
+                raise ValueError('Self-forcing late reanchoring requires non-dropped state inputs')
+            # State-only observation noise is applied above in physical units.
+            # Late reanchoring transforms that observed state, while action
+            # targets and the committed reference anchor remain clean.
+            state_config = self.modality_configs[embodiment_tag.value]['state']
+            identity = set(state_config.identity_embedding_keys or [])
+            mean_std = set(state_config.mean_std_embedding_keys or [])
+            params = self.state_action_processor.norm_params[embodiment_tag.value]['state']
+            offsets,scales = [],[]
+            for key in state_keys:
+                if key in identity:
+                    offset = torch.zeros_like(torch.from_numpy(params[key]['mean']))
+                    scale = torch.ones_like(offset)
+                elif key in mean_std:
+                    offset,scale = mean_std_physical_decode_params(params[key]['mean'],params[key]['std'])
+                else:
+                    raise ValueError('Self-forcing state affine supports mean/std and identity only')
+                offsets.append(offset);scales.append(scale)
+            offset,scale = torch.cat(offsets),torch.cat(scales)
+            transformed_inputs['g1_spatial_state_width'] = torch.tensor(offset.numel(),dtype=torch.int64)
+            transformed_inputs['g1_spatial_state_offset'] = torch.cat((offset,torch.zeros(self.max_state_dim-offset.numel()))).float()
+            transformed_inputs['g1_spatial_state_scale'] = torch.cat((scale,torch.ones(self.max_state_dim-scale.numel()))).float()
         if normalized_actions is not None:
             transformed_inputs["action"] = normalized_actions.to(torch.get_default_dtype())
             # G1 geometry losses use physical heading-XY/world-Z coordinates.
