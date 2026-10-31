@@ -179,8 +179,11 @@ g1_spatial_receding_v2_config = {
 
 if G1_STATE_PELVIS_ANCHOR_POSE:
     state_config = g1_spatial_receding_v2_config["state"]
-    if state_config.delta_indices != [0]:
-        raise ValueError("Ground-anchor state27 requires only current state [0]")
+    if state_config.delta_indices != [0] and not (
+        _env_bool("G1_SPATIAL_STATE_MEASURED_SIXPOINT_POSE", False)
+        and state_config.delta_indices == [-2, -1, 0]
+    ):
+        raise ValueError("Ground-anchor state requires current-only or measured state69/history3")
     if g1_spatial_receding_v2_config["video"].delta_indices != [-2, -1, 0]:
         raise ValueError("Ground-anchor state27 retains temporal-3 images")
     state_config.modality_keys = [
@@ -203,6 +206,25 @@ if os.environ.get("G1_SPATIAL_STATE_MEASURED_SIXPOINT_POSE", "0") == "1":
     state_config.modality_keys += ["measured_key_pos", "measured_key_rot"]
     state_config.mean_std_embedding_keys += ["measured_key_pos"]
     state_config.identity_embedding_keys += ["measured_key_rot"]
+
+if _env_bool("G1_SPATIAL_STATE_BODY_JOINT_ANGLES", False):
+    if not _env_bool("G1_SPATIAL_STATE_MEASURED_SIXPOINT_POSE", False):
+        raise ValueError("Body-joint state85 requires measured six-point poses")
+    state_config = g1_spatial_receding_v2_config["state"]
+    state_config.modality_keys = [
+        "wrist_pos",
+        "hand_joint_pos",
+        "measured_key_pos",
+        "measured_key_rot",
+        "body_joint_pos",
+    ]
+    state_config.mean_std_embedding_keys = [
+        "wrist_pos",
+        "hand_joint_pos",
+        "measured_key_pos",
+        "body_joint_pos",
+    ]
+    state_config.identity_embedding_keys = ["measured_key_rot"]
 
 register_modality_config(
     g1_spatial_receding_v2_config,

@@ -73,7 +73,7 @@ case "$G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON" in
     30) expected_action_horizon=80 ;;
     *) echo "Unsupported G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON=$G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON" >&2; exit 2 ;;
 esac
-export G1_SPATIAL_MAX_STATE_DIM=80
+export G1_SPATIAL_MAX_STATE_DIM="${G1_SPATIAL_MAX_STATE_DIM:-80}"
 export G1_SPATIAL_MAX_ACTION_DIM=62
 export G1_SPATIAL_ACTION_HORIZON="${G1_SPATIAL_ACTION_HORIZON:-$expected_action_horizon}"
 if [ "$G1_SPATIAL_ACTION_HORIZON" -ne "$expected_action_horizon" ]; then

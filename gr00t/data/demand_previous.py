@@ -28,6 +28,13 @@ def rtc_cache_contract():
     return contract
 
 
+def previous40_cache_contract():
+    contract = rtc_cache_contract()
+    contract.update(mode="previous40_condition_tokens_v1")
+    contract.pop("prefix_steps")
+    return contract
+
+
 def _feedback_max_age(environment_name):
     """Return the freshness bound; stale previous must never cross this cap."""
     value = int(os.environ.get(environment_name, str(HARD_MAX_FEEDBACK_CACHE_AGE_STEPS)))
@@ -186,12 +193,33 @@ def requested_jobs(
     refresh_ahead = int(os.environ.get("G1_SPATIAL_FEEDBACK_REFRESH_AHEAD_STEPS", "0"))
     if not 0 <= refresh_ahead < max_age:
         raise ValueError("Feedback refresh lead must be nonnegative and below max age")
+    slots = {}
     for path in Path(directory).glob("rank*_worker*.json"):
         try:
             slot = json.loads(path.read_text())
         except FileNotFoundError:
             continue
         if slot["expires_at"] <= now:
+            continue
+        slots[path.name] = slot
+    # A verified native-sampler companion can publish farther ahead without
+    # restarting loaded DataLoader workers. Its short lease falls back to the
+    # original worker slots automatically. It never modifies their query draw.
+    replaced = set()
+    for name, slot in slots.items():
+        source = slot.get("replaces_slot")
+        if (
+            slot.get("demand_contract") == "native_future_window_v1"
+            and source in slots
+            and name == source.removesuffix(".json") + "_ahead.json"
+            and slot["created_at"] <= now < slot["expires_at"]
+            and 0 <= now - slot["created_at"] <= 60
+            and slot.get("lead_shards", 0) >= 3
+            and slot.get("horizon_shards", 99) <= 24
+        ):
+            replaced.add(source)
+    for name, slot in slots.items():
+        if name in replaced:
             continue
         for item in slot["requests"]:
             fp, episode = item["dataset"], int(item["episode"])
@@ -205,10 +233,19 @@ def requested_jobs(
             # rebuild of an already usable causal prefix.
             entry_step = int(entry["checkpoint_step"]) if entry else -1
             training_step = int(slot.get("optimizer_step", checkpoint_step))
+            # Regeneration cannot make the SAME weights any younger. When
+            # that checkpoint itself is expired, wait for a newer saved model
+            # instead of repeatedly producing entries the consumer rejects.
+            if not 0 <= training_step - checkpoint_step <= max_age:
+                continue
             if (
                 entry
                 and entry_step <= training_step
-                and training_step + refresh_ahead <= entry_step + max_age
+                and training_step <= entry_step + max_age
+                and (
+                    checkpoint_step <= entry_step
+                    or training_step + refresh_ahead <= entry_step + max_age
+                )
                 and entry.get("through_query", 10**12) >= item.get("through_query", 0)
             ):
                 continue
@@ -274,7 +311,14 @@ class LateFeedback:
                 and manifest.get("rtc_prefix_conditioning") != rtc_cache_contract()
             ):
                 raise ValueError("RTC prefix feedback requires a fresh RTC20 demand-cache contract")
-            if self.rtc_prefix_only:
+            from gr00t.data.self_forcing_anchor import enabled as self_forcing_enabled
+
+            if not self.rtc_prefix_only and self_forcing_enabled():
+                if manifest.get("previous_conditioning") != previous40_cache_contract():
+                    raise ValueError(
+                        "Previous40 feedback requires a matching condition-token cache"
+                    )
+            if self.rtc_prefix_only or self_forcing_enabled():
                 requested = os.environ.get("G1_SPATIAL_FEEDBACK_REQUESTS")
                 namespace = manifest.get("feedback_requests_path")
                 if (

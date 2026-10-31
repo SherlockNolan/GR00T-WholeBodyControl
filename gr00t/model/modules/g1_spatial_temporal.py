@@ -74,10 +74,14 @@ def _spatial_increment(q):
     return so3_log_quat_xyzw(product)
 
 
-def unified_temporal_loss(estimate, target, action_mask, prefix_mask, offset, scale, *, dt=0.02):
+def unified_temporal_loss(
+    estimate, target, action_mask, prefix_mask, offset, scale, *, dt=0.02, orders=(0, 1, 2)
+):
     """Robust Sobolev error against the detached, clean demonstration only.
 
-    Orders0/1/2 share the same valid stencils, group averaging and coefficient.
+    Orders0/1/2 share valid stencils, group averaging and coefficient.
+    Select orders=(1,2) to remove duplicated absolute-pose supervision. Keep
+    the original12-term denominator so retained derivative weights do not grow.
     Derivatives target demonstrated motion, not zero velocity/acceleration.
     Stencils crossing19->20 naturally cover the seam. Fixed-only stencils are
     excluded. Quaternion increments live in the common anchor's spatial frame.
@@ -86,6 +90,9 @@ def unified_temporal_loss(estimate, target, action_mask, prefix_mask, offset, sc
     Those immutable rows participate only in boundary stencils. Augmented or
     cached previous remains an input/boundary, never the editable target.
     """
+    orders = tuple(orders)
+    if orders not in ((0, 1, 2), (1, 2)):
+        raise ValueError("Temporal orders must be (0,1,2) or derivative-only (1,2)")
     if estimate.shape != target.shape or estimate.shape[-2:] != (60, 62):
         raise ValueError("Temporal objective requires matching H60 x62")
     if dt <= 0 or action_mask.shape != estimate.shape:
@@ -114,6 +121,8 @@ def unified_temporal_loss(estimate, target, action_mask, prefix_mask, offset, sc
             r = normalize_quat_xyzw(r.reshape(*r.shape[:2], 6, 4))
         for order, tolerance in enumerate(tolerances):
             if order == 0:
+                if 0 not in orders:
+                    continue
                 error = so3_relative_log_xyzw(r, p) if rotation else p - r
             else:
                 if rotation and order == 1:
@@ -133,7 +142,7 @@ def unified_temporal_loss(estimate, target, action_mask, prefix_mask, offset, sc
             value = (per_tick * mask).sum() / count.clamp_min(1)
             terms.append(value)
             diagnostics[f"diagnostic/temporal/{name}_order{order}"] = value.detach()
-    return torch.stack(terms).mean(), diagnostics
+    return torch.stack(terms).sum() / (len(definitions) * 3), diagnostics
 
 
 def budget_temporal_loss(primary, temporal, weight, max_total_fraction=0.20):

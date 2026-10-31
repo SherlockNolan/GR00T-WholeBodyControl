@@ -28,6 +28,8 @@ POSITION_ROTATION_ONLY = os.environ.get("G1_SPATIAL_STATE_POSITION_ROTATION_ONLY
 GRAVITY_HANDS_ONLY = os.environ.get("G1_SPATIAL_STATE_GRAVITY_HANDS_ONLY") == "1"
 MEASURED_SIXPOINT_POSE = os.environ.get("G1_SPATIAL_STATE_MEASURED_SIXPOINT_POSE") == "1"
 PELVIS_ANCHOR_POSE = os.environ.get("G1_SPATIAL_STATE_PELVIS_ANCHOR_POSE") == "1"
+BODY_JOINT_ANGLES = os.environ.get("G1_SPATIAL_STATE_BODY_JOINT_ANGLES") == "1"
+STATE_HISTORY = int(os.environ.get("G1_SPATIAL_STATE_HISTORY_LENGTH", "1"))
 if PELVIS_ANCHOR_POSE and not GRAVITY_HANDS_ONLY:
     raise ValueError("Ground-anchor state27 requires the reduced measured-hands profile selector")
 if POSITION_ROTATION_ONLY:
@@ -39,6 +41,16 @@ if GRAVITY_HANDS_ONLY:
         EXPECTED_STATE_GROUPS.update(pelvis_heading_xy_world_z_pos=3, pelvis_heading_rot=4)
         if MEASURED_SIXPOINT_POSE:
             EXPECTED_STATE_GROUPS.update(measured_key_pos=18, measured_key_rot=24)
+        if BODY_JOINT_ANGLES:
+            if not MEASURED_SIXPOINT_POSE:
+                raise ValueError("State85 requires measured six points")
+            EXPECTED_STATE_GROUPS = dict(
+                wrist_pos=6,
+                hand_joint_pos=14,
+                measured_key_pos=18,
+                measured_key_rot=24,
+                body_joint_pos=23,
+            )
 
 TRACKER_WINDOW_HORIZON = int(os.environ.get("G1_SPATIAL_V2_TRACKER_WINDOW_HORIZON", "10"))
 if TRACKER_WINDOW_HORIZON not in (10, 20, 30):
@@ -288,23 +300,42 @@ def validate_dataset(
             raise ValueError("Expected explicit current-only position/rotation76 state manifest")
     if GRAVITY_HANDS_ONLY:
         profile = (
-            "hands_pelvis_measured_sixpoint_ground69_v1"
+            "hands_measured_sixpoint_body_joint_ground85_v1"
+            if BODY_JOINT_ANGLES
+            else "hands_pelvis_measured_sixpoint_ground69_v1"
             if MEASURED_SIXPOINT_POSE
             else "hands_pelvis_ground27_v1"
             if PELVIS_ANCHOR_POSE
             else "gravity_hands_joint23_v1"
         )
-        width = 69 if MEASURED_SIXPOINT_POSE else 27 if PELVIS_ANCHOR_POSE else 23
+        width = (
+            85
+            if BODY_JOINT_ANGLES
+            else 69
+            if MEASURED_SIXPOINT_POSE
+            else 27
+            if PELVIS_ANCHOR_POSE
+            else 23
+        )
         if (
             manifest.get("state_profile") != profile
             or manifest.get("effective_state_dim") != width
             or manifest.get("state_contains_velocity") is not False
-            or manifest.get("state_history") != 1
+            or manifest.get("state_history") != STATE_HISTORY
             or manifest.get("state_contains_keypoint_pose") is not MEASURED_SIXPOINT_POSE
             or manifest.get("state_measured_hand_joint_angles") is not True
             or manifest.get("rotation_flow_reference") != "identity"
         ):
             raise ValueError("Expected explicit measured gravity/wrist/finger23 state manifest")
+        if STATE_HISTORY != 1 and not (STATE_HISTORY == 3 and MEASURED_SIXPOINT_POSE):
+            raise ValueError(
+                "Measured state history requires1 or explicit three-frame six-point profile"
+            )
+        if BODY_JOINT_ANGLES and (
+            manifest.get("state_contains_independent_pelvis_pose") is not False
+            or manifest.get("state_contains_body_joint_angles") is not True
+        ):
+            raise ValueError("State85 must deduplicate pelvis and retain measured body joints")
         if PELVIS_ANCHOR_POSE and (
             manifest.get("state_contains_pelvis_anchor_pose") is not True
             or manifest.get("state_pose_anchor_frame") != "query_ground_xy_yaw_v1"

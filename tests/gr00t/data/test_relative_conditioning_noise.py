@@ -160,3 +160,42 @@ def test_native_head_routes_relative_noise_and_does_not_recorrupt_real_predictio
     batch["g1_spatial_predicted_previous"] = torch.ones(2)
     cached = head._prepare_g1_previous_chunk_condition(batch, batch.state)
     assert torch.equal(cached["previous"], original)
+
+
+def test_true_dataset_sigma_is_independent_of_decode_affine_and_constants():
+    base = torch.zeros(3, 40, 62)
+    base[..., 21:42:4] = 1
+    data_std = torch.full((3, 62), 0.02)
+    data_std[:, [0, 42, 61]] = 1e-6
+
+    def apply(decode):
+        torch.manual_seed(30)
+        return add_calibrated_receding_v2_previous_noise(
+            base,
+            torch.ones(3, 40),
+            decode,
+            torch.ones(3),
+            position_std_m=0.02,
+            position_clip_m=0.06,
+            rotation_std_rad=0,
+            rotation_clip_rad=0,
+            wrist_std_rad=0.02,
+            wrist_clip_rad=0.06,
+            hand_joint_std_rad=0.03,
+            hand_joint_clip_rad=0.1,
+            relative_std=0.05,
+            data_std=data_std,
+            minimum_action_scale=1e-5,
+        )
+
+    decode_a = torch.ones(3, 62)
+    decode_b = torch.full((3, 62), 0.03)
+    decode_b[:, 18:42] = 1
+    a, b = apply(decode_a), apply(decode_b)
+    torch.testing.assert_close(
+        a[..., EU] * decode_a[:, None, EU], b[..., EU] * decode_b[:, None, EU], atol=1e-9, rtol=2e-6
+    )
+    assert not a[:, :, [0, 42, 61]].count_nonzero()
+    physical = a[..., [1, 2, 43, 44, 48, 49]]
+    assert physical.square().mean().sqrt() < 0.002
+    assert physical.abs().sum() > 0

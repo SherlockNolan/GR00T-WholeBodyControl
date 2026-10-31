@@ -1,3 +1,11 @@
+# Latest real-deploy action-head profile — 2026-10-31
+
+Current entrypoint: [state85/history3/previous40](workspace_ops/realdeploy_previous40_20261031/README.md).
+It is the completed three-real-task GR00T recipe, adapted to each native backbone.
+RTC and residual output are OFF. Older profiles below remain explicit historical options.
+
+---
+
 # Current Spatial action-head contract — 2026-10-29
 
 Latest entrypoint: [current self-reference adapter](workspace_ops/current_selfref10/README.md).

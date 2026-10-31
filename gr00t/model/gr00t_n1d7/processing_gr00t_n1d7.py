@@ -806,10 +806,12 @@ class Gr00tN1d7Processor(BaseProcessor):
                 state_statistics = self.state_action_processor.norm_params[embodiment_tag.value][
                     "state"
                 ]
-                normalization_std = {
-                    key: state_statistics[key]["std"]
-                    for key in ("wrist_pos", "hand_joint_pos", "pelvis_heading_xy_world_z_pos")
-                }
+                noise_keys = (
+                    ("wrist_pos", "hand_joint_pos", "measured_key_pos", "body_joint_pos")
+                    if "body_joint_pos" in state_data
+                    else ("wrist_pos", "hand_joint_pos", "pelvis_heading_xy_world_z_pos")
+                )
+                normalization_std = {key: state_statistics[key]["std"] for key in noise_keys}
             noisy_state = augment_ground_state27(
                 state_data,
                 self.g1_spatial_state_noise,
@@ -985,6 +987,15 @@ class Gr00tN1d7Processor(BaseProcessor):
                 transformed_inputs["g1_spatial_action_scale"] = torch.cat(
                     [scales, torch.ones(self.max_action_dim - scales.numel())]
                 ).to(torch.get_default_dtype())
+                # True per-channel physical sigma; never infer it from identity
+                # affine scales of constant channels. Quaternion components are
+                # metadata only; SO3 noise uses its own angular scale.
+                actual_std = torch.cat(
+                    [torch.from_numpy(np.asarray(action_params[key]["std"])) for key in action_keys]
+                )
+                transformed_inputs["g1_spatial_action_data_std"] = torch.cat(
+                    [actual_std, torch.zeros(self.max_action_dim - actual_std.numel())]
+                ).float()
         # Add VLM inputs
         transformed_inputs.update(vlm_inputs)
         if action_mask is not None:

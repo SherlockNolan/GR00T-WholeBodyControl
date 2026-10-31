@@ -1,0 +1,22 @@
+{
+  "profile": "realdeploy_previous40_20261031",
+  "source_run": "gr00t_real3_state85_prev40_mix_fresh50k_20261030",
+  "related_pytest_passed": {
+    "GR00T_related": 108,
+    "Psi0_related": 57,
+    "Pi05_related": 30
+  },
+  "native_common_AST_identical": true,
+  "training_contract_identical": true,
+  "native_Psi0_6x1536_forward_backward": "passed",
+  "native_Pi05_embed_suffix_forward_backward": "passed (64-wide embedding probe, not full Gemma decoder)",
+  "native_Pi05_config_18x1024_stereo6_state255": "passed",
+  "launchers": "GR00T dry run, Psi0 torchrun capture, Pi05 command capture passed",
+  "full_OpenPI_legacy_suite": "not run: test_g1_spatial.py imports unavailable optional LeRobot package; all other repository tests passed",
+  "native_backbone_training_or_closed_loop_performance": "not measured in this source release",
+  "active_jobs_modified": false,
+  "new_jobs_started": false,
+  "precommit_ruff_and_format": "passed on all configured files",
+  "GR00T_manifest_alignment": "passed",
+  "dependency_lockfiles": "unchanged; uv-lock hook not run"
+}

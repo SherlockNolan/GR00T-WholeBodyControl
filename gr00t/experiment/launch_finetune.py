@@ -489,8 +489,23 @@ if __name__ == "__main__":
         config.model.g1_spatial_state_measured_sixpoint_pose = env_bool(
             "G1_SPATIAL_STATE_MEASURED_SIXPOINT_POSE"
         )
+        config.model.g1_spatial_state_body_joint_angles = env_bool(
+            "G1_SPATIAL_STATE_BODY_JOINT_ANGLES"
+        )
+        if config.model.g1_spatial_state_body_joint_angles and (
+            not config.model.g1_spatial_state_measured_sixpoint_pose
+            or config.model.g1_spatial_condition_dim != 85
+            or config.model.max_state_dim < 85
+        ):
+            raise ValueError(
+                "Deduplicated state85 requires measured six points and max_state_dim>=85"
+            )
         config.model.g1_spatial_rtc_action_prior = env_bool("G1_SPATIAL_RTC_ACTION_PRIOR")
         config.model.g1_spatial_self_forcing_anchor = env_bool("G1_SPATIAL_SELF_FORCING_ANCHOR")
+        config.model.g1_spatial_previous_noise_anchor = env_bool("G1_SPATIAL_PREVIOUS_NOISE_ANCHOR")
+        config.model.g1_spatial_previous_noise_require_data_std = env_bool(
+            "G1_SPATIAL_PREVIOUS_NOISE_REQUIRE_DATA_STD"
+        )
         config.model.g1_spatial_unified_temporal_consistency = env_bool(
             "G1_SPATIAL_UNIFIED_TEMPORAL_CONSISTENCY"
         )
@@ -498,6 +513,17 @@ if __name__ == "__main__":
             "G1_SPATIAL_UNIFIED_TEMPORAL_LOSS_WEIGHT", 0.01
         )
         config.model.g1_spatial_unified_temporal_max_total_fraction = 0.20
+        config.model.g1_spatial_unified_temporal_derivatives_only = env_bool(
+            "G1_SPATIAL_UNIFIED_TEMPORAL_DERIVATIVES_ONLY"
+        )
+        config.model.g1_spatial_unified_temporal_cross_query = env_bool(
+            "G1_SPATIAL_UNIFIED_TEMPORAL_CROSS_QUERY"
+        )
+        if (
+            config.model.g1_spatial_unified_temporal_cross_query
+            and not config.model.g1_spatial_unified_temporal_consistency
+        ):
+            raise ValueError("Cross-query temporal budget requires unified temporal loss")
         if (
             config.model.g1_spatial_state_measured_sixpoint_pose
             and not config.model.g1_spatial_state_pelvis_anchor_pose
@@ -505,6 +531,7 @@ if __name__ == "__main__":
             raise ValueError("Measured six-point state requires current ground-anchor state27")
         if (
             config.model.g1_spatial_unified_temporal_consistency
+            and config.model.g1_spatial_rtc_enabled
             and not config.model.g1_spatial_rtc_action_prior
         ):
             raise ValueError("Unified temporal profile requires the matching action-prior bridge")
@@ -730,7 +757,11 @@ if __name__ == "__main__":
             if expected_history not in (1, 3, 5):
                 raise ValueError("Spatial state supports explicit history1,3or legacy5frames")
             if config.model.g1_spatial_state_pelvis_anchor_pose and expected_history != 1:
-                raise ValueError("Ground-anchor state27 requires current state only")
+                if (
+                    not config.model.g1_spatial_state_measured_sixpoint_pose
+                    or expected_history != 3
+                ):
+                    raise ValueError("Ground-anchor history3 requires measured state69")
             checks = {
                 "max_action_dim": (config.model.max_action_dim, 62),
                 "action_horizon": (
@@ -740,7 +771,9 @@ if __name__ == "__main__":
                 "state_history_length": (config.model.state_history_length, expected_history),
                 "g1_spatial_condition_dim": (
                     config.model.g1_spatial_condition_dim,
-                    69
+                    85
+                    if config.model.g1_spatial_state_body_joint_angles
+                    else 69
                     if config.model.g1_spatial_state_measured_sixpoint_pose
                     else 27
                     if config.model.g1_spatial_state_pelvis_anchor_pose

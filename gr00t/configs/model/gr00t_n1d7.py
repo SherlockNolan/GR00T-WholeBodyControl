@@ -151,8 +151,13 @@ class Gr00tN1d7Config(PretrainedConfig):
     g1_spatial_rtc_soft_overlap: bool = False
     g1_spatial_rtc_action_prior: bool = False
     g1_spatial_self_forcing_anchor: bool = False
+    g1_spatial_previous_noise_anchor: bool = False
+    g1_spatial_previous_noise_require_data_std: bool = False
     g1_spatial_state_measured_sixpoint_pose: bool = False
+    g1_spatial_state_body_joint_angles: bool = False
     g1_spatial_unified_temporal_consistency: bool = False
+    g1_spatial_unified_temporal_cross_query: bool = False
+    g1_spatial_unified_temporal_derivatives_only: bool = False
     g1_spatial_unified_temporal_loss_weight: float = 0.01
     g1_spatial_unified_temporal_max_total_fraction: float = 0.20
     g1_spatial_rtc_prefix_steps: int = 20

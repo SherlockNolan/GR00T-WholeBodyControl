@@ -193,6 +193,7 @@ def add_calibrated_receding_v2_previous_noise(
     temporal_kernel: int = 7,
     minimum_action_scale: float = 1e-5,
     relative_std: float = 0.0,
+    data_std: torch.Tensor | None = None,
     groups: OrderedDict[str, int] = V2_ACTION_GROUPS,
 ) -> torch.Tensor:
     """Perturb a clean absolute previous plan using physical open-loop scales.
@@ -234,6 +235,13 @@ def add_calibrated_receding_v2_previous_noise(
             "Previous relative noise standard deviation must be finite and non-negative"
         )
 
+    if data_std is not None:
+        if (
+            data_std.shape != action_scale.shape
+            or not bool(torch.isfinite(data_std).all())
+            or bool((data_std < 0).any())
+        ):
+            raise ValueError("Previous data std must be finite nonnegative [B,62]")
     slices = _group_slices(groups)
     result = previous_overlap.clone()
     batch, horizon = previous_overlap.shape[:2]
@@ -261,6 +269,24 @@ def add_calibrated_receding_v2_previous_noise(
 
     def normalize_euclidean_noise(noise, group_slice, physical_component_std):
         raw_scale = action_scale[:, None, group_slice].to(device=result.device, dtype=result.dtype)
+        if float(relative_std) > 0 and data_std is not None:
+            # Physical dataset std is distinct from the normalization affine:
+            # a constant channel can intentionally use identity normalization.
+            sigma_data = data_std[:, None, group_slice].float()
+            decode_scale = raw_scale.float().abs()
+            active = (
+                (sigma_data >= float(minimum_action_scale)) & (sigma_data > 0) & (decode_scale > 0)
+            )
+            sigma_physical = (float(relative_std) * sigma_data).clamp_max(
+                float(physical_component_std)
+            )
+            sigma_normalized = sigma_physical / decode_scale.clamp_min(
+                torch.finfo(torch.float32).tiny
+            )
+            perturbation = noise.float() / float(physical_component_std) * sigma_normalized
+            return torch.where(active, perturbation, torch.zeros_like(perturbation)).to(
+                result.dtype
+            )
         if float(relative_std) > 0:
             # sigma_noise_i = min(physical_sigma, relative_std * data_sigma_i).
             # Work directly in normalized units: do not form a huge noise/sigma
@@ -430,6 +456,25 @@ class Prefix27LayerNorm(nn.LayerNorm):
         return torch.cat((super().forward(x[..., :27]), x[..., 27:]), dim=-1)
 
 
+class DeduplicatedCore27LayerNorm(nn.LayerNorm):
+    """Preserve the50k state27 normalization using pelvis from six-point0.
+
+    The model still receives85 unique input channels. This normalizes their
+    existing27-channel subset and leaves newly introduced channels untouched.
+    """
+
+    def __init__(self):
+        super().__init__(27)
+        self.register_buffer(
+            "core_indices", torch.tensor([*range(23), *range(38, 42)]), persistent=False
+        )
+
+    def forward(self, x):
+        result = x.clone()
+        result[..., self.core_indices] = super().forward(x[..., self.core_indices])
+        return result
+
+
 class G1SpatialRecedingV2Conditioner(nn.Module):
     """Project the explicitly configured1or5 state frames into matching tokens."""
 
@@ -443,7 +488,7 @@ class G1SpatialRecedingV2Conditioner(nn.Module):
         zero_init: bool = False,
     ) -> None:
         super().__init__()
-        if int(condition_dim) not in (23, 27, 30, 69, 76, 79):
+        if int(condition_dim) not in (23, 27, 30, 69, 76, 79, 85):
             raise ValueError(
                 f"Spatial v2 condition_dim={condition_dim}; expected explicit23,27,30,76or79"
             )
@@ -455,7 +500,11 @@ class G1SpatialRecedingV2Conditioner(nn.Module):
         self.max_history_length = int(max_history_length)
         self.zero_init = bool(zero_init)
         self.frame_projector = nn.Sequential(
-            Prefix27LayerNorm() if self.condition_dim == 69 else nn.LayerNorm(self.condition_dim),
+            DeduplicatedCore27LayerNorm()
+            if self.condition_dim == 85
+            else Prefix27LayerNorm()
+            if self.condition_dim == 69
+            else nn.LayerNorm(self.condition_dim),
             nn.Linear(self.condition_dim, hidden_dim),
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim),

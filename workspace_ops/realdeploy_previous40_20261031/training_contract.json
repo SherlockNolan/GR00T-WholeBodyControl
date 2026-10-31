@@ -1,0 +1,202 @@
+{
+  "vision": {
+    "eyes": [
+      "ego_left",
+      "ego_right"
+    ],
+    "outer_square_crop_from_1280x720": {
+      "ego_left": [
+        0,
+        0,
+        720,
+        720
+      ],
+      "ego_right": [
+        560,
+        0,
+        720,
+        720
+      ]
+    },
+    "input_each_eye": [
+      320,
+      320
+    ],
+    "temporal_frames": 3,
+    "offsets_s": [
+      -0.8,
+      -0.4,
+      0
+    ]
+  },
+  "state": {
+    "per_frame": 85,
+    "frames": 3,
+    "offsets_s": [
+      -0.8,
+      -0.4,
+      0
+    ],
+    "layout": {
+      "wrist_joint_angles": 6,
+      "finger_joint_angles": 14,
+      "measured_sixpoint_positions": 18,
+      "measured_sixpoint_xyzw": 24,
+      "body_joint_angles_excluding_wrists": 23
+    },
+    "all_history_in_current_query_anchor": true,
+    "independent_pelvis_removed": true,
+    "velocity": false,
+    "gravity_duplicate": false,
+    "noise_probability": 0.8,
+    "noise_position_std_m": 0.01,
+    "noise_rotation_std_rad": 0.02,
+    "noise_wrist_and_body_std_rad": 0.01,
+    "noise_finger_std_rad": 0.02,
+    "noise_relative_sigma_cap": 0.1,
+    "state_dropout": 0.2
+  },
+  "anchor": {
+    "source": "previous committed model reference at current query time; measured pelvis bootstrap",
+    "ground_components": [
+      "x",
+      "y",
+      "yaw"
+    ],
+    "z": 0,
+    "positions": "heading XY / absolute world Z",
+    "rotations": "xyzw in ground-heading frame",
+    "world_recovery": "XY=Rz(yaw)*localXY+anchorXY; Z=predZ; q_world=q_yaw*q_local",
+    "training_by_previous_branch": {
+      "clean_GT": "dataset GT query ground anchor",
+      "noisy_GT": "noisy previous[0] pelvis world XY/yaw at the current query clock",
+      "dropout": "dataset GT query ground anchor; previous condition masked out",
+      "model_prediction": "cache-owned model reference XY/yaw at the current query clock"
+    },
+    "noise_transport_before_model_BF16": true,
+    "previous_augmentation_draws_per_forward": 1,
+    "state_GT_previous_share_each_selected_anchor": true,
+    "joint_angles_preserved_bitwise_by_coordinate_transport": true
+  },
+  "previous": {
+    "mode": "40 separate condition tokens",
+    "rtc": false,
+    "clamped_output_ticks": 0,
+    "action_prior_bridge": false,
+    "aligned_source": "previous query old[20:60] in current query anchor",
+    "mixture_target": {
+      "predicted_model": 0.1,
+      "dropout": 0.1,
+      "noisy_GT": 0.3,
+      "clean_GT": 0.5
+    },
+    "teacher_conditional": {
+      "dropout": 0.1111111111111111,
+      "noisy": 0.3333333333333333,
+      "clean": 0.5555555555555556
+    },
+    "pairwise_disjoint_categories": true,
+    "predicted_not_further_augmented": true,
+    "noise": {
+      "position_std_m": 0.02,
+      "position_clip_m": 0.06,
+      "rotation_std_rad": 0.05,
+      "rotation_clip_rad": 0.15,
+      "wrist_std_rad": 0.02,
+      "wrist_clip_rad": 0.06,
+      "finger_std_rad": 0.03,
+      "finger_clip_rad": 0.1,
+      "temporal_kernel": 7,
+      "rotation_method": "SO3 tangent perturbation, quaternion composition and normalization",
+      "relative_sigma_cap": 0.05,
+      "true_dataset_std_required": true,
+      "constant_channels_below_std_1e5_noise_off": true,
+      "euclidean_rule": "sigma_noise_i=min(physical_cap_i,0.05*true_dataset_std_i), then divide by decode scale",
+      "rotation_rule": "SO3 tangent perturbation with smaller angular scale; no independent quaternion-component Gaussian"
+    },
+    "fresh_current_run_only": true,
+    "max_age_optimizer_steps": 6500
+  },
+  "output": {
+    "ticks": 60,
+    "dt_s": 0.02,
+    "dimensions": 62,
+    "layout": {
+      "position": 18,
+      "quaternion_xyzw": 24,
+      "wrist_angles": 6,
+      "finger_angles": 14
+    },
+    "all_valid_ticks_supervised": true,
+    "residual_output": false
+  },
+  "loss": {
+    "primary": "8.5*(position_MSE +0.25*relative_keypoint_position_MSE) +SO3_flow_MSE +0.1*(absolute_geodesic_rad2+0.05*relative_geodesic_rad2) +4*wrist_MSE+finger_MSE",
+    "generic_euclidean_velocity_MSE_weight": 0.0,
+    "physics_smoothing_extra_weight": 0.0,
+    "within_query": "clean-GT physical velocity/angular-velocity and acceleration/angular-acceleration errors only; no order0 pose loss",
+    "within_query_weight": 0.00504118762977,
+    "cross_query": "full historical world/time-aligned overlap consistency between two model outputs: position/rotation/wrist/finger plus position velocity/acceleration and angular velocity; not imitation of injected previous",
+    "cross_query_weights": {
+      "position": 0.01,
+      "rotation": 0.01,
+      "wrist": 0.01,
+      "finger": 0.005,
+      "position_velocity": 0.002,
+      "position_acceleration": 0.001,
+      "rotation_velocity": 0.002
+    },
+    "cross_query_overlap_ticks": 40,
+    "cross_query_early20_weight": 0.25,
+    "cross_query_late20_weight": 1.0,
+    "shared_cap": "R=within_weight*within+cross; alpha=min(1,0.25*detach(P)/detach(R)); total=P+alpha*R",
+    "maximum_auxiliary_fraction_of_final_total": 0.2,
+    "budget_coefficient_detached": true,
+    "clean_target_unchanged": true,
+    "previous_is_never_teacher_target": true,
+    "within_query_normalizer": "retain original12-term denominator; excluded zero-order gradients removed without rescaling retained derivatives",
+    "within_query_derivatives_only": true,
+    "cross_query_derivatives_only": false
+  },
+  "schema": "realdeploy-state85-h3-previous40-v1",
+  "source_run": "g1-spatial-real3x800-state85-h3-prev40-mix10-10-30-50-5gpu132-fresh50k-20261030",
+  "native_decoders": {
+    "gr00t": "32x1536 native DiT",
+    "psi0": "6x1536 native Transformer",
+    "pi05": "18x1024 native Gemma action expert"
+  },
+  "fresh_training": {
+    "steps": 50000,
+    "initial_lr": 2e-05,
+    "min_lr": 0,
+    "warmup_steps": 1000,
+    "global_query_pairs": 132,
+    "global_observations": 264,
+    "head_only": true,
+    "sampling": "uniform valid adjacent query pairs and uniform task mix",
+    "adam_betas": [
+      0.9,
+      0.999
+    ],
+    "adam_eps": 1e-08,
+    "weight_decay": 7e-05,
+    "grad_clip": 1.0,
+    "save_steps": 5000,
+    "keep_checkpoints": 3
+  },
+  "cache": {
+    "mode": "previous40_condition_tokens_v1",
+    "run_backbone_namespace_required": true,
+    "demand_only": true,
+    "max_age_steps": 6500,
+    "refresh_ahead_steps": 3000,
+    "query_budget": 12000,
+    "bootstrap_step": 5000,
+    "ramp_end_step": 10000
+  },
+  "publication": {
+    "trains_nothing": true,
+    "ships_weights": false,
+    "ships_data": false
+  }
+}

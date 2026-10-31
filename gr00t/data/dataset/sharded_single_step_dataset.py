@@ -68,10 +68,10 @@ def extract_step_data(
     # The raw row stores pelvis pose in THAT row's query anchor. All three
     # historical poses must instead be expressed in THIS sample's anchor.
     pose_key, rot_key = "pelvis_heading_xy_world_z_pos", "pelvis_heading_rot"
-    if pose_key in state_data or rot_key in state_data:
+    if pose_key in state_data or rot_key in state_data or "measured_key_pos" in state_data:
         from gr00t.data.predicted_previous import reexpress_pelvis_history_in_query_anchor
 
-        if pose_key not in state_data or rot_key not in state_data:
+        if (pose_key in state_data) != (rot_key in state_data):
             raise ValueError("Ground pelvis history requires both position and xyzw rotation")
         deltas = modality_configs["state"].delta_indices
         if deltas not in ([0], [-2, -1, 0]):
@@ -84,14 +84,15 @@ def extract_step_data(
         root_key, yaw_key = "g1_spatial_v2_query_root_xyz", "g1_spatial_v2_query_root_heading_yaw"
         roots = np.stack([as_float32_array(v) for v in episode_data[root_key].iloc[indices]])
         yaws = np.asarray(episode_data[yaw_key].iloc[indices], np.float64)
-        state_data[pose_key], state_data[rot_key] = reexpress_pelvis_history_in_query_anchor(
-            state_data[pose_key],
-            state_data[rot_key],
-            roots,
-            yaws,
-            as_float32_array(episode_data[root_key].iloc[step_index]),
-            float(episode_data[yaw_key].iloc[step_index]),
-        )
+        if pose_key in state_data:
+            state_data[pose_key], state_data[rot_key] = reexpress_pelvis_history_in_query_anchor(
+                state_data[pose_key],
+                state_data[rot_key],
+                roots,
+                yaws,
+                as_float32_array(episode_data[root_key].iloc[step_index]),
+                float(episode_data[yaw_key].iloc[step_index]),
+            )
     if "measured_key_pos" in state_data:
         from gr00t.data.state_action.g1_measured_sixpoint import reanchor_sixpoint
 

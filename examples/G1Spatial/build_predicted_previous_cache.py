@@ -350,6 +350,13 @@ def rolling(args):
                     raise ValueError("Rolling dataset identity changed")
                 if manifest.get("denoising_steps") != args.denoising_steps:
                     raise ValueError("Cache denoising settings changed")
+                if forcing and not rtc:
+                    from gr00t.data.demand_previous import previous40_cache_contract
+
+                    if manifest.get("previous_conditioning") != previous40_cache_contract():
+                        raise ValueError("Previous40 condition-token cache mode mismatch")
+                    if manifest.get("feedback_requests_path") != str(args.requests_path.resolve()):
+                        raise ValueError("Previous40 cache belongs to another request namespace")
                 if rtc:
                     from gr00t.data.demand_previous import rtc_cache_contract
 
@@ -378,6 +385,11 @@ def rolling(args):
                     manifest["feedback_requests_path"] = str(args.requests_path.resolve())
                 if forcing:
                     manifest["self_forcing_anchor"] = dict(CONTRACT)
+                    manifest["feedback_requests_path"] = str(args.requests_path.resolve())
+                    if not rtc:
+                        from gr00t.data.demand_previous import previous40_cache_contract
+
+                        manifest["previous_conditioning"] = previous40_cache_contract()
                 atomic_json(manifest_path, manifest)
             if args.requests_path:
                 manifest["feedback_policy"] = dict(

@@ -107,6 +107,7 @@ _G1_SPATIAL_FP32_METADATA_KEYS = frozenset(
         "g1_spatial_v2_row_time_s",
         "g1_spatial_feedback_age_steps",
         "g1_spatial_feedback_target_fraction",
+        "g1_spatial_action_data_std",
     }
 )
 
@@ -503,13 +504,19 @@ class Gr00tN1d7ActionHead(nn.Module):
                     "State23 requires the same identity SO(3) source at train/inference"
                 )
             expected_width = (
-                69
+                85
+                if bool(getattr(self.config, "g1_spatial_state_body_joint_angles", False))
+                else 69
                 if bool(getattr(self.config, "g1_spatial_state_measured_sixpoint_pose", False))
                 else 27
                 if bool(getattr(self.config, "g1_spatial_state_pelvis_anchor_pose", False))
                 else 23
             )
-            expected_history = 1
+            expected_history = int(self.config.state_history_length)
+            if expected_history not in (1, 3) or (
+                expected_history == 3 and expected_width not in (69, 85)
+            ):
+                raise ValueError("Reduced state history3 requires the measured state69 profile")
             if (
                 self.config.g1_spatial_condition_dim != expected_width
                 or state_history.shape[1] != expected_history
@@ -602,9 +609,16 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         noisy_samples = torch.zeros(previous.shape[0], device=previous.device, dtype=torch.bool)
         dropped_samples = torch.zeros_like(noisy_samples)
+        preaugmented = bool(action_input.get("g1_spatial_previous_augmentation_applied", False))
+        if preaugmented:
+            noisy_samples = action_input["g1_spatial_previous_noisy_samples"].bool().reshape(-1)
+            dropped_samples = action_input["g1_spatial_previous_dropped_samples"].bool().reshape(-1)
+            if bool((noisy_samples & dropped_samples).any()):
+                raise ValueError("Previous noise/dropout branches overlap")
         if (
             overlap40_condition
             and self.training
+            and not preaugmented
             and (
                 not bool(getattr(self.config, "g1_spatial_rtc_enabled", False))
                 or bool(getattr(self.config, "g1_spatial_rtc_soft_overlap", False))
@@ -629,7 +643,15 @@ class Gr00tN1d7ActionHead(nn.Module):
                     "Previous40 dropout/noise/clean probabilities must be "
                     "non-negative and sum to one"
                 )
-            draw = torch.rand(previous.shape[0], device=previous.device)
+            pair_count = int(
+                action_input.get("g1_spatial_consistency_pair_count", torch.tensor(0)).item()
+            )
+            if pair_count:
+                if previous.shape[0] != 2 * pair_count:
+                    raise ValueError("Previous augmentation expects actual adjacent query pairs")
+                draw = torch.rand(pair_count, device=previous.device).repeat(2)
+            else:
+                draw = torch.rand(previous.shape[0], device=previous.device)
             dropped_samples = draw < dropout_probability
             predicted_samples = (
                 action_input.get(
@@ -656,6 +678,11 @@ class Gr00tN1d7ActionHead(nn.Module):
             if bool(noisy_samples.any()):
                 if "g1_spatial_action_scale" not in action_input:
                     raise KeyError("Previous40 noise requires physical action scale metadata")
+                if (
+                    bool(getattr(self.config, "g1_spatial_previous_noise_require_data_std", False))
+                    and "g1_spatial_action_data_std" not in action_input
+                ):
+                    raise ValueError("Previous noise requires actual per-dimension dataset std")
                 previous = add_calibrated_receding_v2_previous_noise(
                     previous,
                     valid,
@@ -704,6 +731,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                     relative_std=float(
                         getattr(self.config, "g1_spatial_previous_noise_relative_std", 0.0)
                     ),
+                    data_std=action_input.get("g1_spatial_action_data_std"),
                     groups=self.g1_spatial_action_groups,
                 )
 
@@ -792,6 +820,27 @@ class Gr00tN1d7ActionHead(nn.Module):
             features = features + self.position_embedding(pos_ids).unsqueeze(0)
         return features * mask.unsqueeze(-1)
 
+    def prepare_previous_training_anchors(self, batch):
+        """Select noise/dropout once and reanchor teacher-noise in physical fp32.
+
+        Called before model dtype placement in the full model. Direct head tests
+        use the same path at forward entry. Inference never enters this method.
+        """
+        if not self.training or not bool(
+            getattr(self.config, "g1_spatial_previous_noise_anchor", False)
+        ):
+            return batch
+        if bool(batch.get("g1_spatial_previous_augmentation_applied", False)):
+            return batch
+        if bool(getattr(self.config, "g1_spatial_rtc_enabled", False)):
+            raise ValueError("Noisy previous reference anchors require condition-token mode")
+        prepared = self._prepare_g1_previous_chunk_condition(
+            BatchFeature(data=batch), batch["state"]
+        )
+        from gr00t.data.self_forcing_anchor import prepare_noisy_previous_anchor
+
+        return prepare_noisy_previous_anchor(batch, prepared)
+
     def forward(self, backbone_output: BatchFeature, action_input: BatchFeature) -> BatchFeature:
         """
         Forward pass through the action head.
@@ -810,6 +859,8 @@ class Gr00tN1d7ActionHead(nn.Module):
             BatchFeature containing:
                 - loss: action prediction loss
         """
+        if self.training and bool(getattr(self.config, "g1_spatial_previous_noise_anchor", False)):
+            action_input = BatchFeature(data=self.prepare_previous_training_anchors(action_input))
         # Set frozen modules to eval
         self.set_frozen_modules_to_eval_mode()
 
@@ -1186,6 +1237,35 @@ class Gr00tN1d7ActionHead(nn.Module):
             loss_metrics["metric/previous/dropout_fraction"] = (
                 prepared_previous["dropped_samples"].float().mean().detach()
             )
+            predicted_flags = (
+                action_input.get(
+                    "g1_spatial_predicted_previous", actions.new_zeros(actions.shape[0])
+                ).reshape(-1)
+                > 0.5
+            )
+            clean_flags = (
+                ~predicted_flags
+                & ~prepared_previous["noisy_samples"]
+                & ~prepared_previous["dropped_samples"]
+            )
+            loss_metrics["metric/previous/clean_gt_fraction"] = clean_flags.float().mean().detach()
+            loss_metrics["metric/previous/condition_token_count"] = actions.new_tensor(
+                float(
+                    previous_chunk_features.shape[1] if previous_chunk_features is not None else 0
+                )
+            )
+            if "g1_spatial_previous_anchor_source" in action_input:
+                sources = action_input["g1_spatial_previous_anchor_source"]
+                loss_metrics["metric/previous/noisy_reference_anchor_fraction"] = (
+                    (sources == 1).float().mean().detach()
+                )
+                loss_metrics["metric/previous/model_reference_anchor_fraction"] = (
+                    (sources == 2).float().mean().detach()
+                )
+                dropped = prepared_previous["dropped_samples"]
+                loss_metrics["metric/previous/dropout_non_gt_anchor_fraction"] = (
+                    (dropped & (sources != 0)).float().mean().detach()
+                )
             loss_metrics["metric/previous/valid_fraction"] = (
                 prepared_previous["valid"].float().mean().detach()
             )
@@ -1583,45 +1663,15 @@ class Gr00tN1d7ActionHead(nn.Module):
                     ).detach()
                 loss = loss + extra_control_weight * extra_control_loss
                 _require_finite_g1_tensor("total_loss_with_extra_control", loss)
-        if bool(getattr(self.config, "g1_spatial_unified_temporal_consistency", False)):
-            if not rtc_enabled or prepared_previous is None:
-                raise ValueError("Unified temporal objective requires aligned RTC20 previous")
-            temporal_loss, temporal_diagnostics = unified_temporal_loss(
-                action_estimate,
-                actions,
-                temporal_valid_mask,
-                rtc_mask,
-                action_input.g1_spatial_action_offset,
-                action_input.g1_spatial_action_scale,
-                dt=float(self.config.g1_spatial_reference_step_s),
-            )
-            temporal_weight = float(self.config.g1_spatial_unified_temporal_loss_weight)
-            max_fraction = float(
-                getattr(self.config, "g1_spatial_unified_temporal_max_total_fraction", 0.20)
-            )
-            if not 0 <= max_fraction <= 0.20:
-                raise ValueError("Unified temporal loss may not exceed 20% of total loss")
-            weighted_temporal, budget_scale = budget_temporal_loss(
-                loss, temporal_loss, temporal_weight, max_fraction
-            )
-            loss_metrics.update(temporal_diagnostics)
-            loss_metrics["metric/trainer_step"] = loss.new_tensor(
-                float(getattr(self, "_g1_spatial_trainer_global_step", 0))
-            )
-            loss_metrics["loss/temporal_consistency"] = temporal_loss.detach()
-            loss_metrics["loss/temporal_consistency_raw_weighted"] = (
-                temporal_weight * temporal_loss
-            ).detach()
-            loss_metrics["loss/temporal_consistency_weighted"] = weighted_temporal.detach()
-            loss_metrics["diagnostic/primary_before_temporal"] = loss.detach()
-            loss = loss + weighted_temporal
-            loss_metrics["metric/temporal/budget_scale"] = budget_scale.detach()
-            loss_metrics["metric/temporal/max_total_fraction"] = loss.new_tensor(max_fraction)
-            loss_metrics["metric/temporal/actual_total_fraction"] = (
-                weighted_temporal.detach() / loss.detach().clamp_min(1e-12)
-            )
-            _require_finite_g1_tensor("total_loss_with_unified_temporal", loss)
-        elif pair_count > 0:
+        unified_temporal_enabled = bool(
+            getattr(self.config, "g1_spatial_unified_temporal_consistency", False)
+        )
+        shared_cross_query = unified_temporal_enabled and bool(
+            getattr(self.config, "g1_spatial_unified_temporal_cross_query", False)
+        )
+        if shared_cross_query and pair_count <= 0:
+            raise ValueError("Cross-query temporal objective requires actual adjacent query pairs")
+        if pair_count > 0 and (not unified_temporal_enabled or shared_cross_query):
             required_metadata = (
                 "g1_spatial_query_anchor_xy_yaw",
                 "g1_spatial_trajectory_origin_time_s",
@@ -1758,7 +1808,11 @@ class Gr00tN1d7ActionHead(nn.Module):
                 )
             )
             rtc_plan_weighted = {}
-            if rtc_enabled and bool(getattr(self.config, "g1_spatial_rtc_soft_overlap", False)):
+            if (
+                rtc_enabled
+                and not shared_cross_query
+                and bool(getattr(self.config, "g1_spatial_rtc_soft_overlap", False))
+            ):
                 soft_terms, seam_terms = rtc_plan_continuity_terms(
                     action_estimate,
                     prepared_previous,
@@ -1827,7 +1881,7 @@ class Gr00tN1d7ActionHead(nn.Module):
                     0.0,
                 )
             )
-            if max_primary_fraction > 0.0:
+            if max_primary_fraction > 0.0 and not shared_cross_query:
                 # Compare detached scalar magnitudes only.  Ground-truth
                 # physical objectives remain fully differentiable; the budget
                 # merely scales the auxiliary overlap gradient when needed.
@@ -1921,8 +1975,80 @@ class Gr00tN1d7ActionHead(nn.Module):
                 max_primary_fraction, device=loss.device, dtype=torch.float32
             )
             loss_metrics["loss/consistency/weighted"] = async_consistency_loss.detach()
-            loss = loss + async_consistency_loss
-            _require_finite_g1_tensor("total_loss_with_async_consistency", loss)
+            if not shared_cross_query:
+                loss = loss + async_consistency_loss
+                _require_finite_g1_tensor("total_loss_with_async_consistency", loss)
+        if unified_temporal_enabled:
+            # Full H60 is editable with previous40 condition tokens. RTC keeps
+            # its existing committed-prefix boundary stencils when explicitly used.
+            temporal_prefix_mask = (
+                rtc_mask
+                if rtc_enabled
+                else torch.zeros(actions.shape[:2], device=actions.device, dtype=torch.bool)
+            )
+            temporal_loss, temporal_diagnostics = unified_temporal_loss(
+                action_estimate,
+                actions,
+                temporal_valid_mask,
+                temporal_prefix_mask,
+                action_input.g1_spatial_action_offset,
+                action_input.g1_spatial_action_scale,
+                dt=float(self.config.g1_spatial_reference_step_s),
+                orders=(1, 2)
+                if bool(getattr(self.config, "g1_spatial_unified_temporal_derivatives_only", False))
+                else (0, 1, 2),
+            )
+            temporal_weight = float(self.config.g1_spatial_unified_temporal_loss_weight)
+            max_fraction = float(
+                getattr(self.config, "g1_spatial_unified_temporal_max_total_fraction", 0.20)
+            )
+            if not 0 <= max_fraction <= 0.20:
+                raise ValueError("Unified temporal loss may not exceed 20% of total loss")
+            # Reuse the historical world/time-aligned pair objective. Both
+            # auxiliary terms share ONE final-total budget, not two separate caps.
+            within_raw = temporal_weight * temporal_loss
+            cross_raw = async_consistency_loss if shared_cross_query else torch.zeros_like(loss)
+            combined_raw = within_raw + cross_raw
+            weighted_temporal, budget_scale = budget_temporal_loss(
+                loss, combined_raw, 1.0, max_fraction
+            )
+            loss_metrics["loss/temporal/within_query_raw_weighted"] = within_raw.detach()
+            loss_metrics["loss/temporal/cross_query_raw_weighted"] = cross_raw.detach()
+            loss_metrics["loss/temporal/within_query_weighted"] = (
+                within_raw * budget_scale
+            ).detach()
+            loss_metrics["loss/temporal/cross_query_weighted"] = (cross_raw * budget_scale).detach()
+            loss_metrics["metric/temporal/cross_query_enabled"] = loss.new_tensor(
+                float(shared_cross_query)
+            )
+            if shared_cross_query:
+                for name in list(loss_metrics):
+                    if (
+                        name.startswith("loss/consistency/")
+                        and name.endswith("_weighted")
+                        and not name.endswith("/raw_weighted")
+                    ):
+                        loss_metrics[name] = loss_metrics[name] * budget_scale.detach()
+                loss_metrics["loss/consistency/weighted"] = (cross_raw * budget_scale).detach()
+                loss_metrics["metric/consistency/budget_scale"] = budget_scale.detach()
+            loss_metrics.update(temporal_diagnostics)
+            loss_metrics["metric/temporal/derivatives_only"] = loss.new_tensor(
+                float(getattr(self.config, "g1_spatial_unified_temporal_derivatives_only", False))
+            )
+            loss_metrics["metric/trainer_step"] = loss.new_tensor(
+                float(getattr(self, "_g1_spatial_trainer_global_step", 0))
+            )
+            loss_metrics["loss/temporal_consistency"] = temporal_loss.detach()
+            loss_metrics["loss/temporal_consistency_raw_weighted"] = (combined_raw).detach()
+            loss_metrics["loss/temporal_consistency_weighted"] = weighted_temporal.detach()
+            loss_metrics["diagnostic/primary_before_temporal"] = loss.detach()
+            loss = loss + weighted_temporal
+            loss_metrics["metric/temporal/budget_scale"] = budget_scale.detach()
+            loss_metrics["metric/temporal/max_total_fraction"] = loss.new_tensor(max_fraction)
+            loss_metrics["metric/temporal/actual_total_fraction"] = (
+                weighted_temporal.detach() / loss.detach().clamp_min(1e-12)
+            )
+            _require_finite_g1_tensor("total_loss_with_unified_temporal", loss)
         loss_metrics["loss/total"] = loss.detach()
 
         importance_group_ids = None
@@ -2463,6 +2589,9 @@ class Gr00tN1d7(PreTrainedModel):
         Returns:
             BatchFeature containing loss and other outputs
         """
+        # Geometry precedes BF16 model placement so anchor transport retains
+        # FP32 source state/affine/clean labels. This adds no model invocation.
+        inputs = self.action_head.prepare_previous_training_anchors(inputs)
         # Prepare inputs for backbone and action head
         backbone_inputs, action_inputs = self.prepare_input(inputs)
         backbone_outputs = self.backbone(backbone_inputs)

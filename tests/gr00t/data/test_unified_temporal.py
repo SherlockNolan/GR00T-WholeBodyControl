@@ -188,9 +188,14 @@ def test_state69_zero_extension_preserves_pretrained_conditioner():
     torch.testing.assert_close(old(base), new(extended), atol=1e-6, rtol=1e-6)
 
 
+@pytest.mark.parametrize("cross_query", [False, True])
 @pytest.mark.parametrize("temporal_weight", [0.01, 1e6])
 @pytest.mark.parametrize("previous_mode", ["clean", "noisy", "dropout", "predicted"])
-def test_real_head_unified_forward_backward_and_inference(temporal_weight, previous_mode):
+@pytest.mark.parametrize("state_history", [1, 3])
+@pytest.mark.parametrize("state_width", [69, 85])
+def test_real_head_unified_forward_backward_and_inference(
+    temporal_weight, previous_mode, state_history, state_width, cross_query
+):
     import importlib.util
 
     torch.manual_seed(527)
@@ -202,10 +207,14 @@ def test_real_head_unified_forward_backward_and_inference(temporal_weight, previ
     old, inp, backbone = fixture_module.tiny_head()
     cfg = old.config
     cfg.g1_spatial_state_measured_sixpoint_pose = True
-    cfg.g1_spatial_condition_dim = cfg.g1_spatial_condition_state_end = 69
+    cfg.g1_spatial_condition_dim = cfg.g1_spatial_condition_state_end = state_width
+    cfg.g1_spatial_state_body_joint_angles = state_width == 85
+    cfg.max_state_dim = max(cfg.max_state_dim, state_width)
+    cfg.state_history_length = state_history
     cfg.g1_spatial_rtc_soft_overlap = True
     cfg.g1_spatial_rtc_action_prior = True
     cfg.g1_spatial_unified_temporal_consistency = True
+    cfg.g1_spatial_unified_temporal_cross_query = cross_query
     cfg.g1_spatial_unified_temporal_loss_weight = temporal_weight
     cfg.g1_spatial_physics_loss_weight = 0
     # This assertion checks the state69 gradient path. Randomly dropping both
@@ -218,7 +227,15 @@ def test_real_head_unified_forward_backward_and_inference(temporal_weight, previ
     cfg.g1_spatial_previous_position_noise_std_m = 0.03
     cfg.g1_spatial_previous_position_noise_clip_m = 0.09
     head = type(old)(cfg)
+    head._g1_spatial_trainer_global_step = 50000
+    if cross_query:
+        inp["g1_spatial_consistency_pair_count"] = torch.tensor(1)
+        inp["g1_spatial_query_anchor_xy_yaw"] = torch.tensor([[1.0, 2.0, 0.3], [0.9, 2.1, -0.2]])
+        inp["g1_spatial_trajectory_origin_time_s"] = torch.tensor([0.0, 0.4])
     inp.state = torch.cat((inp.state, torch.randn(2, 1, 42)), -1)
+    if state_width == 85:
+        inp.state = torch.cat((inp.state[..., :20], inp.state[..., 27:], torch.randn(2, 1, 23)), -1)
+    inp.state = inp.state.repeat(1, state_history, 1)
     inp["g1_spatial_predicted_previous"] = torch.full((2,), float(previous_mode == "predicted"))
     inp["g1_spatial_predicted_previous_eligible"] = torch.ones(2)
     inp["g1_spatial_feedback_age_steps"] = torch.zeros(2)
@@ -246,7 +263,26 @@ def test_real_head_unified_forward_backward_and_inference(temporal_weight, previ
     torch.testing.assert_close(
         inp.g1_spatial_previous_chunk_aligned_action, original_previous, rtol=0, atol=0
     )
-    assert not any(k.startswith("loss/consistency/") for k in out["loss_metrics"])
+    metrics = out["loss_metrics"]
+    if cross_query:
+        assert metrics["loss/temporal/cross_query_weighted"] > 0
+        assert metrics["loss/temporal/within_query_weighted"] > 0
+        torch.testing.assert_close(
+            metrics["loss/temporal/cross_query_weighted"]
+            + metrics["loss/temporal/within_query_weighted"],
+            metrics["loss/temporal_consistency_weighted"],
+        )
+        assert metrics["loss/consistency/raw_weighted"] >= metrics["loss/consistency/weighted"]
+        torch.testing.assert_close(
+            metrics["loss/consistency/weighted"], metrics["loss/temporal/cross_query_weighted"]
+        )
+        torch.testing.assert_close(
+            out["loss"].detach(),
+            metrics["diagnostic/primary_before_temporal"]
+            + metrics["loss/temporal_consistency_weighted"],
+        )
+    else:
+        assert not any(k.startswith("loss/consistency/") for k in metrics)
     out["loss"].backward()
     grad = head.g1_spatial_conditioner.frame_projector[1].weight.grad
     assert torch.isfinite(grad).all() and grad[:, 27:].count_nonzero() > 0
@@ -302,3 +338,56 @@ def test_measured_pose_reanchor_preserves_world_and_noisy_pelvis_geometry():
     np.testing.assert_allclose(
         noisy["measured_key_rot"][:, :4], noisy["pelvis_heading_rot"], atol=1e-6
     )
+
+
+def test_derivative_only_ignores_constant_pose_bias_and_keeps_finite_gradients():
+    target = torch.zeros(1, 60, 62)
+    target[..., 21:42:4] = 1
+    estimate = target.clone()
+    estimate[..., :18] += 0.07
+    estimate[..., 42:] += 0.12
+    estimate[..., 18:42] = torch.tensor([0.0, 0.0, 0.1, (1 - 0.1**2) ** 0.5] * 6)
+    estimate.requires_grad_()
+    args = (
+        estimate,
+        target,
+        torch.ones_like(target),
+        torch.zeros(1, 60, dtype=torch.bool),
+        torch.zeros(1, 62),
+        torch.ones(1, 62),
+    )
+    original, _ = unified_temporal_loss(*args)
+    derivative, diagnostics = unified_temporal_loss(*args, orders=(1, 2))
+    assert original > 0 and derivative < 1e-8
+    assert len(diagnostics) == 8 and not any(k.endswith("order0") for k in diagnostics)
+    derivative.backward()
+    assert torch.isfinite(estimate.grad).all()
+
+
+def test_derivative_only_tracks_teacher_motion_and_preserves_retained_weights():
+    target = torch.zeros(1, 60, 62)
+    target[..., 21:42:4] = 1
+    t = torch.arange(60) * 0.02
+    target[..., :18] = 0.2 * t[None, :, None].square()
+    target.requires_grad_()
+    estimate = target.detach().clone()
+    estimate[..., :18] = 0
+    estimate.requires_grad_()
+    args = (
+        estimate,
+        target,
+        torch.ones_like(target),
+        torch.zeros(1, 60, dtype=torch.bool),
+        torch.zeros(1, 62),
+        torch.ones(1, 62),
+    )
+    _, old_diagnostics = unified_temporal_loss(*args)
+    value, diagnostics = unified_temporal_loss(*args, orders=(1, 2))
+    expected = sum(v for k, v in old_diagnostics.items() if not k.endswith("order0")) / 12
+    torch.testing.assert_close(value.detach(), expected)
+    assert diagnostics["diagnostic/temporal/position_order1"] > 0
+    assert diagnostics["diagnostic/temporal/position_order2"] > 0
+    value.backward()
+    assert target.grad is None
+    assert estimate.grad[:, :20, :18].abs().sum() > 0
+    assert torch.isfinite(estimate.grad).all()
