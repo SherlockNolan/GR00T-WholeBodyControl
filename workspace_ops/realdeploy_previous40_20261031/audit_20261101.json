@@ -1,0 +1,23 @@
+{
+  "date": "2026-11-01",
+  "profile": "realdeploy_previous40_20261031",
+  "rotation_flow_source": "identity",
+  "historical_rotation_source_default": "measured",
+  "fixes": [
+    "explicit SO3 source in train/native inference/cache",
+    "state85/255 generic Pi0.5 affine normalization",
+    "reject current recipe on historical generic Pi0.5 loader"
+  ],
+  "tests_passed": {
+    "GR00T_CPU": 105,
+    "Psi0_related": 36,
+    "Pi05_related": 35
+  },
+  "actual_dataset_queries": 12,
+  "maximum_action_decode_error": 5.960464477539063e-08,
+  "maximum_previous_alignment_error": 1.1920928955078125e-07,
+  "native_psi0_full_action_decoder_forward_backward": true,
+  "native_pi05_embedding_forward_backward": true,
+  "full_pi05_gemma_gpu_revalidation": false,
+  "active_training_source_modified": false
+}

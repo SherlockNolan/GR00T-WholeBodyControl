@@ -88,3 +88,23 @@ Fresh recipe: original pretrained backbone, frozen VL + native head tuning,
 Uniform valid adjacent pairs and task mixing, no importance sampling. Retain
 save5k/keep3. New runtime paths are mandatory. This release starts no training
 and is not evidence of new native-backbone closed-loop success rates.
+
+
+## 2026-11-01 chain audit correction
+
+The current profile explicitly uses `g1_spatial_rotation_flow_reference=identity`,
+matching GR00T's reduced-state source. This applies to training, native inference,
+and predicted-previous generation. Measured six-point rotations remain state
+conditions. Historical defaults remain `measured`; never relabel an old checkpoint
+or reuse its previous cache as a newly trained identity-source model.
+
+Pi0.5's generic normalizer now handles85/255 state layouts, quaternion identity
+statistics and constant channels. The historical generic LeRobot factory rejects
+the current recipe: use the documented native paired trainer, whose history
+reanchoring, self-forcing and rolling-demand lifecycle implement this profile.
+
+CPU verification:105 GR00T tests in the actual H200 environment,36 Psi0 tests,
+35 Pi0.5 tests, native Psi0 six-layer1536-wide forward/backward and real Pi0.5
+suffix embedding backward. Twelve real dataset queries match the saved GR00T
+online processor exactly (state, pixels, language and previous). This does not
+claim a new end-to-end GPU/physical success evaluation for all backbones.
