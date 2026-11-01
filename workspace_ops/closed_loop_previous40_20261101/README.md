@@ -124,3 +124,9 @@ alias sorting. The runtime shell is unchanged. Reset uses the original GR00T
 `seed_everything`, including CUDA/cuDNN deterministic settings. The service
 transport/checkpoint inspectors and audit files are the adapted portions.
 This source/CPU check is not a new full GPU physical rollout comparison.
+
+The original low-level `config.yaml` is required beside the ONNX (or one
+directory above it). It defines native actuator gains and the simulation
+contract; ONNX+ABI alone are insufficient. Suite freezing binds its hash, and
+CPU preflight runs the exact physical launcher's full low-level validator
+before a policy GPU is allocated. Do not invent a substitute config.

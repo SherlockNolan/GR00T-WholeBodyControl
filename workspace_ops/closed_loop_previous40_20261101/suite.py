@@ -28,6 +28,21 @@ def freeze(description):
         raise ValueError("Two explicitly calibrated eye profiles required")
     abi = Path(result["lowlevel"]["path"] + ".abi.json")
     result["lowlevel"]["abi_sha256"] = digest(abi)
+    tracker = Path(result["lowlevel"]["path"])
+    config = next(
+        (
+            p
+            for p in [tracker.parent / "config.yaml", tracker.parent.parent / "config.yaml"]
+            if p.is_file()
+        ),
+        None,
+    )
+    if config is None:
+        raise FileNotFoundError(
+            "Matching original low-level config.yaml is required beside the ONNX"
+        )
+    result["lowlevel"]["training_config_path"] = str(config.resolve())
+    result["lowlevel"]["training_config_sha256"] = digest(config)
     identities = set()
     case_ids = set()
     for row in result["cases"]:

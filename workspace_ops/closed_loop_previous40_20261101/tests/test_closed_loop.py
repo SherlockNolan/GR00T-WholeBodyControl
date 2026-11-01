@@ -169,6 +169,7 @@ def suite_description(tmp_path):
     }
     p = put("prepared.json", json.dumps(source))
     low = put("tracker.onnx")
+    put("config.yaml", "fixture: original tracker training config\n")
     put("tracker.onnx.abi.json", "{}")
     return dict(
         schema=SCHEMA,
@@ -572,3 +573,15 @@ def test_reset_matches_proven_gr00t_deterministic_flags(monkeypatch):
         random.setstate(old[4])
         np.random.set_state(old[5])
         torch.set_rng_state(old[6])
+
+
+def test_suite_requires_and_binds_original_lowlevel_config(tmp_path):
+    source = suite_description(tmp_path)
+    frozen = freeze(source)
+    assert frozen["lowlevel"]["training_config_sha256"]
+    (tmp_path / "config.yaml").write_text("changed actuator gains")
+    with pytest.raises(ValueError):
+        validate(frozen)
+    (tmp_path / "config.yaml").unlink()
+    with pytest.raises(FileNotFoundError):
+        freeze(source)

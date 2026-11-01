@@ -261,6 +261,30 @@ def main():
                 manifest = value
         except Exception as exc:
             errors.append(f"{label}: {exc}")
+    # Run the same complete low-level deployment validator used by the physical
+    # launcher before allocating a policy GPU. ONNX+ABI alone are insufficient:
+    # actuator gains and simulation contract come from original config.yaml.
+    try:
+        check_env = base_env()
+        check_env["CUDA_VISIBLE_DEVICES"] = ""
+        with (args.output / "lowlevel_preflight.log").open("w") as log:
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(ROBOT / "scripts/validate_g1_lowlevel_receding_v2_deployment.py"),
+                    str(args.lowlevel),
+                ],
+                cwd=ROBOT,
+                env=check_env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=True,
+                timeout=120,
+            )
+    except Exception as exc:
+        errors.append(
+            f"low-level training-config/deployment validation failed: {exc}; see lowlevel_preflight.log"
+        )
     if manifest:
         try:
             validate_runtime_manifest(manifest)
