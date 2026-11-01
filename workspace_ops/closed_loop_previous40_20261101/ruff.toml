@@ -1,0 +1,14 @@
+line-length = 100
+target-version = "py311"
+force-exclude = true
+extend-exclude = ["runtime_overlay", "scoring_runtime"]
+
+[lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]
+
+[lint.per-file-ignores]
+"case_eval.py" = ["E402"]
+"native_policy.py" = ["E402"]
+"tests/*.py" = ["E402"]
+"score.py" = ["E402"]

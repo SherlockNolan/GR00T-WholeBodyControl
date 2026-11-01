@@ -1,0 +1,17 @@
+{
+  "backbone": "gr00t",
+  "cpu_tests_passed": 23,
+  "tests_scope": [
+    "actual TCP/ZMQ reset and strict runtime input roundtrip",
+    "physical-eye temporal ordering and state85 groups",
+    "previous40 validity and physical output quaternion checks",
+    "native saved-config and normalization schema inspection",
+    "private pinned runtime overlay and immutable suite/source hashes",
+    "original calibrated camera XML hash verification"
+  ],
+  "actual_gr00t_saved_config_inspection": true,
+  "actual_pretrained_weights_loaded": false,
+  "new_gpu_physical_rollouts": false,
+  "pi05_cache_and_evaluation_share_sampler": true,
+  "weights_published": false
+}

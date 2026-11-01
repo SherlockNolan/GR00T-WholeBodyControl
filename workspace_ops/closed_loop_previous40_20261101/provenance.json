@@ -1,0 +1,8 @@
+{
+  "source_evaluator": "completed real3_eval15_after50k_20261031",
+  "result": "15 runtime-valid; green4/5,drawer2/5,trash1/5",
+  "runtime_source": "gr00t_real3_state85_prev40_mix_fresh50k_20261030/runtime_code",
+  "scorer_source": "gr00t_real3_eval15_after50k_20261031/scoring_runtime",
+  "new_gpu_evaluation_run": false,
+  "weights_included": false
+}

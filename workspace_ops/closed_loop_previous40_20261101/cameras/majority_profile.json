@@ -1,0 +1,10 @@
+{
+  "schema": "g1_open_container_majority_xy_v1",
+  "object_body": "scene_pantene_bottle",
+  "container_body": "task2_open_box",
+  "minimum_fraction": 0.5,
+  "terminal_window_frames": 51,
+  "maximum_displacement_m": 0.01,
+  "floor_tolerance_m": 0.01,
+  "owner_semantics": "Bottle majority within basket opening; horizontal or partial protrusion allowed; released, basket-supported and stable; normal complete timeline only"
+}

@@ -1,0 +1,20 @@
+{
+  "schema": "g1_current_previous40_closed_loop_suite_v1",
+  "scope": "Replace with your declared training-scene or unseen cohort",
+  "lowlevel": {"path": "/absolute/matched/model_14490.onnx"},
+  "camera_profiles": {
+    "ego_left": {"path": "/absolute/repo/workspace_ops/closed_loop_previous40_20261101/cameras/camera_left_hd720.json"},
+    "ego_right": {"path": "/absolute/repo/workspace_ops/closed_loop_previous40_20261101/cameras/camera_right_hd720.json"}
+  },
+  "scoring_profiles": {},
+  "cases": [
+    {
+      "case_id": "left_box_scene001_seed101",
+      "task_id": 1,
+      "task_semantic": "left_coke_green_box",
+      "scene_id": "scene001",
+      "seed": 101,
+      "prepared_manifest": {"path": "/absolute/prepared/scene001_seed101/prepared_task.json"}
+    }
+  ]
+}

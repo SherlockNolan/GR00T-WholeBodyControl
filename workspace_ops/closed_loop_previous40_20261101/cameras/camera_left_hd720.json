@@ -1,0 +1,150 @@
+{
+  "schema": "real_deploy_camera_intrinsics_v2",
+  "source_camera": "head_camera_left",
+  "source_shape": [
+    720,
+    1280,
+    3
+  ],
+  "crop_xywh": [
+    0,
+    0,
+    720,
+    720
+  ],
+  "output_shape": [
+    320,
+    320,
+    3
+  ],
+  "resize": "ffmpeg_lanczos",
+  "optical_convention": "mujoco_minus_z_y_up",
+  "calibration_source": "g1_29dof_with_hand_no_head.xml",
+  "calibration_sha256": "bcd723702722ce566d6233d80434a1685a973e6eeaaa90afd62aa5d654d7571e",
+  "body": "torso_link",
+  "position_m": [
+    0.13338736669760742,
+    0.051852330144634515,
+    0.43011508800058984
+  ],
+  "quaternion_wxyz": [
+    -0.6522422290254518,
+    -0.25940554686275763,
+    0.2505778182778369,
+    0.6667080274901925
+  ],
+  "downward_deg": 47.717705925067186,
+  "camera_model": "ZED2i 2.1mm",
+  "intrinsics": {
+    "fx": 526.0416870117188,
+    "fy": 526.0416870117188,
+    "cx": 645.8173217773438,
+    "cy": 347.2672119140625,
+    "resolution": [
+      1280,
+      720
+    ],
+    "image_space": "rectified"
+  },
+  "intrinsics_quality": "device_rectified_calibration",
+  "intrinsics_provenance": {
+    "source": "ZED SDK rectified HD720 camera.get_camera_information()",
+    "calibration_result": "/data/cgy/vla-work/vla-humanoid/workspace_ops/calibration/camera150_20261021/camera150_optical_calibration.json",
+    "device_serial_number": 35660267
+  },
+  "archived_training_file_label": "head_camera_right",
+  "training_physical_eye": "left",
+  "training_eye_parity": true,
+  "training_eye_parity_basis": "user confirmed physical left; filenames may be mislabeled",
+  "processed_intrinsics": {
+    "fx": 233.79630533854166,
+    "fy": 233.79630533854166,
+    "cx": 286.75214301215277,
+    "cy": 154.06320529513889,
+    "resolution": [
+      320,
+      320
+    ]
+  },
+  "source_calibration_path": "/data/cgy/vla-work/g1_29dof_with_hand_no_head.xml",
+  "source_evaluation": "real_deploy_five_scenes_left40_20261009",
+  "geometry_provenance": "camera150-to-optical from AprilTag/board151; torso-to-camera150 from measured pelvis137 and per-frame waist FK",
+  "field_mount_calibration": {
+    "result": "/data/cgy/vla-work/vla-humanoid/workspace_ops/calibration/camera150_20261021/camera150_optical_calibration.json",
+    "model": "/home/ubuntu/cgy/robodojo-stage-deploy/external/digua_left40/scene_0108/scene_input_aligned.mjb",
+    "model_sha256": "99c9fd2ca0f47023fee7366856a54070409e0cff8ff5151fefef67572a85c505",
+    "pelvis_to_137_position_m": [
+      0.0,
+      0.0,
+      -0.0277639
+    ],
+    "body_137_assumption": "pelvis axes; pivot at confirmed white pelvis-contour upper-rim center",
+    "waist_joint_rad_median": {
+      "waist_yaw_joint": -0.0002410541201243177,
+      "waist_roll_joint": 0.00669564213603735,
+      "waist_pitch_joint": 0.036078356206417084
+    },
+    "waist_joint_rad_max_span": 0.0014331303536891937,
+    "torso_to_camera150": {
+      "position_m": [
+        0.12737008908812664,
+        0.00839051792505584,
+        0.4580552331009389
+      ],
+      "quaternion_xyzw": [
+        -0.029500830290710208,
+        0.039085160505208945,
+        0.7395746942146249,
+        -0.6712907886436287
+      ],
+      "matrix": [
+        [
+          -0.09699675618874765,
+          0.9906332701065133,
+          -0.0961111515222681,
+          0.12737008908812664
+        ],
+        [
+          -0.9952454488543105,
+          -0.09568205462099438,
+          0.01820551999495347,
+          0.00839051792505584
+        ],
+        [
+          0.008838881356949942,
+          0.09742006252092426,
+          0.9952041024808813,
+          0.4580552331009389
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    },
+    "camera150_pose_spread": {
+      "translation_mm": {
+        "median": 0.5268246514964718,
+        "p95": 2.1370092993876564,
+        "max": 2.588422078837899
+      },
+      "rotation_deg": {
+        "median": 0.09184470237640359,
+        "p95": 0.2505290917880768,
+        "max": 0.327629727410452
+      }
+    },
+    "optical_to_mujoco_rotation": "diag(1,-1,-1)",
+    "chain": "world_T_137 * inverse(pelvis_T_137) * pelvis_T_torso(q) * torso_T_150 * camera150_T_optical",
+    "attachment_report": "/data/cgy/vla-work/vla-humanoid/workspace_ops/calibration/camera150_20261021/torso_attachment_report.json",
+    "model_path_is_source_host_provenance": true
+  },
+  "transfer_provenance": {
+    "source_local_file": "/home/ubuntu/cgy/robodojo-stage-deploy/assets/calibration/camera150_20261021/camera_left_hd720.json",
+    "source_local_sha256": "c691486814c125fdbafb296c4aa2261c320657c6d39cf5b630696f1dfa6fcfbe",
+    "path_changes_only": true
+  },
+  "video_source_crop_profile": "stereo_outer_square_v1"
+}

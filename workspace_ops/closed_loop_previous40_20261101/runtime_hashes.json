@@ -1,0 +1,6 @@
+{
+  "run_g1_groot_spatial_receding_v2.sh": "edb058a6aa5acd068d8555ff7a274a7d18501381b697c697b4b66a639bef5cc4",
+  "humanoidverse/deploy_gripper/groot_spatial_vla_receding_v2_control.py": "c4e23d4ebe967d311854eca76fee0e4fa1c9d38519462946b7937215bcb3ec9a",
+  "humanoidverse/deploy_gripper/real_deploy_camera.py": "13affa76d91161f1d7a53f8217919f1b268a4450780098f5a2e78d3994d4189d",
+  "humanoidverse/utils/g1_spatial_vla_receding_v2_contract.py": "6e013bb1d68e25883915ce455d4493ec4ddc715212b54c0bbedd5f1aec214984"
+}
