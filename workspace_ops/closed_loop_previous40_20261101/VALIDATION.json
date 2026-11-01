@@ -1,6 +1,6 @@
 {
   "backbone": "gr00t",
-  "cpu_tests_passed": 23,
+  "cpu_tests_passed": 24,
   "tests_scope": [
     "actual TCP/ZMQ reset and strict runtime input roundtrip",
     "physical-eye temporal ordering and state85 groups",
@@ -13,5 +13,6 @@
   "actual_pretrained_weights_loaded": false,
   "new_gpu_physical_rollouts": false,
   "pi05_cache_and_evaluation_share_sampler": true,
-  "weights_published": false
+  "weights_published": false,
+  "original_gr00t_determinism_reset": true
 }

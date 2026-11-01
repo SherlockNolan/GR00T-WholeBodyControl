@@ -533,3 +533,42 @@ def test_supplied_calibration_profiles_load_with_pinned_camera_code():
         p = module.load_profile(HERE / f"cameras/camera_{side}_hd720.json")
         assert p["source_camera"] == "head_camera_" + side
         assert p["video_source_crop_profile"] == "stereo_outer_square_v1"
+
+
+def test_reset_matches_proven_gr00t_deterministic_flags(monkeypatch):
+    import os
+    import random
+
+    import torch
+
+    from determinism import seed_everything
+
+    old = (
+        torch.are_deterministic_algorithms_enabled(),
+        torch.is_deterministic_algorithms_warn_only_enabled(),
+        torch.backends.cudnn.deterministic,
+        torch.backends.cudnn.benchmark,
+        random.getstate(),
+        np.random.get_state(),
+        torch.get_rng_state(),
+    )
+    calls = []
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", lambda seed: calls.append(seed))
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    try:
+        seed_everything(123)
+        first = (random.random(), float(np.random.rand()), torch.randn(3))
+        seed_everything(123)
+        assert random.random() == first[0] and float(np.random.rand()) == first[1]
+        torch.testing.assert_close(torch.randn(3), first[2], rtol=0, atol=0)
+        assert torch.are_deterministic_algorithms_enabled()
+        assert torch.is_deterministic_algorithms_warn_only_enabled()
+        assert torch.backends.cudnn.deterministic and not torch.backends.cudnn.benchmark
+        assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
+        assert calls and set(calls) == {123}
+    finally:
+        torch.use_deterministic_algorithms(old[0], warn_only=old[1])
+        torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = old[2:4]
+        random.setstate(old[4])
+        np.random.set_state(old[5])
+        torch.set_rng_state(old[6])

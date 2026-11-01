@@ -1,0 +1,23 @@
+{
+  "runtime_environment_assignments_identical": 60,
+  "controller_contract_camera_byte_identical": {
+    "humanoidverse/deploy_gripper/groot_spatial_vla_receding_v2_control.py": true,
+    "humanoidverse/utils/g1_spatial_vla_receding_v2_contract.py": true,
+    "humanoidverse/deploy_gripper/real_deploy_camera.py": true
+  },
+  "scoring_functions_AST_equal_after_import_alias_sort": [
+    "_latest_rollout_pair",
+    "_score_case",
+    "main"
+  ],
+  "differences": [
+    "native model service uses loopback TCP worker plus ZMQ bridge",
+    "native checkpoint inspectors replace GR00T-specific layout checks",
+    "immutable suite/source hashes and per-process readiness",
+    "third-person replay display replaces dual-view display"
+  ],
+  "core_semantics": "same controller, reference buffer, query scheduling, scene/camera installation, tracker environment and authored physical scorer",
+  "new_gpu_rollout_not_run": true,
+  "original_GR00T_determinism_helper_AST_equal": true,
+  "runtime_shell_byte_identical": true
+}

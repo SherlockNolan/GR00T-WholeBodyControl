@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import random
 import socket
 import time
 from pathlib import Path
@@ -43,8 +42,7 @@ def main():
         return
     if args.port is None or args.audit_dir is None:
         parser.error("serving requires --port and --audit-dir")
-    import torch
-
+    from determinism import seed_everything
     from native_policy import Policy
 
     policy = Policy(metadata, args)
@@ -69,11 +67,7 @@ def main():
                     try:
                         if request["endpoint"] == "reset":
                             seed = int(request["seed"])
-                            random.seed(seed)
-                            np.random.seed(seed)
-                            torch.manual_seed(seed)
-                            if torch.cuda.is_available():
-                                torch.cuda.manual_seed_all(seed)
+                            seed_everything(seed)
                             policy.reset(seed)
                             request_index = 0
                             send(peer, dict(evaluation_seed=seed, reset=True, backbone=backbone))

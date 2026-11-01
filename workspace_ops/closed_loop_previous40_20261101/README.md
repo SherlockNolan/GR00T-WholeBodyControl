@@ -114,3 +114,13 @@ suite changes under an old output. MuJoCo and Isaac shading remain different.
 
 CPU regression tests and their scope are recorded in `VALIDATION.json`. They
 are not a new pretrained-model GPU rollout success-rate measurement.
+
+## GR00T parity recheck
+
+`GR00T_PARITY_RECHECK.json` records that the controller, contract and camera
+source are byte-identical to the runnable GR00T baseline; all60 simulator
+environment assignments match, and scoring function ASTs match after import
+alias sorting. The runtime shell is unchanged. Reset uses the original GR00T
+`seed_everything`, including CUDA/cuDNN deterministic settings. The service
+transport/checkpoint inspectors and audit files are the adapted portions.
+This source/CPU check is not a new full GPU physical rollout comparison.
