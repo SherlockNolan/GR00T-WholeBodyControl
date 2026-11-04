@@ -1,0 +1,34 @@
+{
+  "canonical": "gr00t latest Workhorse 2026-11-04",
+  "source_evaluation": "workhorse_rtc_guided_eval10_20261104",
+  "implementation": "native_flow_inpaint_c2_full_overlap",
+  "source_controller": "workhorse_left800_latest_eval10_20261104/workhorse_controller.py",
+  "matched_actual_h200_files": {
+    "inference_code/gr00t/model/modules/g1_workhorse.py": {
+      "sha256": "7f9f3bdfc32c66b57d5acf59524a00ea981592db34fac6946cdab2211f8dc4e6",
+      "bytes": 9889
+    },
+    "inference_code/gr00t/model/modules/g1_workhorse_rtc.py": {
+      "sha256": "4023082adebc416c94b5727f3b8fc33738a276ecbcb2bc58a771e02b6225d63f",
+      "bytes": 2683
+    },
+    "inference_code/gr00t/policy/g1_workhorse_runtime.py": {
+      "sha256": "ef5ad32061dfcd4b997c59dc3160abb53da398a710223a2ebfb7918d3ac61a8d",
+      "bytes": 13058
+    },
+    "workhorse_controller.py": {
+      "sha256": "bc26ad7e479c8197751a537e5c80965e0ba6ab8319320c058274816d5f0974cf",
+      "bytes": 9413
+    },
+    "workhorse_contract.py": {
+      "sha256": "b2b63db67abc038bb65361d06bfa485d41aea4afd2b697cf2614ebf61cd9eb3d",
+      "bytes": 1662
+    }
+  },
+  "prior_actual_gr00t_eval": {
+    "successes": 4,
+    "total": 10,
+    "runtime_invalid": 0
+  },
+  "new_native_backbone_physics_tested": false
+}

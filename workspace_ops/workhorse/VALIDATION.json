@@ -1,0 +1,130 @@
+{
+  "passed": true,
+  "contract_tests": {
+    "tests": 17,
+    "failures": 0,
+    "errors": 0,
+    "passed": true,
+    "actual_dit": true,
+    "device": "cpu",
+    "full_vlm_training_tested": false,
+    "physical_rollout_tested": false,
+    "contract": {
+      "version": "g1-workhorse-camera-sixpoint-v4",
+      "state_frames": 13,
+      "state_period": 0.1,
+      "image_frames": 4,
+      "image_period": 0.3,
+      "horizon": 45,
+      "action_period": 0.02,
+      "inference_steps": 10,
+      "links": 6,
+      "extra_controls": 20,
+      "replan_period": 0.3
+    }
+  },
+  "augmentation_tests": {
+    "passed": true,
+    "tests": 16,
+    "failures": 0,
+    "errors": 0
+  },
+  "native_adapters": {
+    "transformers_5_1_0": {
+      "tests": 4,
+      "passed": true
+    },
+    "psi0_transformers_4_57_0": {
+      "tests": 4,
+      "passed": true
+    },
+    "pi05_transformers_4_53_2": {
+      "tests": 3,
+      "passed": true
+    }
+  },
+  "evaluation_interfaces": {
+    "tests": 5,
+    "passed": true,
+    "native_tracker_15_tick_delay": true,
+    "persistent_scaler_identical_pixels": 6
+  },
+  "real_processors": {
+    "psi": {
+      "passed": true,
+      "shapes": {
+        "input_ids": [
+          1,
+          917
+        ],
+        "attention_mask": [
+          1,
+          917
+        ],
+        "pixel_values": [
+          3200,
+          1536
+        ],
+        "image_grid_thw": [
+          8,
+          3
+        ]
+      }
+    },
+    "pi": {
+      "passed": true,
+      "shapes": {
+        "images": [
+          1,
+          8,
+          3,
+          224,
+          224
+        ],
+        "input_ids": [
+          1,
+          512
+        ],
+        "attention_mask": [
+          1,
+          512
+        ]
+      }
+    }
+  },
+  "pretrained_topology": {
+    "passed": true,
+    "psi_native_parameters": 625,
+    "pretrained_dit_tensors": 456,
+    "metadata_only": true,
+    "device": "meta",
+    "full_weights_loaded": false
+  },
+  "scoped_precommit": {
+    "Isaac-GR00T-spatial-g1": {
+      "passed": true,
+      "files": 74,
+      "log": "Isaac-GR00T-spatial-g1_precommit_scope_0.log",
+      "uv_lock": "skipped: no dependency manifest/lockfile changes"
+    },
+    "Psi0-spatial-g1": {
+      "passed": true,
+      "files": 57,
+      "log": "Psi0-spatial-g1_precommit_scope_0.log",
+      "uv_lock": "skipped: no dependency manifest/lockfile changes"
+    },
+    "OpenPI-spatial-g1": {
+      "passed": true,
+      "files": 57,
+      "log": "OpenPI-spatial-g1_precommit_scope_0.log",
+      "uv_lock": "skipped: no dependency manifest/lockfile changes"
+    }
+  },
+  "full_repository_lint": "Existing unrelated legacy Psi0/OpenPI violations; all-files attempted, unrelated autofixes restored; release files pass.",
+  "architecture_only_new_native_models": true,
+  "full_native_vlm_weight_load_tested": false,
+  "new_physical_rollouts_tested": false,
+  "new_training_started": false,
+  "device": "cpu",
+  "prior_gr00t_physics_evidence": "source_provenance.json"
+}

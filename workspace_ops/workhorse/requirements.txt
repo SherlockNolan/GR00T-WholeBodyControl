@@ -1,0 +1,11 @@
+# Additional Workhorse dependencies. Install the repository's native environment first.
+# Deliberately do not change torch / transformers / the native OpenPI patches here.
+diffusers==0.37.1
+msgpack>=1.0
+msgpack-numpy==0.4.8
+pyzmq>=25
+numpy>=1.26,<2.0
+scipy>=1.11
+# Keep the existing native OpenCV package/version; do not install a second cv2 distribution.
+sentencepiece>=0.2
+# Optional metrics: install swanlab to use --swanlab-project.

@@ -1,0 +1,26 @@
+{
+  "hidden_size": 1024,
+  "backbone_embedding_dim": 2048,
+  "max_num_embodiments": 32,
+  "num_timestep_buckets": 1000,
+  "use_vlln": true,
+  "diffusion_model_cfg": {
+    "attention_head_dim": 48,
+    "dropout": 0.2,
+    "final_dropout": true,
+    "interleave_self_attention": true,
+    "norm_type": "ada_norm",
+    "num_attention_heads": 32,
+    "num_layers": 32,
+    "output_dim": 1024,
+    "positional_embeddings": null
+  },
+  "input_embedding_dim": 1536,
+  "use_g1_workhorse_head": true,
+  "max_state_dim": 78,
+  "state_history_length": 13,
+  "max_action_dim": 74,
+  "action_horizon": 45,
+  "num_inference_timesteps": 10,
+  "g1_workhorse_camera_reference": "left_optical"
+}

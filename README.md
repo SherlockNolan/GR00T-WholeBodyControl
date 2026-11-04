@@ -1,3 +1,5 @@
+> Latest G1 Workhorse training, native backbone adapters, deployment and closed-loop evaluation: [workspace_ops/workhorse](workspace_ops/workhorse/README.md). Older previous40 entrypoints remain historical.
+
 <div align="center">
 
   <img src="media/header_compress.png" width="800" alt="NVIDIA Isaac GR00T N1.7 Header">

@@ -1,0 +1,8 @@
+line-length = 100
+[lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]
+
+[lint.per-file-ignores]
+"serve.py" = ["E402"]
+"evaluate.py" = ["E402"]

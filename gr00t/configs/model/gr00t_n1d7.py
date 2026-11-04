@@ -70,6 +70,12 @@ class Gr00tN1d7Config(PretrainedConfig):
     use_percentiles: bool = True
     use_relative_action: bool = False
 
+    # Opt-in camera-frame Workhorse-style head; legacy checkpoints default off.
+    use_g1_workhorse_head: bool = False
+    g1_workhorse_camera_reference: str = "left_optical"
+    g1_workhorse_calibration_sha256: str = ""
+    g1_workhorse_normalization_sha256: str = ""
+
     # Action head configuration parameters
     max_state_dim: int = 132  # Default from state_shape
     max_action_dim: int = 132  # Default from action_shape
