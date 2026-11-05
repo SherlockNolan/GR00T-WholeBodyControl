@@ -265,3 +265,19 @@ def test_pi05_native_image_scaling_and_precision():
     model.apply_native_precision()
     assert pali.vision_tower.vision_model.embeddings.patch_embedding.weight.dtype == torch.float32
     assert pali.multi_modal_projector.linear.weight.dtype == torch.bfloat16
+
+
+def test_psi0_backbone_matches_native_hidden_recorder():
+    torch.manual_seed(23)
+    model = CameraNativeModel(tiny_config("psi0")).eval()
+    inputs = batch("psi0")
+    with torch.no_grad():
+        native = model.vlm(
+            **inputs["vlm_inputs"],
+            output_hidden_states=True,
+            return_dict=True,
+            use_cache=False,
+            logits_to_keep=torch.empty(0, dtype=torch.long),
+        ).hidden_states[-1]
+        actual = model.backbone(inputs)["backbone_features"]
+    torch.testing.assert_close(actual, native.float(), rtol=0, atol=0)

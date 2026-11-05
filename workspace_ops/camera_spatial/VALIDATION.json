@@ -4,7 +4,7 @@
   "objective_ast_identical_to_gr00t": true,
   "passed_test_executions": {
     "gr00t_shared": 35,
-    "psi0_native": 37,
+    "psi0_native": 38,
     "pi05_native": 40,
     "gr00t_native_head": 13
   },
@@ -14,5 +14,6 @@
   "full_scale_psi0_pi05_gpu_training_verified": false,
   "closed_loop_verified": false,
   "current_gr00t_sustained_injection_target_verified": false,
-  "live_training_restarted": false
+  "live_training_restarted": false,
+  "psi0_frozen_hidden_recorder_exact_match": true
 }

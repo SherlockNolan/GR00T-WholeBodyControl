@@ -155,12 +155,16 @@ class CameraNativeModel(PreTrainedModel):
         self.vlm.eval()
         with torch.no_grad():
             if self.config.backbone_kind == "psi0":
-                result = self.vlm.model(
-                    **values, output_hidden_states=True, return_dict=True, use_cache=False
+                result = self.vlm(
+                    **values,
+                    output_hidden_states=True,
+                    return_dict=True,
+                    use_cache=False,
+                    logits_to_keep=torch.empty(0, dtype=torch.long, device=self.device),
                 )
                 return BatchFeature(
                     data=dict(
-                        backbone_features=result.last_hidden_state.float(),
+                        backbone_features=result.hidden_states[-1].float(),
                         backbone_attention_mask=values["attention_mask"].bool(),
                     )
                 )
