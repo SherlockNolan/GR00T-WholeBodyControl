@@ -1,4 +1,4 @@
-"""Exact physical-unit15% temporal objective extracted from the active GR00T head."""
+"""Unified detached previous/GT trajectory; identical to active GR00T math."""
 
 import torch
 import torch.nn.functional as F
@@ -15,20 +15,62 @@ from .temporal import _spatial_increment, budget_temporal_loss
 
 
 def consistency_weights(*, device=None):
-    """C2 rise0.1->1 over ticks0..14, then fall to0 at30; GT enters at15."""
+    """Previous blend: one at ticks0..14, C2 fall to zero at30, then zero."""
     t = torch.arange(45, device=device, dtype=torch.float32)
 
     def smooth(x):
         x = x.clamp(0, 1)
         return x**3 * (10 - 15 * x + 6 * x**2)
 
-    return torch.where(t <= 14, 0.1 + 0.9 * smooth(t / 14), 1 - smooth((t - 14) / 16))
+    return 1 - smooth((t - 14) / 16)
 
 
 def gt_supervision_weights(*, device=None):
-    """No direct GT before15; complementary C2 rise over the editable overlap."""
-    tick = torch.arange(45, device=device)
-    return torch.where(tick < 15, 0.0, 1 - consistency_weights(device=device))
+    """GT blend coefficient, not a second loss mask: zero before15, one at30."""
+    return 1 - consistency_weights(device=device)
+
+
+def sample_paired_flow_time(sample_time, inputs, batch_size, device, dtype):
+    """Share diffusion progress across [first queries, following queries].
+
+    Noise remains independently sampled for every observation. This clock is
+    unrelated to the physical15-tick offset between the paired queries.
+    """
+    count = int(inputs.get("g1_spatial_consistency_pair_count", 0))
+    if count and batch_size != 2 * count:
+        raise ValueError("Paired flow time requires exactly2*pair_count observations")
+    time = sample_time(count or batch_size, device, dtype)
+    return torch.cat((time, time)) if count else time
+
+
+@torch.no_grad()
+def blended_supervision_trajectory(gt, inputs):
+    """Freeze the single physical target BEFORE evaluating the model.
+
+    camera_previous is the actual input after camera transport and forward
+    random walk. The prefix follows that perturbed plan, then recovers toward
+    clean GT with the same C2 coefficient; do not substitute its clean baseline.
+    Bootstrap, dropout and invalid feedback use GT, never zero-padded targets.
+    Quaternion interpolation follows the shortest SO(3) arc, including q/-q.
+    """
+    if gt.shape[1:] != (45, 62):
+        raise ValueError("Unified supervision requires45x62 physical actions")
+    previous = inputs["camera_previous"].detach().float()
+    valid = inputs["camera_previous_valid"].detach() > 0.5
+    if previous.shape != (len(gt), 30, 62) or valid.shape != (len(gt), 30):
+        raise ValueError("Unified supervision requires matched previous30 and mask")
+    if not torch.isfinite(gt).all() or not torch.isfinite(previous).all():
+        raise ValueError("Non-finite supervision reference")
+    weights = consistency_weights(device=gt.device)[None, :30] * valid.float()
+    target = gt.detach().float().clone()
+    target[:, :30] = torch.lerp(target[:, :30], previous, weights[..., None])
+    qgt = normalize_quat_xyzw(gt[:, :30, 18:42].float().reshape(len(gt), 30, 6, 4))
+    qprev = normalize_quat_xyzw(previous[..., 18:42].reshape(len(gt), 30, 6, 4))
+    delta = so3_relative_log_xyzw(qgt, qprev)
+    target[:, :30, 18:42] = so3_integrate_quat_xyzw(qgt, weights[..., None, None] * delta).flatten(
+        -2
+    )
+    return target, weights
 
 
 def weighted_action_mse(error, valid, weights, sample_weight):
@@ -59,11 +101,10 @@ def transform_camera_action(action, from_position, from_quaternion, to_position,
 
 
 def paired_previous_reference(physical, inputs, reference, valid):
-    """Native collator layout [first queries, following queries], shift15.
+    """Historical diagnostic transport; NOT used by the unified forward.
 
-    Detached first-query predictions supply following-query consistency in the
-    following camera frame. Actual cache feedback takes precedence; dropout
-    keeps its clean GT reference and disabled previous-valid mask.
+    Retained for replaying prior transport tests. A same-forward prediction
+    cannot redefine a target that must be fixed before flow interpolation.
     """
     if "g1_spatial_consistency_pair_count" not in inputs:
         return reference, valid
@@ -144,11 +185,12 @@ def trajectory_error(pred, target, valid, weights, *, orders, scales=None, sampl
 
 class CameraSpatialObjective:
     def _rotation_source(self, inputs):
-        # Preserve the original Spatial SO(3) source: actual current six-point
-        # rotations plus ONE latent perturbation per point shared over time.
-        # Independent per-tick rotation noise would inject artificial jitter.
+        # Match the historical identity-source Spatial profile in BOTH train
+        # and inference. Measured rotations remain visible as state tokens;
+        # they are not multiplied into this generative source a second time.
         state = inputs["state"].float()
-        base = normalize_quat_xyzw(state[:, -1, 38:62].reshape(len(state), 1, 6, 4))
+        base = state.new_zeros(len(state), 1, 6, 4)
+        base[..., 3] = 1.0
         base = base.expand(-1, 45, -1, -1)
         sigma = float(getattr(self.config, "g1_spatial_rotation_base_noise_std_rad", 0.5))
         noise = sigma * torch.randn(len(state), 1, 6, 3, device=state.device)
@@ -157,10 +199,19 @@ class CameraSpatialObjective:
     def forward(self, backbone_output, inputs):
         self.set_frozen_modules_to_eval_mode()
         backbone, context = self._context(backbone_output, inputs)
-        gt = inputs["action"].float()
-        if gt.shape[1:] != (45, 62) or not torch.isfinite(gt).all():
+        clean_gt = inputs["action"].detach().float()
+        if clean_gt.shape[1:] != (45, 62) or not torch.isfinite(clean_gt).all():
             raise ValueError("Clean GT must be45x62")
-        time = self.sample_time(len(gt), gt.device, gt.dtype)
+        offset, scale = (
+            inputs["camera_action_offset"].float()[:, None],
+            inputs["camera_action_scale"].float()[:, None],
+        )
+        clean_target = clean_gt * scale + offset
+        target, previous_weights = blended_supervision_trajectory(clean_target, inputs)
+        gt = (target - offset) / scale
+        # Quaternions are an identity-normalized modality in the Spatial ABI.
+        gt[..., 18:42] = target[..., 18:42]
+        time = sample_paired_flow_time(self.sample_time, inputs, len(gt), gt.device, gt.dtype)
         noise = torch.randn_like(gt)
         q0 = self._rotation_source(inputs)
         qgt = normalize_quat_xyzw(gt[..., 18:42].reshape(len(gt), 45, 6, 4))
@@ -177,17 +228,13 @@ class CameraSpatialObjective:
         estimate[..., 42:] += remain * pred["extra_control_target"].float()
         rv = pred["future_heading_key_rot"].float().reshape(len(gt), 45, 6, 3)
         estimate[..., 18:42] = so3_integrate_quat_xyzw(qt, remain[..., None] * rv).flatten(-2)
-        offset, scale = (
-            inputs["camera_action_offset"].float()[:, None],
-            inputs["camera_action_scale"].float()[:, None],
-        )
-        physical, target = estimate * scale + offset, gt * scale + offset
+        physical = estimate * scale + offset
         valid = inputs["action_mask"].bool().all(-1)
         sample_weight = inputs.get("camera_sample_weight", gt.new_ones(len(gt))).float()
-        gt_weights = gt_supervision_weights(device=gt.device)
+        all_ticks = torch.ones(45, device=gt.device)
 
-        def mse(v, *, direct=True):
-            weights = gt_weights if direct else torch.ones_like(gt_weights)
+        def mse(v, *, weights=None):
+            weights = all_ticks if weights is None else weights
             return weighted_action_mse(v, valid, weights, sample_weight)
 
         p, r = (
@@ -217,25 +264,14 @@ class CameraSpatialObjective:
             physical,
             target,
             valid,
-            torch.ones(45, device=gt.device),
+            all_ticks,
             orders=(1, 2),
             sample_weight=sample_weight,
         )
-        previous = inputs["camera_previous_reference"].detach().float()
-        reference = target.detach().clone()
-        reference[:, :30] = previous
-        pv = torch.zeros_like(valid)
-        pv[:, :30] = inputs["camera_previous_valid"] > 0.5
-        reference, pv = paired_previous_reference(physical, inputs, reference, pv)
-        cross, cm = trajectory_error(
-            physical,
-            reference,
-            valid & pv,
-            consistency_weights(device=gt.device),
-            orders=(0, 1, 2),
-            sample_weight=sample_weight,
-        )
-        raw = 0.00504118762977 * within + 0.01 * cross
+        # Cross-query continuity is now encoded in target itself. Do not
+        # replace it with this same forward's noisy endpoint prediction or
+        # add a second, competing previous-only position/derivative objective.
+        raw = 0.00504118762977 * within
         temporal, factor = budget_temporal_loss(primary, raw, 1, max_total_fraction=0.15)
         loss = primary + temporal
 
@@ -253,7 +289,6 @@ class CameraSpatialObjective:
             "loss/physical/wrist": wrist.detach(),
             "loss/physical/finger": finger.detach(),
             "loss/temporal/within_raw": within.detach(),
-            "loss/temporal/cross_raw": cross.detach(),
             "loss/temporal/weighted": temporal.detach(),
             "metric/temporal/fraction": temporal.detach() / loss.detach().clamp_min(1e-12),
             "metric/temporal/budget_factor": factor.detach(),
@@ -262,14 +297,33 @@ class CameraSpatialObjective:
         }
         metrics.update(
             {
-                "metric/pose_rmse_m": mse(p - r, direct=False).detach().sqrt(),
-                "metric/rotation_rmse_rad": (mse(angle, direct=False).detach() * 3).sqrt(),
-                "metric/wrist_rmse_rad": mse(physical[..., 42:48] - target[..., 42:48])
+                # Accuracy metrics stay referenced to clean GT so a biased
+                # previous target cannot make the reported task error vanish.
+                "metric/pose_rmse_m": mse(physical[..., :18] - clean_target[..., :18])
                 .detach()
                 .sqrt(),
-                "metric/finger_rmse_rad": mse(physical[..., 48:] - target[..., 48:])
+                "metric/rotation_rmse_rad": (
+                    mse(
+                        so3_relative_log_xyzw(
+                            normalize_quat_xyzw(
+                                clean_target[..., 18:42].reshape(len(gt), 45, 6, 4)
+                            ),
+                            qp,
+                        )
+                    ).detach()
+                    * 3
+                ).sqrt(),
+                "metric/wrist_rmse_rad": mse(physical[..., 42:48] - clean_target[..., 42:48])
                 .detach()
                 .sqrt(),
+                "metric/finger_rmse_rad": mse(physical[..., 48:] - clean_target[..., 48:])
+                .detach()
+                .sqrt(),
+                "metric/target/rotation_rmse_rad": (mse(angle).detach() * 3).sqrt(),
+                "metric/target/pose_rmse_m": mse(p - r).detach().sqrt(),
+                "metric/target/previous_weight": (previous_weights.sum(dim=1) / 45 * sample_weight)
+                .mean()
+                .detach(),
                 "metric/previous/dropout_fraction": fraction(inputs["camera_previous_source"] == 1),
                 "metric/previous/gt_fraction": fraction(inputs["camera_previous_source"] == 3),
             }
@@ -280,7 +334,6 @@ class CameraSpatialObjective:
                 & (inputs["camera_previous_source"] != 0)
             )
         metrics.update({"loss/within/" + k: v for k, v in wm.items()})
-        metrics.update({"loss/cross/" + k: v for k, v in cm.items()})
         return BatchFeature(data=dict(loss=loss, loss_metrics=metrics))
 
     @torch.no_grad()

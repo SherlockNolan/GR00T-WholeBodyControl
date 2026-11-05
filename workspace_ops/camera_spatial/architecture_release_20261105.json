@@ -1,0 +1,22 @@
+{
+  "recipe": "camera-pairs-identity-blended-reference15-temporal15-v4",
+  "approved_active_gr00t_head_sha256": "c4349717f17bc1b0271182d95bd157fdb4500f97347c99f15485ec5d934c922f",
+  "shared_objective_sha256": "68a44cfa4c70fc86cb3bb03f1ade51f93edaed0f40cc3b8060520c06f30dc16f",
+  "state_history_frames": 3,
+  "image_frames_per_eye": 3,
+  "state_dim": 85,
+  "previous_steps": 30,
+  "action_horizon": 45,
+  "action_dim": 62,
+  "denoising_steps": 4,
+  "rtc": false,
+  "temporal_max_total_fraction": 0.15,
+  "rotation_source": "identity_plus_so3_noise",
+  "rotation_noise_std_rad_per_axis": 0.5,
+  "paired_flow_time": true,
+  "previous_target": "actual perturbed input",
+  "supervision": "previous0:15,C2blend15:30,GT30:45",
+  "producer_throughput_accepted": false,
+  "publication_scope": "architecture_and_matching_native_training_inference",
+  "weights_included": false
+}

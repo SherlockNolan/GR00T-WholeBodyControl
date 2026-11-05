@@ -24,14 +24,23 @@ previous40, RTC, Workhorse and13-state/4-image profiles remain separate.
 
 ## Loss and previous mix
 
-Original physical-unit position/relative-position/wrist/finger losses and SO3
-rotation flow/endpoint losses are active; the withdrawn empirical per-channel
-loss normalization is OFF. I/O affine normalization remains active.
-Direct GT pose/joint loss is zero on ticks0–14 and rises from15 as previous
-agreement falls. GT velocity/acceleration errors apply over the entire query.
-Cross-query agreement compares predicted trajectories at the same world times.
-One detached scale caps combined temporal loss at15% of the final loss; there is
-no extra zero-velocity or independent continuity penalty.
+The flow, reconstructed endpoint, velocity and acceleration terms share one
+immutable detached trajectory, constructed before the model forward:
+
+- Ticks0–14 follow the actual previous condition AFTER random-walk noise or
+  predicted-cache binding; invalid/bootstrap/dropout previous falls back to GT.
+- Ticks15–29 use a C2/quintic transition from that previous toward clean GT;
+  ticks30–44 use clean GT. Rotations interpolate along the shortest SO(3) arc.
+- Euclidean flow uses the native Gaussian source. Rotations start from identity
+  plus0.5rad/axis tangent noise in both training and inference. Paired queries
+  share flow time t, while their Gaussian and SO(3) noise remain independent.
+- The original physical-unit position/relative-position, SO(3) flow/endpoint,
+  wrist and finger primary terms remain. Velocity/acceleration track the same
+  blended trajectory across the full query. No separate competing cross-query
+  positional/derivative target is added. Temporal loss stays capped at15% of
+  total loss; I/O normalization remains and empirical loss normalization is off.
+- Accuracy metrics remain against clean GT, with separate target metrics. A
+  biased previous therefore cannot make the reported clean-GT error disappear.
 
 Previous categories are model10%, dropout10%, random-walk50%, cleanGT30%.
 Before step5000 the model branch falls back to GT. Missing, expired or invalid
@@ -137,3 +146,30 @@ has NOT passed sustained10% acceptance at publication time. Measure actual
 transition. Process liveness, planned ratios and cache file counts are not proof.
 A learned run continues through completion unless the owner stops it; cache/load
 monitoring must never terminate the learner.
+
+
+## 2026-11-05 identity/blended-reference architecture release
+
+Recipe: `camera-pairs-identity-blended-reference15-temporal15-v4`. This update
+ships the model/training mathematics validated in the current H200 GR00T
+continuation, with identical objective mathematics in the native Psi0 action
+transformer and Pi0.5 Gemma expert. Inference calls the same rotation-source
+function as training. Keep each native pretrained encoder/decoder, precision,
+resize and calibrated camera-SE3 world-recovery path.
+
+Use checkpoints trained with this recipe together with this source version.
+Older checkpoints need their matching historical code or an explicit training
+migration. Same tensor shapes alone do not establish identical flow semantics.
+
+The producer and exact-demand sampler in this release retain the previous
+published baseline. The H200 shard/cohort/throughput experiment has not reached
+its10%actual-injection acceptance target and is not advertised as fixed here.
+Missing/expired feedback remains honest GT fallback. The H200 operator-specific
+21k→60k inherited-LR continuation is recorded separately from the default50k
+fresh-training example; do not change an existing scheduler by merely changing
+its max-steps argument.
+
+Validation covers native CPU forward/backward/checkpoint reload and geometric
+contracts. It is not a claim of full-scale Psi0/Pi0.5 training or physical
+closed-loop success for the new recipe. No weights, data, credentials or
+machine-specific job controllers are included.

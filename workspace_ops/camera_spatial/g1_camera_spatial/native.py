@@ -44,6 +44,7 @@ class CameraNativeConfig(PretrainedConfig):
         self.native_head_config = native_head_config or {}
         self.g1_camera_spatial_contract = CONTRACT.to_dict()
         self.g1_spatial_rotation_base_noise_std_rad = 0.5
+        self.g1_spatial_rotation_flow_reference = "identity"
         self.use_g1_camera_spatial_head = True
         self.use_g1_workhorse_head = False
         self.max_state_dim = 85

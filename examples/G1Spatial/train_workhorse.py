@@ -121,7 +121,7 @@ def main():
             (args.output / "camera_spatial_loss_normalization.json").write_text(
                 json.dumps(
                     dict(
-                        recipe="camera-pairs-physical-executed15-temporal15-v3",
+                        recipe="camera-pairs-identity-blended-reference15-temporal15-v4",
                         empirical_loss_normalization=False,
                         temporal_scaling="original fixed physical tolerances",
                         temporal_cap=0.15,
@@ -186,17 +186,17 @@ def main():
         logic="workhorse_backward_history_plus_joint_sensing",
         legacy_state_noise=False,
         previous_noise=False,
-        clean_future_targets=True,
+        clean_future_targets=not args.camera_spatial,
         clean_current_camera_and_geometry=not args.camera_spatial,
         clean_actual_camera_anchor=True,
     )
 
     if args.camera_spatial:
-        LOSS_RECIPE = "camera-pairs-physical-executed15-temporal15-v3"
+        LOSS_RECIPE = "camera-pairs-identity-blended-reference15-temporal15-v4"
         loss_path = args.output / "camera_spatial_loss_normalization.json"
         from gr00t.data.camera_spatial_feedback import save_json
 
-        if not loss_path.exists():
+        if not loss_path.exists() or json.loads(loss_path.read_text()).get("recipe") != LOSS_RECIPE:
             save_json(
                 loss_path,
                 dict(
@@ -216,8 +216,13 @@ def main():
             query_pairs=not args.single_query,
             global_query_pairs=args.global_batch_size if not args.single_query else None,
             global_query_observations=args.global_batch_size * (1 if args.single_query else 2),
-            direct_gt_start_tick=15,
-            gt_velocity_acceleration="entire query including ticks0-14",
+            gt_blend_start_tick=15,
+            gt_blend_full_tick=30,
+            derivative_reference="same detached previous-to-GT blended trajectory",
+            supervision_reference="previous0:15,C2blend15:30,GT30:45",
+            previous_target_source="actual input after random walk or model-cache binding",
+            paired_flow_time=True,
+            rotation_flow_source="identity",
             independent_continuity_loss=False,
         )
         if not args.feedback_root and not args.no_augmentation:
@@ -307,7 +312,7 @@ def main():
 
         restored = restore_saved_backbone_precision(model, args.resume_from_checkpoint)
         for config in (model.config, model.action_head.config):
-            config.g1_camera_loss_recipe = "camera-pairs-physical-executed15-temporal15-v3"
+            config.g1_camera_loss_recipe = "camera-pairs-identity-blended-reference15-temporal15-v4"
             config.g1_spatial_unified_temporal_max_total_fraction = 0.15
         migration = dict(
             resume=str(args.resume_from_checkpoint),

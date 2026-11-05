@@ -351,8 +351,8 @@ def test_native_dit_backward_inference_save_reload(tmp_path, alternate):
     torch.manual_seed(9)
     torch.testing.assert_close(action, other.get_action(bb, batch).action_pred)
     w = consistency_weights()
-    assert w[0] == 0.1 and w[14] == 1 and w[15] < 1 and not w[30:].any()
-    assert (w[1:15] >= w[:14]).all() and (w[15:31] <= w[14:30]).all()
+    assert (w[:15] == 1).all() and w[15] < 1 and not w[30:].any()
+    assert (w[15:31] <= w[14:30]).all()
 
 
 def test_history_augmentation_bridge_preserves_gt_and_current_anchor():

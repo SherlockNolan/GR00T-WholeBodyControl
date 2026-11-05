@@ -34,15 +34,17 @@ fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 
 
-def test_direct_gt_is_off_before15_but_derivatives_cover_entire_query():
+def test_blend_coefficients_are_not_a_prefix_loss_mask():
     gt = gt_supervision_weights()
     previous = consistency_weights()
     assert not gt[:15].any()
     assert gt[15] > 0 and previous[15] > 0
     torch.testing.assert_close(gt[15:] + previous[15:], torch.ones(30))
     error = torch.ones(2, 45, 18, requires_grad=True)
-    weighted_action_mse(error, torch.ones(2, 45), gt, torch.ones(2)).backward()
-    assert not error.grad[:, :15].any() and error.grad[:, 16:].abs().sum() > 0
+    # The new target already includes previous at the prefix; its supervision
+    # is active there, instead of reusing the GT blend coefficient as a mask.
+    weighted_action_mse(error, torch.ones(2, 45), torch.ones(45), torch.ones(2)).backward()
+    assert error.grad[:, :15].abs().sum() > 0 and error.grad[:, 16:].abs().sum() > 0
     clean = torch.tensor(build_sample(fixture.episode(), 1.2)["action"])[None]
     prediction = clean.clone()
     prediction[0, 5, 0] += 0.02
