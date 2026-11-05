@@ -98,7 +98,7 @@ CUDA_VISIBLE_DEVICES="$CACHE_GPU" python workspace_ops/camera_spatial/produce_pr
 `PRODUCER_BATCH=96` was exercised on the current H200 GR00T producer; it is not
 an established safe batch for other GPUs or native decoders. For an explicitly
 approved shared GPU add `--memory-fraction 0.5`, preserving other users' jobs.
-The producer raises its FD soft limit up to8192, bounds mmap/geometry LRUs and
+The producer raises its FD soft limit up to32768, bounds mmap/geometry LRUs and
 uses at most8 read threads. `CAMERA_PRODUCER_WORKERS` can lower that resource
 setting. Batch resources may be changed atomically through a JSON file named by
 `CAMERA_PRODUCER_RESOURCE_FILE` containing `{"batch_size": 96}`.
@@ -161,9 +161,9 @@ Use checkpoints trained with this recipe together with this source version.
 Older checkpoints need their matching historical code or an explicit training
 migration. Same tensor shapes alone do not establish identical flow semantics.
 
-The producer and exact-demand sampler in this release retain the previous
-published baseline. The H200 shard/cohort/throughput experiment has not reached
-its10%actual-injection acceptance target and is not advertised as fixed here.
+The architecture-only publication initially retained the previous producer.
+The subsequent injection release below supersedes that source baseline, with
+its measured injection ratios recorded separately from the configured target.
 Missing/expired feedback remains honest GT fallback. The H200 operator-specific
 21k→60k inherited-LR continuation is recorded separately from the default50k
 fresh-training example; do not change an existing scheduler by merely changing
@@ -173,3 +173,64 @@ Validation covers native CPU forward/backward/checkpoint reload and geometric
 contracts. It is not a claim of full-scale Psi0/Pi0.5 training or physical
 closed-loop success for the new recipe. No weights, data, credentials or
 machine-specific job controllers are included.
+
+
+## 2026-11-05 single-GPU demand-injection release
+
+This release packages the active H200 producer's same-checkpoint causal-prefix
+reuse, disk-tail continuation, bounded observation prefetch, indexed pruning,
+continuous lane cohorts, and exact episode-local query-shard forecasting.
+Sampling remains uniform over the unpadded epoch: each genuine query pair
+appears once, original padding/source draws are retained, no importance
+sampling or ready-query replacement. The shard profile is part of the run
+namespace. It changes locality/order, not dataset membership or batch size.
+
+Enable the provided32-episode profile BEFORE launching the learner; preserve
+that same environment for its producer. The provided origin0 is for fresh
+training. A planned mid-epoch migration must record the exact resume step as
+origin_step in a NEW profile/run/namespace, preserving the consumed prefix.
+Never edit the active run's profile or cache namespace in place.
+
+```bash
+export CAMERA_QUERY_SAMPLING_PROFILE="$PWD/workspace_ops/camera_spatial/sampler_profile.json"
+# Launch the normal train.py command from this README with this environment.
+# Once feedback_profile.json and the first usable ready checkpoint exist:
+CAMERA_PRODUCER_WORKERS=8 CAMERA_PRODUCER_SLICE_SECONDS=10 \
+CAMERA_PRODUCER_RESOURCE_FILE="$PWD/workspace_ops/camera_spatial/producer_resources.json" \
+CUDA_VISIBLE_DEVICES="$INJECTOR_GPU" python workspace_ops/camera_spatial/produce_previous.py \
+  --run "$RUN" --manifest "$MANIFEST" --batch-size 96 --request-budget 120000 \
+  --demand-lookahead-steps 4096 --memory-fraction 0.5
+```
+
+Select a permitted GPU and batch/memory budget for the actual machine. H200's
+measured batch96 is not a claim that every GPU can run96. The producer starts
+one CPU-only forecaster automatically. It validates every learner-rank slot,
+keeps at most11 upcoming shards/4096steps, and prioritizes service5 shards
+ahead. A stale45-second/64-step forecast falls back to native128-step demand.
+Only requested prefixes and causal dependencies are computed; no full-dataset
+cache. Same-checkpoint RAM/disk continuation never re-labels cache age. All
+namespace, identity, calibration, SO3/camera-frame and6500-step checks remain.
+The original10%model/10%drop/50%random-walk/30%GT mix,132pairs/264observations,
+loss recipe and optimizer settings are unchanged.
+
+For GR00T only, native per-image vision outputs and integer RoPE metadata can
+be reused; the sparse final decoder hook retains the native UNNORMALIZED
+recorder. First real fast-path calls verify RoPE/decoder equality against native
+outputs. Set CAMERA_VISION_MEMO, CAMERA_ROPE_INDEX_CPU or CAMERA_LAST_HIDDEN_ONLY
+to0 to disable each. Full language/action inference still runs on each causal
+query; no anchor/state/text/action feature memo or feature-compression prototype
+is enabled. Native Psi0 and Pi0.5 retain their own loaders/attention/resize and
+share the scheduler/prefix machinery, without these GR00T-only hooks.
+
+Publication observation on H200 at step23500: last500 steps actual injection
+7.5568%, last200 7.7140%, last100 7.4091%, no zero log points. Configured target
+remains10%; sustained9.5% acceptance and checkpoint-transition coverage have
+NOT been established by this observation. Source publication was explicitly
+requested; it must not be read as a throughput guarantee for other backbones.
+
+Run test_prefix_reuse.py, test_sharded_pairs.py, test_demand_producer.py and the
+existing contract/native tests. They cover same-model reuse, disk reload, model
+transition invalidation, world-camera alignment, prefetch bounds, missing tails,
+native recorder/RoPE behavior and exact sampler equality. Do not stop an admitted
+learner for load or injection fluctuations. No host-specific controllers,
+credentials, datasets or model weights are shipped.

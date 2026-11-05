@@ -13,14 +13,20 @@ import time
 from gr00t.data.camera_spatial_dataset import CameraSpatialDataset
 from gr00t.data.camera_spatial_feedback import FeedbackClockUnavailable, read_json_retry, save_json
 from gr00t.data.camera_spatial_pairs import CameraPairDemandSampler, CameraSpatialQueryPairs
+from gr00t.data.sharded_pair_order import forecast_through, sampling_contract
 
 
 class ExactDemandForecast:
-    def __init__(self, data, *, global_pairs, world_size, namespace, seed=42):
+    def __init__(self, data, *, global_pairs, world_size, namespace, seed=42, sampling=None):
         self.data = data
         self.pairs = CameraSpatialQueryPairs(data)
         self.sampler = CameraPairDemandSampler(
-            self.pairs, global_pairs=global_pairs, world_size=world_size, feedback=None, seed=seed
+            self.pairs,
+            global_pairs=global_pairs,
+            world_size=world_size,
+            feedback=None,
+            seed=seed,
+            sampling=sampling,
         )
         self.world_size = world_size
         self.namespace = namespace
@@ -43,6 +49,8 @@ class ExactDemandForecast:
             slot = read_json_retry(path)
             if slot["namespace"] != self.namespace:
                 raise ValueError("Foreign sampler namespace")
+            if slot.get("query_sampling", sampling_contract()) != self.sampler.sampling:
+                raise ValueError("Forecast query sampling contract differs from learner")
             epoch = slot["epoch"]
             if epoch not in self.signatures:
                 signatures = {}
@@ -122,6 +130,7 @@ def main():
         world_size=world,
         namespace=profile["namespace"],
         seed=profile.get("sampler_seed", 42),
+        sampling=profile.get("query_sampling"),
     )
     clock = Path(profile.get("control_root", profile["root"])) / "training_step.json"
     total = profile.get("training_max_steps", 50000)
@@ -134,14 +143,22 @@ def main():
             continue
         first = max(current, profile.get("injection_start_step", 5000))
         last = min(current + args.lookahead_steps, total)
+        if first < last and profile.get("query_sampling", {}).get("shard_episodes", 0):
+            last = forecast_through(forecast.sampler, first, last, shard_count=11)
         rows = forecast.requests(first, last) if first < last else []
+        service_from = first
+        if first < last and profile.get("query_sampling", {}).get("shard_episodes", 0):
+            service_from = forecast_through(forecast.sampler, first, last, shard_count=5)
         value = dict(
+            service_from_step=service_from,
             at=time.time(),
             namespace=profile["namespace"],
             published_step=current,
             through_step=min(current + args.lookahead_steps, total),
             lookahead_steps=args.lookahead_steps,
             model_fraction=0.1,
+            query_sampling=profile.get("query_sampling", sampling_contract()),
+            through_shards=11,
             requests=rows,
         )
         save_json(args.output, value)
@@ -155,6 +172,7 @@ def main():
                 future_requests=len(rows),
                 native_sampler=True,
                 query_resampling=False,
+                query_sampling=profile.get("query_sampling", sampling_contract()),
             ),
         )
         forecast.prune_plans(current)

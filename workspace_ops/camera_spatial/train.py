@@ -9,6 +9,8 @@ The base model is an existing LOCAL checkpoint; no implicit model download.
 import argparse
 import os
 
+from g1_camera_spatial.sharded_pair_order import configured_sampling
+
 os.environ.setdefault("GROOT_VLM_FEATURES_ONLY", "1")
 import fcntl
 import hashlib
@@ -259,6 +261,7 @@ def main():
             namespace = hashlib.sha256(
                 (
                     str(args.output.resolve())
+                    + json.dumps(configured_sampling(), sort_keys=True)
                     + calibration_hash
                     + normalizer.fingerprint()
                     + hashlib.sha256(args.manifest.read_bytes()).hexdigest()
@@ -288,6 +291,7 @@ def main():
                     global_query_pairs=args.global_batch_size if not args.single_query else None,
                     world_size=world_size,
                     sampler_seed=42,
+                    query_sampling=configured_sampling(),
                     training_max_steps=args.max_steps,
                     backbone_kind=args.backbone,
                     loss_recipe=LOSS_RECIPE,

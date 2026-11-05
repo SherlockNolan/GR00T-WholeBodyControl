@@ -15,6 +15,7 @@ from pathlib import Path
 import shutil
 import time
 
+from gr00t.data.sharded_pair_order import configured_sampling
 from gr00t.data.workhorse_dataset import (
     WorkhorseDataset,
     WorkhorseNormalizer,
@@ -233,6 +234,7 @@ def main():
             namespace = hashlib.sha256(
                 (
                     str(args.output.resolve())
+                    + json.dumps(configured_sampling(), sort_keys=True)
                     + calibration_hash
                     + normalizer.fingerprint()
                     + hashlib.sha256(args.manifest.read_bytes()).hexdigest()
@@ -262,6 +264,7 @@ def main():
                     global_query_pairs=args.global_batch_size if not args.single_query else None,
                     world_size=world_size,
                     sampler_seed=42,
+                    query_sampling=configured_sampling(),
                     training_max_steps=args.max_steps,
                     backbone_kind="gr00t",
                     loss_recipe=LOSS_RECIPE,

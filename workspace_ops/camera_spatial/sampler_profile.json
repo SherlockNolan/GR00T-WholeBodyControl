@@ -1,0 +1,10 @@
+{
+  "version": "episode-local-uniform-pairs-v1",
+  "shard_episodes": 32,
+  "origin_step": 0,
+  "replacement": false,
+  "importance_sampling": false,
+  "epoch_coverage": "each genuine pair once before original batch-tail padding",
+  "source_draws": "unchanged native pair-level RNG",
+  "resume_prefix": "preserve consumed legacy prefix"
+}

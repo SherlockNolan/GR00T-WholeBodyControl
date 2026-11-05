@@ -12,6 +12,7 @@ import torch
 from torch.utils.data import Dataset, Sampler
 
 from gr00t.data.camera_spatial_feedback import FeedbackClockUnavailable, save_json
+from gr00t.data.sharded_pair_order import configured_sampling, pair_order, sampling_contract
 
 
 class CameraSpatialQueryPairs(Dataset):
@@ -72,11 +73,21 @@ class CameraPairDemandSampler(Sampler):
         world_size=1,
         lookahead_steps=128,
         publish_every_steps=8,
+        sampling=None,
     ):
         if global_pairs <= 0 or lookahead_steps < 1 or publish_every_steps < 1:
             raise ValueError("Positive pair batch and bounded demand window required")
         if feedback is not None and feedback.query_pool:
             raise ValueError("Query pairs require exact demand, not ready-pool resampling")
+        self.sampling = (
+            configured_sampling()
+            if sampling is None
+            else sampling_contract(
+                **{k: v for k, v in sampling.items() if k in ("shard_episodes", "origin_step")}
+            )
+        )
+        if sampling is not None and sampling != self.sampling:
+            raise ValueError("Foreign query sampling contract")
         self.dataset, self.global_pairs, self.feedback = dataset, global_pairs, feedback
         self.padded_pairs = math.ceil(global_pairs / world_size) * world_size
         self.seed, self.rank, self.epoch = seed, rank, 0
@@ -92,10 +103,15 @@ class CameraPairDemandSampler(Sampler):
         self.epoch = int(epoch)
 
     def plan(self):
-        generator = torch.Generator().manual_seed(self.seed + self.epoch)
-        order = torch.randperm(len(self.dataset), generator=generator).tolist()
+        order, self.shard_segments = pair_order(
+            self.dataset,
+            seed=self.seed,
+            epoch=self.epoch,
+            global_pairs=self.global_pairs,
+            steps_per_epoch=self.steps_per_epoch,
+            contract=self.sampling,
+        )
         count = self.steps_per_epoch * self.global_pairs
-        order = (order * math.ceil(count / len(order)))[:count]
         rng = np.random.default_rng([self.seed, self.epoch, 9271])
         random = rng.random((len(order), 3))
         # Model branches share a pair's causal lane, without changing either
@@ -154,6 +170,7 @@ class CameraPairDemandSampler(Sampler):
                 through_step=self.epoch * self.steps_per_epoch + end // self.padded_pairs,
                 lookahead_steps=self.lookahead_steps,
                 model_fraction=0.1,
+                query_sampling=self.sampling,
                 requests=list(requests.values()),
             ),
         )

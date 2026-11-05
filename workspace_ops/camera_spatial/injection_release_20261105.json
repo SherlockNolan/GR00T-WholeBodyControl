@@ -1,0 +1,17 @@
+{
+  "version": "single-gpu-exact-shard-causal-injection-v1",
+  "target_model_fraction": 0.1,
+  "observed_500step_fraction": 0.07556818388402461,
+  "observed_last_step": 23500,
+  "sustained_target_accepted": false,
+  "shard_episodes": 32,
+  "future_shards": 11,
+  "service_lead_shards": 5,
+  "lookahead_step_bound": 4096,
+  "maximum_checkpoint_age_steps": 6500,
+  "source": "running H200 GR00T producer, read-only source audit",
+  "native_psi0_pi05_gpu_throughput_verified": false,
+  "architecture_unchanged": true,
+  "no_full_dataset_cache": true,
+  "no_gt_warmstart": true
+}

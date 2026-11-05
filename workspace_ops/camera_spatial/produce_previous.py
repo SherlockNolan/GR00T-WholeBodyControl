@@ -9,6 +9,7 @@ when weights change; the cache records the actual producer checkpoint age.
 
 import argparse
 import os
+from contextlib import nullcontext
 
 os.environ.setdefault("GROOT_VLM_FEATURES_ONLY", "1")
 import hashlib
@@ -26,7 +27,6 @@ from g1_camera_spatial.feedback import (
     CameraPreviousStore,
     FeedbackClockUnavailable,
     exact_future_requests,
-    prune_bounded_entries,
     save_json,
 )
 from g1_camera_spatial.policy import SpatialWorldChunk, aligned_previous
@@ -59,9 +59,53 @@ def produce(
     # Same episode/phase shares a causal history. The three phases correspond
     # to10Hz observations and a0.3s replan, never arbitrary approximate cursors.
     lookups = getattr(data, "_producer_query_lookup", None)
+    started = time.monotonic()
     if lookups is None:
         lookups = {(ep, round(t, 7)): i for i, (ep, t) in enumerate(data.index)}
         data._producer_query_lookup = lookups
+    # Reuse actual same-checkpoint model outputs before scheduling ANY replay.
+    if rollin_cache is not None:
+        rollin_cache.begin(checkpoint_step)
+    cached_commits = 0
+    fresh_requests = []
+    for offset in range(0, len(requests), batch_size):
+        try:
+            clock = store.training_step()
+        except FeedbackClockUnavailable:
+            return cached_commits
+        if not 0 <= clock - checkpoint_step <= store.max_age:
+            return cached_commits
+        ready = []
+        for r in requests[offset : offset + batch_size]:
+            if r.get("needed_step", clock) < clock - 4:
+                continue
+            ep, t0 = int(r["episode"]), float(r["t0"])
+            if (ep, round(t0, 7)) not in lookups:
+                raise ValueError("Foreign demand query")
+            if t0 < 0.3 - 1e-7:
+                continue
+            tick = int(round(t0 * 10))
+            if abs(tick * 0.1 - t0) > 1e-6:
+                raise ValueError("Demand is not a genuine10Hz exposure")
+            chunk = (
+                rollin_cache.get(int(r["episode"]), tick - 3) if rollin_cache is not None else None
+            )
+            if chunk is None:
+                fresh_requests.append(r)
+            else:
+                ready.append((r, chunk))
+
+        def commit_ready(item):
+            r, chunk = item
+            return store.commit(r["episode"], r["t0"], chunk, checkpoint_step=checkpoint_step)
+
+        if hasattr(data, "_producer_executor"):
+            list(data._producer_executor.map(commit_ready, ready))
+        else:
+            for item in ready:
+                commit_ready(item)
+        cached_commits += len(ready)
+    requests = fresh_requests
     grouped = defaultdict(list)
     deadlines = {}
     for r in requests:
@@ -87,14 +131,43 @@ def produce(
             else (phase, None)
         )
         lanes.append(dict(ep=ep, tick=tick, targets=set(demanded), end=max(demanded), chunk=chunk))
-    commits = 0
-    started = time.monotonic()
+    if rollin_cache is not None and os.environ.get("CAMERA_QUERY_SAMPLING_PROFILE"):
+        from g1_camera_spatial.cohort_order import prioritize_cohort
+
+        lanes = prioritize_cohort(rollin_cache, lanes, batch_size)
+    commits = cached_commits
     inference_queries = 0
     data_seconds = collate_seconds = inference_seconds = 0.0
     while lanes:
         batch_started = time.monotonic()
         group, lanes = lanes[:batch_size], lanes[batch_size:]
+        index = getattr(store, "_entry_index", None)
+        if index is not None:
+
+            def seed_lane(lane):
+                return index.seed(
+                    lane["ep"],
+                    lane["tick"] % 3,
+                    before=min(lane["targets"]),
+                    after=lane["tick"],
+                    checkpoint=checkpoint_step,
+                )
+
+            seeds = (
+                list(data._producer_executor.map(seed_lane, group))
+                if hasattr(data, "_producer_executor")
+                else [seed_lane(lane) for lane in group]
+            )
+            for lane, seed in zip(group, seeds):
+                if seed is not None:
+                    lane["tick"], lane["chunk"] = seed
+                    if (
+                        rollin_cache is not None
+                        and rollin_cache.get(lane["ep"], seed[0] - 3) is None
+                    ):
+                        rollin_cache.put(lane["ep"], seed[0] - 3, seed[1])
         features, samples, active = [], [], []
+        reused = []
         feature_indices = []
         for lane in group:
             ep, tick = lane["ep"], lane["tick"]
@@ -112,7 +185,6 @@ def produce(
             if tick > lane["end"]:
                 continue
             t = tick * 0.1
-            sample = data.geometry(lookups[(ep, round(t, 7))])
             if tick in lane["targets"]:
                 if lane["chunk"] is None:
                     raise ValueError("Cannot claim a causal model prefix without predecessor")
@@ -121,10 +193,31 @@ def produce(
                 lane["targets"].remove(tick)
             if tick == lane["end"]:
                 continue  # Generate only predecessor, never the demanded future.
+            if (
+                index is not None
+                and index.seed_candidate(
+                    ep,
+                    tick % 3,
+                    before=min(lane["targets"]),
+                    after=tick,
+                    checkpoint=checkpoint_step,
+                )
+                is not None
+            ):
+                reused.append(lane)
+                continue
+            cached = rollin_cache.get(ep, tick) if rollin_cache is not None else None
+            if cached is not None:
+                lane["chunk"] = cached
+                lane["tick"] += 3
+                reused.append(lane)
+                continue
             feature_indices.append(lookups[(ep, round(t, 7))])
-            samples.append(sample)
+            samples.append(data.geometry(lookups[(ep, round(t, 7))]))
             active.append(lane)
-        if feature_indices:
+        if feature_indices and hasattr(data, "_prefetch"):
+            items = data._prefetch.take_many(feature_indices)
+        elif feature_indices:
             items = (
                 list(data._producer_executor.map(data.__getitem__, feature_indices))
                 if hasattr(data, "_producer_executor")
@@ -147,11 +240,18 @@ def produce(
             item.update(camera_previous=previous, camera_previous_valid=valid)
             features.append(item)
         data_seconds += time.monotonic() - batch_started
-        advanced = []
+        advanced = reused
         if features:
             collate_started = time.monotonic()
             inputs = model.collator(features)["inputs"]
             collate_seconds += time.monotonic() - collate_started
+            if hasattr(data, "_prefetch"):
+                for lane in active:
+                    following = lane["tick"] + 3
+                    if following < lane["end"] and (
+                        rollin_cache is None or rollin_cache.get(lane["ep"], following) is None
+                    ):
+                        data._prefetch.schedule(lookups[(lane["ep"], round(following * 0.1, 7))])
             inference_started = time.monotonic()
             with (
                 torch.inference_mode(),
@@ -161,7 +261,13 @@ def produce(
                     enabled=model.device.type == "cuda",
                 ),
             ):
-                prediction = model.get_action(inputs).action_pred.float().cpu().numpy()
+                vision = getattr(model, "_vision_memo", None)
+                with (
+                    vision.observations(data, feature_indices)
+                    if vision is not None
+                    else nullcontext()
+                ):
+                    prediction = model.get_action(inputs).action_pred.float().cpu().numpy()
             inference_seconds += time.monotonic() - inference_started
             inference_queries += len(features)
             for lane, sample, action in zip(active, samples, prediction):
@@ -200,7 +306,17 @@ def produce(
                 dict(
                     elapsed_seconds=elapsed,
                     committed=commits,
+                    cached_commits=cached_commits,
+                    vision_memo=model._vision_memo.report()
+                    if hasattr(model, "_vision_memo")
+                    else {},
+                    rope_index=model._rope_index_cpu.report()
+                    if hasattr(model, "_rope_index_cpu")
+                    else {},
                     inference_queries=inference_queries,
+                    gpu_peak_gib=torch.cuda.max_memory_allocated() / 2**30
+                    if model.device.type == "cuda"
+                    else 0,
                     remaining_lanes=len(lanes),
                     data_seconds=data_seconds,
                     collate_seconds=collate_seconds,
@@ -216,6 +332,26 @@ def produce(
             break
         if not 0 <= age <= store.max_age:
             break
+    if progress is not None:
+        progress(
+            dict(
+                elapsed_seconds=time.monotonic() - started,
+                committed=commits,
+                cached_commits=cached_commits,
+                vision_memo=model._vision_memo.report() if hasattr(model, "_vision_memo") else {},
+                rope_index=model._rope_index_cpu.report()
+                if hasattr(model, "_rope_index_cpu")
+                else {},
+                inference_queries=inference_queries,
+                gpu_peak_gib=torch.cuda.max_memory_allocated() / 2**30
+                if model.device.type == "cuda"
+                else 0,
+                remaining_lanes=len(lanes),
+                data_seconds=data_seconds,
+                collate_seconds=collate_seconds,
+                inference_seconds=inference_seconds,
+            )
+        )
     return commits
 
 
@@ -345,13 +481,12 @@ def main():
                 )
                 if time.monotonic() - getattr(store, "_last_prune", 0) > 120:
                     store._last_prune = time.monotonic()
-                    prune_bounded_entries(
-                        store,
-                        keep_keys={store.key(r["episode"], r["t0"]) for r in requests},
-                        max_entries=max(limit, 2 * len(requests)),
+                    if not hasattr(store, "_entry_index"):
+                        store._entry_index = EntryIndex(store)
+                    store._entry_index.trim(
+                        {store.key(r["episode"], r["t0"]) for r in requests},
+                        max(limit, 2 * len(requests)),
                     )
-                    if hasattr(store, "_entry_index"):
-                        store._entry_index.reconcile()
             else:
                 requests = [
                     json.loads(path.read_text())
@@ -377,6 +512,10 @@ def main():
                     release_data(data)
                 from g1_camera_spatial.native import load_model
 
+                if model is not None:
+                    for attr in ["_rope_index_cpu", "_last_hidden_only", "_vision_memo"]:
+                        if hasattr(model, attr):
+                            getattr(model, attr).close()
                 del model
                 torch.cuda.empty_cache()
                 model, processor = load_model(checkpoint)
@@ -402,6 +541,27 @@ def main():
                 if json.loads((checkpoint / "feedback_profile.json").read_text()) != profile:
                     raise ValueError("Producer checkpoint namespace differs")
                 configure_model_images(model, processor)
+                if getattr(model.config, "backbone_kind", "gr00t") == "gr00t" and hasattr(
+                    model.backbone, "_language_model"
+                ):
+                    from g1_camera_spatial.last_hidden_only import LastHiddenOnly
+                    from g1_camera_spatial.rope_index_cpu import RopeIndexCPU
+                    from g1_camera_spatial.vision_memo import VisionMemo
+
+                    if os.environ.get("CAMERA_ROPE_INDEX_CPU", "1") == "1":
+                        model._rope_index_cpu = RopeIndexCPU(
+                            model.backbone.model.model,
+                            store.root / "ROPE_INDEX_CANARY_VERIFIED.json",
+                        )
+                    if os.environ.get("CAMERA_LAST_HIDDEN_ONLY", "1") == "1":
+                        model._last_hidden_only = LastHiddenOnly(
+                            model.backbone, store.root / "LAST_HIDDEN_CANARY_VERIFIED.json"
+                        )
+                    if os.environ.get("CAMERA_VISION_MEMO", "1") == "1":
+                        model._vision_memo = VisionMemo(
+                            model.backbone.model.model, max_bytes=3 * 2**30
+                        )
+
                 configure_data(data, workers=int(os.environ.get("CAMERA_PRODUCER_WORKERS", "8")))
                 loaded_step = step
 
