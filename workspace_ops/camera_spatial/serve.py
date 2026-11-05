@@ -2,6 +2,9 @@
 """Camera Spatial over the existing GR00T msgpack transport; native world output."""
 
 import argparse
+import os
+
+os.environ.setdefault("GROOT_VLM_FEATURES_ONLY", "1")
 import json
 import time
 from pathlib import Path

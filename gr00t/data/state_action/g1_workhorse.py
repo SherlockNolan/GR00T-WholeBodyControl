@@ -169,12 +169,14 @@ def pack_history(
     return np.concatenate((poses[:, :54], gravity, height, poses[:, 54:]), -1).astype(np.float32)
 
 
-def image_indices(image_times, t0, *, maximum_age=0.08):
+def image_indices(image_times, t0, *, maximum_age=0.08, frames=None, period=None):
     """Latest image AT OR BEFORE each requested capture time; never future RGB."""
     times = np.asarray(image_times, np.float64)
     if len(times) == 0 or not np.isfinite(times).all() or not (np.diff(times) > 0).all():
         raise ValueError("Invalid image measurement timestamps")
-    wanted = t0 + np.arange(1 - CONTRACT.image_frames, 1) * CONTRACT.image_period
+    wanted = t0 + np.arange(1 - (frames or CONTRACT.image_frames), 1) * (
+        period or CONTRACT.image_period
+    )
     ids = np.searchsorted(times, wanted + 1e-9, side="right") - 1
     valid = ids >= 0
     ids = np.maximum(ids, 0)

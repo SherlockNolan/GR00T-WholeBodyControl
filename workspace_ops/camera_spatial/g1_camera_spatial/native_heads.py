@@ -5,6 +5,7 @@ import math
 import torch
 from torch import nn
 
+from .geometry import CONTRACT
 from .objective import CameraSpatialObjective
 from .so3 import normalize_quat_xyzw
 from .spatial_projection import (
@@ -22,7 +23,7 @@ class NativeSpatialHead(CameraSpatialObjective, nn.Module):
         self.width = int(h["width"])
         hidden = int(h.get("spatial_width", 1536))
         self.state_encoder = G1SpatialRecedingV2Conditioner(
-            85, hidden, self.width, max_history_length=13
+            85, hidden, self.width, max_history_length=CONTRACT.state_frames
         )
         self.previous_segment = nn.Parameter(torch.randn(1, 1, self.width) * 0.02)
         self.beta_dist = torch.distributions.Beta(1.5, 1.0)
@@ -37,8 +38,12 @@ class NativeSpatialHead(CameraSpatialObjective, nn.Module):
     def _context(self, backbone, inputs):
         state = inputs["state"]
         valid = inputs["state_valid"].bool()
-        if state.shape[1:] != (13, 85) or valid.shape != state.shape[:2] or not valid[:, -1].all():
-            raise ValueError("Require13 measured state85 frames and real current state")
+        if (
+            state.shape[1:] != (CONTRACT.state_frames, 85)
+            or valid.shape != state.shape[:2]
+            or not valid[:, -1].all()
+        ):
+            raise ValueError("Require matched measured state85 frames and real current state")
         if not torch.isfinite(state).all():
             raise ValueError("Non-finite measured state")
         features = self.state_encoder(torch.where(valid[..., None], state, 0)) * valid[..., None]
@@ -108,7 +113,7 @@ class Psi0SpatialHead(NativeSpatialHead):
             g1_spatial_receding_v2=False,
             g1_spatial_previous_chunk_conditioning=False,
         )
-        # The native decoder now receives the shared encoded13+30 condition
+        # The native decoder now receives the shared encoded state3+previous30 condition
         # tokens. Its six native blocks, VLM projector, time net and action
         # projection remain the original Psi0 modules.
         self.native.obs_proj._obs_proc = nn.Identity()
@@ -191,7 +196,9 @@ class Pi05SpatialHead(NativeSpatialHead):
         ctx = backbone["context_valid"]
         pad = torch.cat((ctx, torch.ones(b, 45, device=x.device, dtype=torch.bool)), 1)
         # Same native block-prefix attention: state -> previous -> actions.
-        groups = torch.cat((torch.zeros(13), torch.ones(30), torch.full((45,), 2))).to(x.device)
+        groups = torch.cat(
+            (torch.zeros(CONTRACT.state_frames), torch.ones(30), torch.full((45,), 2))
+        ).to(x.device)
         suffix = (groups[None, :] <= groups[:, None])[None] & pad[:, None, :] & pad[:, :, None]
         allowed = torch.cat((prefix[:, None, :].expand(-1, n, -1) & pad[:, :, None], suffix), -1)
         attn = torch.where(allowed[:, None], 0.0, torch.finfo(x.dtype).min).to(x.dtype)

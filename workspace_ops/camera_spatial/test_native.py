@@ -94,27 +94,27 @@ def tiny_config(kind):
 
 def batch(kind):
     if kind == "psi0":
-        ids = torch.tensor([[252, 250, 253] * 8 + [5, 6]])
+        ids = torch.tensor([[252, 250, 253] * 6 + [5, 6]])
         vlm = dict(
             input_ids=ids,
             attention_mask=torch.ones_like(ids),
-            pixel_values=torch.randn(32, 1536),
-            image_grid_thw=torch.tensor([[1, 2, 2]] * 8),
+            pixel_values=torch.randn(24, 1536),
+            image_grid_thw=torch.tensor([[1, 2, 2]] * 6),
         )
     else:
         vlm = dict(
             input_ids=torch.tensor([[1, 2, 3, 0]]),
             attention_mask=torch.tensor([[1, 1, 1, 0]]),
-            images=torch.randn(1, 8, 3, 224, 224),
+            images=torch.randn(1, 6, 3, 224, 224),
         )
-    state = torch.zeros(1, 13, 85)
+    state = torch.zeros(1, 3, 85)
     state[..., 38:62] = torch.tensor([0.0, 0.0, 0.0, 1.0] * 6)
     action = torch.randn(1, 45, 62) * 0.01
     action[..., 18:42] = torch.tensor([0.0, 0.0, 0.0, 1.0] * 6)
     return dict(
         vlm_inputs=vlm,
         state=state,
-        state_valid=torch.ones(1, 13, dtype=torch.bool),
+        state_valid=torch.ones(1, 3, dtype=torch.bool),
         action=action,
         action_mask=torch.ones_like(action),
         embodiment_id=torch.zeros(1, dtype=torch.long),

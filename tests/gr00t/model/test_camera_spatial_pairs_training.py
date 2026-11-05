@@ -297,7 +297,7 @@ def test_actual_native_head_trains_on_paired_normalized_batch():
             action=a,
             action_mask=torch.ones_like(a),
             state=torch.tensor(np.stack([s["state"] for s in samples])),
-            state_valid=torch.ones(2, 13, dtype=torch.bool),
+            state_valid=torch.ones(2, 3, dtype=torch.bool),
             embodiment_id=torch.tensor([0, 0]),
             camera_action_offset=torch.zeros(2, 62),
             camera_action_scale=torch.ones(2, 62),

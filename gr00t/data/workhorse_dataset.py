@@ -296,12 +296,18 @@ class WorkhorseDataset(Dataset):
         for eye in ("left", "right"):
             spec = row["images"][eye]
             times = np.asarray(spec["timestamps"], np.float64)
-            ids, valid = image_indices(times, t0)
+            ids, valid = image_indices(
+                times, t0, frames=self.contract.image_frames, period=self.contract.image_period
+            )
             if eye == "left" and not np.isclose(times[ids[-1]], t0, rtol=0, atol=1e-6):
                 raise ValueError("t0 must be the actual newest left image capture time")
             source = self.root / spec["path"]
             if source.suffix == ".npy":
-                frames = np.load(source, mmap_mode="r", allow_pickle=False)
+                frames = (
+                    self._producer_rgb(source)
+                    if hasattr(self, "_producer_rgb")
+                    else np.load(source, mmap_mode="r", allow_pickle=False)
+                )
                 if len(frames) != len(times):
                     raise ValueError("RGB frame count and timestamps differ")
                 chosen = np.array(frames[ids], copy=True)
@@ -311,13 +317,16 @@ class WorkhorseDataset(Dataset):
                 chosen = get_frames_by_indices(
                     str(source), ids, decoder_kwargs={"num_ffmpeg_threads": 1}
                 )
-            if chosen.shape != (4, 320, 320, 3) or chosen.dtype != np.uint8:
+            if (
+                chosen.shape != (self.contract.image_frames, 320, 320, 3)
+                or chosen.dtype != np.uint8
+            ):
                 raise ValueError(
                     "Need the calibrated outer-cropped stereo320 RGB; no implicit crop/resize"
                 )
             # Explicit bootstrap padding only before the first available image.
             # Missing later frames are rejected, not silently treated as real.
-            wanted = t0 + np.arange(-3, 1) * CONTRACT.image_period
+            wanted = t0 + np.arange(1 - self.contract.image_frames, 1) * self.contract.image_period
             if ((~valid) & (wanted >= times[0])).any():
                 raise ValueError("RGB history has a gap/insufficient source frame rate")
             images.append(chosen)
@@ -339,7 +348,11 @@ class WorkhorseDataset(Dataset):
                     # Identity-at-t0 needs no current-depth read. Keep the same
                     # four-frame tensor ABI while avoiding25% of synced RGBD IO.
                     needed = times[ids] < t0 - 1e-9
-                    chosen_extra = np.full((4, 320, 320), 1 if key == "depth" else 0, extra.dtype)
+                    chosen_extra = np.full(
+                        (self.contract.image_frames, 320, 320),
+                        1 if key == "depth" else 0,
+                        extra.dtype,
+                    )
                     chosen_extra[needed] = extra[ids[needed]]
                     destination.append(chosen_extra)
         if (np.abs(selected_times[0] - selected_times[1]) > 0.02 + 1e-7).any():

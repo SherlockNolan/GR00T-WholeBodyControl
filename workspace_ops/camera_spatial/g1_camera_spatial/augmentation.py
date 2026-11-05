@@ -260,14 +260,15 @@ class WorkhorseHistoryAugmenter:
             physical, sample["anchor_position"], sample["anchor_quaternion"]
         )
         cp, cq = sample["camera_positions"], sample["camera_quaternions"]
-        speed = np.linalg.norm(np.diff(cp, axis=0), axis=-1) / CONTRACT.state_period
+        speed = np.linalg.norm(np.diff(cp, axis=0), axis=-1) / np.diff(sample["state_times"])
         multiplier = min(
             cfg.maximum_motion_multiplier, 1.0 + float(np.mean(speed)) / cfg.motion_reference_m_s
         )
         # Batch exponential maps, then only12 tiny matrix products. This avoids
         # calling SciPy for each limb/time and computes no unused posed outputs.
-        count = CONTRACT.state_frames
-        draws = rng.normal(size=(count - 1, 2, 3))
+        count = len(state)
+        step_scale = np.sqrt(float(np.mean(np.diff(sample["state_times"]))) / CONTRACT.state_period)
+        draws = rng.normal(size=(count - 1, 2, 3)) * step_scale
         steps = np.broadcast_to(np.eye(4), (count - 1, 4, 4)).copy()
         steps[:, :3, :3] = Rotation.from_rotvec(
             draws[:, 0] * cfg.body_rotation_step_rad * multiplier
@@ -301,10 +302,10 @@ class WorkhorseHistoryAugmenter:
         translation = np.zeros((count, 4, 3))
         rotation = np.zeros_like(translation)
         translation[:-1] = np.cumsum(
-            rng.normal(0, cfg.limb_translation_step_m, (count - 1, 4, 3)), axis=0
+            rng.normal(0, cfg.limb_translation_step_m * step_scale, (count - 1, 4, 3)), axis=0
         )[::-1]
         rotation[:-1] = np.cumsum(
-            rng.normal(0, cfg.limb_rotation_step_rad, (count - 1, 4, 3)), axis=0
+            rng.normal(0, cfg.limb_rotation_step_rad * step_scale, (count - 1, 4, 3)), axis=0
         )[::-1]
         translation = _bound_vectors(translation, cfg.limb_translation_limit_m)
         rotation = _bound_vectors(rotation, cfg.limb_rotation_limit_rad)
@@ -348,13 +349,13 @@ class WorkhorseHistoryAugmenter:
         return result, body, parts
 
     def _warp_images(self, sample, images, image_times, episode, body, parts, depth, labels):
-        if np.shape(depth) != (4, 2, 320, 320):
+        if np.shape(depth) != (len(images), 2, 320, 320):
             raise ValueError("Coupled drift requires aligned depth for both eyes")
         if self.config.rigid_part_reprojection:
-            if np.shape(labels) != (4, 2, 320, 320):
+            if np.shape(labels) != (len(images), 2, 320, 320):
                 raise ValueError("Rigid-part refinement requires aligned part labels")
         else:
-            labels = np.zeros((4, 2, 320, 320), np.uint8)
+            labels = np.zeros((len(images), 2, 320, 320), np.uint8)
         query_times = np.asarray(image_times).reshape(-1)
         body_t = _sample_pose_stream(
             sample["state_times"],
@@ -383,7 +384,7 @@ class WorkhorseHistoryAugmenter:
             query_times,
         )
         output, maximum_holes = np.array(images, copy=True), 0.0
-        for i in range(4):
+        for i in range(len(images)):
             for eye in range(2):
                 j = i * 2 + eye
                 if np.allclose(body_t[j], np.eye(4), atol=1e-10) and (
@@ -461,17 +462,15 @@ class WorkhorseHistoryAugmenter:
             np.clip(output, 0, 255, out=output)
             output = output.astype(np.uint8)
         # Random historical observation/link masking, not state white noise.
-        keep = np.arange(CONTRACT.state_frames) < CONTRACT.state_frames - 1
+        keep = np.arange(len(sample["state"])) < len(sample["state"]) - 1
         valid = result["state_valid"]
         drop = (
-            (rng.random(CONTRACT.state_frames) < self.config.history_mask_probability)
-            & keep
-            & valid
+            (rng.random(len(sample["state"])) < self.config.history_mask_probability) & keep & valid
         )
         result["state_valid"][drop] = False
         result["state"][drop] = 0
         links = (
-            (rng.random((CONTRACT.state_frames, 6)) < self.config.link_mask_probability)
+            (rng.random((len(sample["state"]), 6)) < self.config.link_mask_probability)
             & keep[:, None]
             & valid[:, None]
         )
@@ -494,7 +493,7 @@ class WorkhorseHistoryAugmenter:
             )
             rho = cfg.joint_noise_history_correlation
             noise = np.sqrt(rho) * rng.normal(size=(1, 20)) + np.sqrt(1 - rho) * rng.normal(
-                size=(CONTRACT.state_frames, 20)
+                size=(len(sample["state"]), 20)
             )
             noise = np.clip(noise, -cfg.joint_noise_clip_std, cfg.joint_noise_clip_std) * sigma
             valid = result["state_valid"]

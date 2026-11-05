@@ -450,8 +450,21 @@ class Qwen3Backbone(torch.nn.Module):
         # 0. Set frozen module to eval
         keys_to_use = ["input_ids", "attention_mask", "pixel_values", "image_grid_thw"]
         vl_input = {k: vl_input[k] for k in keys_to_use}
-        outputs = self.model(**vl_input, output_hidden_states=True)
-        outputs = outputs.hidden_states[-1]
+        if os.environ.get("GROOT_VLM_FEATURES_ONLY", "0") == "1":
+            # Preserve the exact native output recorder's selected hidden state.
+            # It need not equal inner.last_hidden_state (normalization differs).
+            # Empty logits indices skip only the unused vocabulary projection.
+            outputs = self.model(
+                **vl_input,
+                use_cache=False,
+                output_hidden_states=True,
+                logits_to_keep=torch.empty(
+                    0, dtype=torch.long, device=vl_input["input_ids"].device
+                ),
+            ).hidden_states[-1]
+        else:
+            outputs = self.model(**vl_input, output_hidden_states=True)
+            outputs = outputs.hidden_states[-1]
         image_mask = vl_input["input_ids"] == self.model.config.image_token_id
         attention_mask = vl_input["attention_mask"] == 1
         return BatchFeature(

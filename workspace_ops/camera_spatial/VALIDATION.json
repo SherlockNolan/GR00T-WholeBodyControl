@@ -1,67 +1,18 @@
 {
-  "passed": true,
-  "gr00t_native_head_tests": {
-    "passed": 13,
-    "deselected": 1,
-    "scope": "real native DiT/AlternateVLDiT, backward, checkpoint; processor-factory case omitted locally due missing optional albumentations; actual H200 source factory passed in prior14-test audit"
+  "profile": "g1-camera-spatial85-h3-i3-prev30-rw-v2",
+  "common_code_identical_across_three": true,
+  "objective_ast_identical_to_gr00t": true,
+  "passed_test_executions": {
+    "gr00t_shared": 35,
+    "psi0_native": 37,
+    "pi05_native": 40,
+    "gr00t_native_head": 13
   },
-  "psi0_native_environment": {
-    "transformers": "4.57.0",
-    "passed": 18,
-    "skipped_other_environment": 2
-  },
-  "pi05_native_environment": {
-    "transformers": "4.53.2",
-    "passed": 19,
-    "skipped_other_environment": 1
-  },
-  "previous_and_action_same_encoder": true,
-  "both_30_and_45_tick_calls_observed": true,
-  "shared_encoder_preserved_after_checkpoint_reload": true,
-  "all_backbone_vlm_gradients_none": true,
-  "gt_labels_and_camera_anchor_clean": true,
-  "full_scale_native_psi0_pi05_training_run": false,
-  "full_scale_native_psi0_pi05_gpu_throughput_measured": false,
-  "physical_rollout_of_new_native_models": false,
-  "weights_or_data_published": false,
-  "active_remote_training_changed": true,
-  "pi05_native_image_and_language_embedding_scaling_verified": true,
-  "pi05_native_mixed_precision_verified": true,
-  "previous_publication_validation": {
-    "passed": true,
-    "gr00t_native_head_tests": {
-      "passed": 13,
-      "deselected": 1,
-      "scope": "real native DiT/AlternateVLDiT, backward, checkpoint; processor-factory case omitted locally due missing optional albumentations; actual H200 source factory passed in prior14-test audit"
-    },
-    "psi0_native_environment": {
-      "transformers": "4.57.0",
-      "passed": 18,
-      "skipped_other_environment": 2
-    },
-    "pi05_native_environment": {
-      "transformers": "4.53.2",
-      "passed": 19,
-      "skipped_other_environment": 1
-    },
-    "previous_and_action_same_encoder": true,
-    "both_30_and_45_tick_calls_observed": true,
-    "shared_encoder_preserved_after_checkpoint_reload": true,
-    "all_backbone_vlm_gradients_none": true,
-    "gt_labels_and_camera_anchor_clean": true,
-    "full_scale_native_psi0_pi05_training_run": false,
-    "full_scale_native_psi0_pi05_gpu_throughput_measured": false,
-    "physical_rollout_of_new_native_models": false,
-    "weights_or_data_published": false,
-    "active_remote_training_changed": false,
-    "pi05_native_image_and_language_embedding_scaling_verified": true,
-    "pi05_native_mixed_precision_verified": true
-  },
-  "recipe": "camera-pairs-normalized-executed15-temporal15-v2",
-  "current_pure_contract_pair_tests": 23,
-  "current_psi0_contract_pair_native_tests": 26,
-  "current_pi05_contract_pair_native_tests": 28,
-  "current_gr00t_remote_tests": 27,
-  "full_state_resume_cpu_ddp_verified": true,
-  "full_state_resume_production_step_verified": 3300
+  "cli_checks": 21,
+  "scoped_precommit_passed": true,
+  "full_tree_precommit_has_unrelated_existing_changes": true,
+  "full_scale_psi0_pi05_gpu_training_verified": false,
+  "closed_loop_verified": false,
+  "current_gr00t_sustained_injection_target_verified": false,
+  "live_training_restarted": false
 }

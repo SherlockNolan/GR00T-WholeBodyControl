@@ -26,7 +26,7 @@ class CameraNativeConfig(PretrainedConfig):
         expected = dict(
             g1_camera_spatial_contract=CONTRACT.to_dict(),
             max_state_dim=85,
-            state_history_length=13,
+            state_history_length=CONTRACT.state_frames,
             max_action_dim=62,
             action_horizon=45,
             num_inference_timesteps=4,
@@ -47,7 +47,7 @@ class CameraNativeConfig(PretrainedConfig):
         self.use_g1_camera_spatial_head = True
         self.use_g1_workhorse_head = False
         self.max_state_dim = 85
-        self.state_history_length = 13
+        self.state_history_length = CONTRACT.state_frames
         self.max_action_dim = 62
         self.action_horizon = 45
         self.num_inference_timesteps = 4

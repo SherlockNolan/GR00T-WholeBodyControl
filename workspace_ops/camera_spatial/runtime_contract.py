@@ -20,10 +20,10 @@ def sha(path):
 
 
 EXPECTED = dict(
-    planner_contract="g1-camera-spatial85-prev30-rw-v1",
+    planner_contract=CONTRACT.version,
     action_shape=[45, 62],
-    state_shape=[13, 85],
-    image_shape=[4, 2, 320, 320, 3],
+    state_shape=[CONTRACT.state_frames, 85],
+    image_shape=[CONTRACT.image_frames, 2, 320, 320, 3],
     reference_dt_s=0.02,
     vla_query_interval_steps=15,
     tracker_window_horizon=10,
@@ -146,7 +146,7 @@ def validate_checkpoint(checkpoint, manifest):
     expected = dict(
         use_g1_camera_spatial_head=True,
         max_state_dim=85,
-        state_history_length=13,
+        state_history_length=CONTRACT.state_frames,
         max_action_dim=62,
         action_horizon=45,
         num_inference_timesteps=4,

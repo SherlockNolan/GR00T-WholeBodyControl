@@ -116,15 +116,15 @@ class CameraSpatialAugmenter:
     def apply(self, sample, images, **kwargs):
         rng = kwargs["rng"]
         original = sample["state"]
-        p = original[:, 20:38].reshape(13, 6, 3)
-        q = original[:, 38:62].reshape(13, 6, 4)
+        p = original[:, 20:38].reshape(CONTRACT.state_frames, 6, 3)
+        q = original[:, 38:62].reshape(CONTRACT.state_frames, 6, 4)
         # Only a representation bridge; the saved network state remains85D.
         world_p = Rotation.from_quat(sample["anchor_quaternion"]).apply(p.reshape(-1, 3))
-        world_p = world_p.reshape(13, 6, 3) + sample["anchor_position"]
+        world_p = world_p.reshape(CONTRACT.state_frames, 6, 3) + sample["anchor_position"]
         world_q = (
             (Rotation.from_quat(sample["anchor_quaternion"]) * Rotation.from_quat(q.reshape(-1, 4)))
             .as_quat()
-            .reshape(13, 6, 4)
+            .reshape(CONTRACT.state_frames, 6, 4)
         )
         temp = dict(
             sample,
@@ -146,12 +146,14 @@ class CameraSpatialAugmenter:
         state[:, 38:62] = (
             Rotation.from_matrix(rotation_from_6d(out["state"][:, 18:54].reshape(-1, 6)))
             .as_quat()
-            .reshape(13, 24)
+            .reshape(CONTRACT.state_frames, 24)
         )
         valid = out["state_valid"]
         if kwargs["plan"].drift and meta["drift_applied"]:
             joint_sigma = np.r_[np.full(6, 0.01), np.full(14, 0.02), np.full(23, 0.01)]
-            walk = random_walk(rng, 13, 43, joint_sigma, dt=0.1, backward=True)
+            walk = random_walk(
+                rng, CONTRACT.state_frames, 43, joint_sigma, dt=CONTRACT.state_period, backward=True
+            )
             state[:, :20] += walk[:, :20]
             state[:, 62:] += walk[:, 20:]
         # Preserve exact current geometry under the backwards walk itself.
@@ -159,13 +161,15 @@ class CameraSpatialAugmenter:
         if rng.random() < 0.8:
             # Bias + per-frame Gaussian simulate an imperfect latest sensor too.
             sigma = np.r_[np.full(6, 0.01), np.full(14, 0.02), np.full(23, 0.01)]
-            noise = 0.8**0.5 * rng.normal(size=(1, 43)) + 0.2**0.5 * rng.normal(size=(13, 43))
+            noise = 0.8**0.5 * rng.normal(size=(1, 43)) + 0.2**0.5 * rng.normal(
+                size=(CONTRACT.state_frames, 43)
+            )
             noise = np.clip(noise, -3, 3) * sigma
             state[:, :20] += noise[:, :20]
             state[:, 62:] += noise[:, 20:]
-            trans = np.clip(rng.normal(0, 0.002, (13, 3)), -0.006, 0.006)
-            rot = np.clip(rng.normal(0, 0.005, (13, 3)), -0.015, 0.015)
-            points = state[:, 20:38].reshape(13, 6, 3)
+            trans = np.clip(rng.normal(0, 0.002, (CONTRACT.state_frames, 3)), -0.006, 0.006)
+            rot = np.clip(rng.normal(0, 0.005, (CONTRACT.state_frames, 3)), -0.015, 0.015)
+            points = state[:, 20:38].reshape(CONTRACT.state_frames, 6, 3)
             center = points[:, :1].copy()
             points[:] = (
                 np.einsum("tij,tkj->tki", Rotation.from_rotvec(rot).as_matrix(), points - center)
@@ -176,9 +180,9 @@ class CameraSpatialAugmenter:
             state[:, 38:62] = (
                 (delta * Rotation.from_quat(state[:, 38:62].reshape(-1, 4)))
                 .as_quat()
-                .reshape(13, 24)
+                .reshape(CONTRACT.state_frames, 24)
             )
-        masked = out.get("masked_links", np.zeros((13, 6), bool))
+        masked = out.get("masked_links", np.zeros((CONTRACT.state_frames, 6), bool))
         for link in range(6):
             state[masked[:, link], 20 + link * 3 : 23 + link * 3] = 0
             state[masked[:, link], 38 + link * 4 : 42 + link * 4] = 0
@@ -324,7 +328,7 @@ def initialize_camera_spatial(model, *, calibration_sha256, normalization_sha256
     config.g1_camera_spatial_contract = CONTRACT.to_dict()
     config.g1_camera_spatial_calibration_sha256 = calibration_sha256
     config.g1_camera_spatial_normalization_sha256 = normalization_sha256
-    config.max_state_dim, config.state_history_length = 85, 13
+    config.max_state_dim, config.state_history_length = 85, CONTRACT.state_frames
     config.max_action_dim, config.action_horizon = 62, 45
     config.num_inference_timesteps = 4
     config.use_g1_spatial_ref_head = config.use_g1_spatial_receding_v2_head = True
@@ -343,10 +347,10 @@ def initialize_camera_spatial(model, *, calibration_sha256, normalization_sha256
     config.g1_spatial_absolute_previous40 = config.g1_spatial_residual_previous40 = False
     config.g1_spatial_rtc_enabled = config.g1_spatial_rtc_action_prior = False
     config.g1_spatial_previous_noise_anchor = config.g1_spatial_self_forcing_anchor = False
-    config.g1_spatial_visual_history_frames = 4
+    config.g1_spatial_visual_history_frames = CONTRACT.image_frames
     config.g1_spatial_state_noise = {}
     config.g1_spatial_unified_temporal_max_total_fraction = 0.15
-    config.g1_camera_loss_recipe = "camera-pairs-normalized-executed15-temporal15-v2"
+    config.g1_camera_loss_recipe = "camera-pairs-physical-executed15-temporal15-v3"
     config.state_dropout_prob = 0.0  # Explicit previous dropout only in this recipe.
     head = CameraSpatialActionHead(config).to(device=old.device, dtype=torch.float32)
     prior = old.state_dict()

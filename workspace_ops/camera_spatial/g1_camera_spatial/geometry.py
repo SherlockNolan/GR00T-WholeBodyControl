@@ -14,10 +14,10 @@ from g1_camera_spatial.history_geometry import interpolate_stream
 
 @dataclass(frozen=True)
 class CameraSpatialContract:
-    version: str = "g1-camera-spatial85-prev30-rw-v1"
-    state_frames: int = 13
-    state_period: float = 0.1
-    image_frames: int = 4
+    version: str = "g1-camera-spatial85-h3-i3-prev30-rw-v2"
+    state_frames: int = 3
+    state_period: float = 0.3
+    image_frames: int = 3
     image_period: float = 0.3
     horizon: int = 45
     action_period: float = 0.02
@@ -68,7 +68,7 @@ def observe_history(episode, t0):
     body = np.asarray(episode["measured_body_joints"])
     if body.shape != (len(times), 23) or not np.isfinite(body).all():
         raise ValueError("Genuine measured23 body joints required; no padding/GT substitute")
-    if np.max(np.diff(times)) > CONTRACT.state_period + 1e-6:
+    if np.max(np.diff(times)) > 0.1 + 1e-6:
         raise ValueError("Dense measured history has gaps")
     wanted = t0 + np.arange(1 - CONTRACT.state_frames, 1) * CONTRACT.state_period
     p, q, u, valid = interpolate_stream(
@@ -77,7 +77,7 @@ def observe_history(episode, t0):
         history=True,
     )
     ct = np.asarray(episode["camera_times"])
-    if np.max(np.diff(ct)) > CONTRACT.state_period + 1e-6:
+    if np.max(np.diff(ct)) > 0.1 + 1e-6:
         raise ValueError("Dense measured calibrated-camera history has gaps")
     cp, cq, _, cv = interpolate_stream(
         ct,

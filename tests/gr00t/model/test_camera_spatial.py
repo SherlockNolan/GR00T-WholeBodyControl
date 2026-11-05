@@ -265,7 +265,7 @@ def small_head(alternate=False):
         max_state_dim=85,
         max_action_dim=62,
         action_horizon=45,
-        state_history_length=13,
+        state_history_length=3,
         max_num_embodiments=4,
         max_seq_len=128,
         add_pos_embed=True,
@@ -312,8 +312,8 @@ def test_native_dit_backward_inference_save_reload(tmp_path, alternate):
     a = torch.tensor(build_sample(episode(), 1.2)["action"])[None].repeat(2, 1, 1)
     batch = BatchFeature(
         dict(
-            state=torch.randn(2, 13, 85),
-            state_valid=torch.ones(2, 13, dtype=torch.bool),
+            state=torch.randn(2, 3, 85),
+            state_valid=torch.ones(2, 3, dtype=torch.bool),
             action=a,
             action_mask=torch.ones_like(a),
             embodiment_id=torch.tensor([0, 1]),
@@ -380,19 +380,19 @@ def test_history_augmentation_bridge_preserves_gt_and_current_anchor():
     )
     augmenter = CameraSpatialAugmenter(WorkhorseHistoryAugmenter(calibration, cfg))
     sample = build_sample(episode(), 1.2)
-    rgb = np.full((4, 2, 320, 320, 3), 128, np.uint8)
+    rgb = np.full((3, 2, 320, 320, 3), 128, np.uint8)
     before = {k: np.array(v, copy=True) for k, v in sample.items()}
     out, image, meta = augmenter.apply(
         sample,
         rgb,
-        image_times=np.stack([np.arange(0.3, 1.21, 0.3)] * 2, 1),
+        image_times=np.stack([np.arange(0.6, 1.21, 0.3)] * 2, 1),
         episode=episode(),
         rng=np.random.default_rng(3),
         plan=AugmentationPlan(True, True, True),
-        depth=np.ones((4, 2, 320, 320), np.float32),
+        depth=np.ones((3, 2, 320, 320), np.float32),
         labels=None,
     )
-    assert out["state"].shape == (13, 85) and image.shape == rgb.shape
+    assert out["state"].shape == (3, 85) and image.shape == rgb.shape
     assert np.isfinite(out["state"]).all() and out["state_valid"][-1]
     for key in ["action", "previous_full", "anchor_position", "anchor_quaternion"]:
         np.testing.assert_array_equal(out[key], before[key])
@@ -595,8 +595,8 @@ def test_dense_preparation_mmap_statistics_and_actual_loader(tmp_path, monkeypat
     )
     first = data[0]
     mid = data[12]
-    assert first["state"].shape == (13, 85) and first["state_valid"].sum() == 1
+    assert first["state"].shape == (3, 85) and first["state_valid"].sum() == 1
     assert mid["action"].shape == (45, 62) and mid["camera_previous_valid"].all()
-    assert len(mid["vlm_content"]["images"]) == 8
+    assert len(mid["vlm_content"]["images"]) == 6
     np.testing.assert_allclose(data.geometry(12)["action"], build_sample(episode(), 1.2)["action"])
     assert np.asarray(data.normalizer.statistics["state"]["scale"])[6:20].min() >= 0.02

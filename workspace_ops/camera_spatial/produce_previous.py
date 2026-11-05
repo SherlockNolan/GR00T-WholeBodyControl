@@ -8,10 +8,14 @@ when weights change; the cache records the actual producer checkpoint age.
 """
 
 import argparse
+import os
+
+os.environ.setdefault("GROOT_VLM_FEATURES_ONLY", "1")
 import hashlib
 import json
+import os
 import time
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -26,42 +30,18 @@ from g1_camera_spatial.feedback import (
     save_json,
 )
 from g1_camera_spatial.policy import SpatialWorldChunk, aligned_previous
+from g1_camera_spatial.producer import (
+    CausalRollinCache,
+    EntryIndex,
+    configure_data,
+    configure_model_images,
+    configure_process_resources,
+    future_requests,
+    release_data,
+    resource_batch_size,
+    start_forecaster,
+)
 from g1_camera_spatial.runtime import load_camera_calibration
-
-
-class CausalRollinCache:
-    """Bounded CPU prefix states, generated solely to serve actual demands.
-
-    These states are not injectable entries. Reuse only actual outputs from
-    the same checkpoint; changing weights clears them, with no GT warm-start.
-    """
-
-    def __init__(self, max_states=8192):
-        if max_states < 1:
-            raise ValueError("Positive bounded roll-in state count required")
-        self.max_states, self.checkpoint = max_states, None
-        self.states = OrderedDict()
-
-    def begin(self, checkpoint):
-        if checkpoint != self.checkpoint:
-            self.states.clear()
-            self.checkpoint = checkpoint
-
-    def predecessor(self, episode, phase, before):
-        matches = [key for key in self.states if key[:2] == (episode, phase) and key[2] < before]
-        if not matches:
-            return phase, None
-        key = max(matches, key=lambda x: x[2])
-        chunk = self.states[key]
-        self.states.move_to_end(key)
-        return key[2] + 3, chunk
-
-    def put(self, episode, tick, chunk):
-        key = (episode, tick % 3, tick)
-        self.states[key] = chunk
-        self.states.move_to_end(key)
-        while len(self.states) > self.max_states:
-            self.states.popitem(last=False)
 
 
 def produce(
@@ -110,9 +90,12 @@ def produce(
     commits = 0
     started = time.monotonic()
     inference_queries = 0
+    data_seconds = collate_seconds = inference_seconds = 0.0
     while lanes:
+        batch_started = time.monotonic()
         group, lanes = lanes[:batch_size], lanes[batch_size:]
         features, samples, active = [], [], []
+        feature_indices = []
         for lane in group:
             ep, tick = lane["ep"], lane["tick"]
             if deadlines:
@@ -138,7 +121,18 @@ def produce(
                 lane["targets"].remove(tick)
             if tick == lane["end"]:
                 continue  # Generate only predecessor, never the demanded future.
-            item = data[lookups[(ep, round(t, 7))]]
+            feature_indices.append(lookups[(ep, round(t, 7))])
+            samples.append(sample)
+            active.append(lane)
+        if feature_indices:
+            items = (
+                list(data._producer_executor.map(data.__getitem__, feature_indices))
+                if hasattr(data, "_producer_executor")
+                else [data[i] for i in feature_indices]
+            )
+        else:
+            items = []
+        for item, sample, lane in zip(items, samples, active):
             for key in (
                 "action",
                 "action_mask",
@@ -152,10 +146,13 @@ def produce(
             previous, valid = aligned_previous(lane["chunk"], sample)
             item.update(camera_previous=previous, camera_previous_valid=valid)
             features.append(item)
-            samples.append(sample)
-            active.append(lane)
+        data_seconds += time.monotonic() - batch_started
+        advanced = []
         if features:
+            collate_started = time.monotonic()
             inputs = model.collator(features)["inputs"]
+            collate_seconds += time.monotonic() - collate_started
+            inference_started = time.monotonic()
             with (
                 torch.inference_mode(),
                 torch.autocast(
@@ -165,6 +162,7 @@ def produce(
                 ),
             ):
                 prediction = model.get_action(inputs).action_pred.float().cpu().numpy()
+            inference_seconds += time.monotonic() - inference_started
             inference_queries += len(features)
             for lane, sample, action in zip(active, samples, prediction):
                 try:
@@ -194,7 +192,8 @@ def produce(
                 if rollin_cache is not None:
                     rollin_cache.put(lane["ep"], lane["tick"], lane["chunk"])
                 lane["tick"] += 3
-                lanes.append(lane)
+                advanced.append(lane)
+        lanes = advanced + lanes
         elapsed = time.monotonic() - started
         if progress is not None:
             progress(
@@ -203,6 +202,9 @@ def produce(
                     committed=commits,
                     inference_queries=inference_queries,
                     remaining_lanes=len(lanes),
+                    data_seconds=data_seconds,
+                    collate_seconds=collate_seconds,
+                    inference_seconds=inference_seconds,
                 )
             )
         if max_wall_seconds is not None and elapsed >= max_wall_seconds:
@@ -266,9 +268,17 @@ def main():
     p.add_argument("--run", type=Path, required=True)
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--batch-size", type=int, default=4)
-    p.add_argument("--request-budget", type=int, default=256)
+    p.add_argument("--request-budget", type=int, default=120000)
+    p.add_argument("--demand-lookahead-steps", type=int, default=4096)
+    p.add_argument("--world-size", type=int)
+    p.add_argument("--memory-fraction", type=float)
     p.add_argument("--once", action="store_true")
     args = p.parse_args()
+    configure_process_resources()
+    if args.memory_fraction is not None:
+        if not 0 < args.memory_fraction <= 1:
+            p.error("memory-fraction must be in(0,1]")
+        torch.cuda.set_per_process_memory_fraction(args.memory_fraction)
     if args.batch_size < 1 or args.request_budget < 1:
         p.error("Positive batch and budget required")
     profile = json.loads((args.run / "feedback_profile.json").read_text())
@@ -277,8 +287,9 @@ def main():
     store = CameraPreviousStore(
         profile["root"], namespace=profile["namespace"], control_root=profile.get("control_root")
     )
-    model, loaded_step = None, None
-    rollin_cache = CausalRollinCache()
+    start_forecaster(args, profile)
+    model, loaded_step, data = None, None, None
+    rollin_cache = CausalRollinCache(max_states=327680)
     pool_size = int(profile.get("query_pool_size", 0))
     exact_demand = bool(profile.get("exact_future_demand", False))
     if exact_demand and pool_size:
@@ -319,7 +330,9 @@ def main():
                 )
         elif checkpoint:
             if exact_demand:
-                requests = exact_future_requests(store, current_step)
+                requests = future_requests(
+                    store, current_step, exact_future_requests(store, current_step)
+                )
                 limit = max(
                     1024,
                     int(
@@ -330,11 +343,15 @@ def main():
                     )
                     + 1,
                 )
-                prune_bounded_entries(
-                    store,
-                    keep_keys={store.key(r["episode"], r["t0"]) for r in requests},
-                    max_entries=limit,
-                )
+                if time.monotonic() - getattr(store, "_last_prune", 0) > 120:
+                    store._last_prune = time.monotonic()
+                    prune_bounded_entries(
+                        store,
+                        keep_keys={store.key(r["episode"], r["t0"]) for r in requests},
+                        max_entries=max(limit, 2 * len(requests)),
+                    )
+                    if hasattr(store, "_entry_index"):
+                        store._entry_index.reconcile()
             else:
                 requests = [
                     json.loads(path.read_text())
@@ -347,18 +364,17 @@ def main():
             for r in requests:
                 if r["namespace"] != store.namespace:
                     raise ValueError("Foreign request namespace")
-                entry = store.root / "entries" / (store.key(r["episode"], r["t0"]) + ".npz")
-                needed = True
-                if entry.exists():
-                    with np.load(entry, allow_pickle=False) as z:
-                        age = current_step - int(z["checkpoint_step"])
-                        needed = age >= store.max_age - 3000 and int(z["checkpoint_step"]) < step
+                if not hasattr(store, "_entry_index"):
+                    store._entry_index = EntryIndex(store)
+                needed = store._entry_index.needed(r, current_step, step)
                 if needed:
                     pending.append(r)
                 if len(pending) >= args.request_budget:
                     break
         if pending:
             if loaded_step != step:
+                if loaded_step is not None:
+                    release_data(data)
                 from g1_camera_spatial.native import load_model
 
                 del model
@@ -385,6 +401,8 @@ def main():
                     raise ValueError("Producer normalization differs from checkpoint")
                 if json.loads((checkpoint / "feedback_profile.json").read_text()) != profile:
                     raise ValueError("Producer checkpoint namespace differs")
+                configure_model_images(model, processor)
+                configure_data(data, workers=int(os.environ.get("CAMERA_PRODUCER_WORKERS", "8")))
                 loaded_step = step
 
             def progress(value):
@@ -399,9 +417,10 @@ def main():
                 store,
                 pending,
                 checkpoint_step=step,
-                batch_size=args.batch_size,
+                batch_size=resource_batch_size(args.batch_size),
                 progress=progress,
                 rollin_cache=rollin_cache,
+                max_wall_seconds=float(os.environ.get("CAMERA_PRODUCER_SLICE_SECONDS", "10")),
             )
             if planned_indices is not None and count == len(pending):
                 save_json(

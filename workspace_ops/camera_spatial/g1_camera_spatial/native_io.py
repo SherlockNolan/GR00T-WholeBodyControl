@@ -175,12 +175,14 @@ class NativeProcessor:
             images = torch.from_numpy(np.stack([row["images"] for row in contents])).permute(
                 0, 1, 2, 5, 3, 4
             )
-            images = resize_pi05(images.flatten(0, 2)).reshape(len(samples), 8, 3, 224, 224)
+            images = resize_pi05(images.flatten(0, 2)).reshape(
+                len(samples), images.shape[1] * images.shape[2], 3, 224, 224
+            )
             ids, masks = [], []
             for row in contents:
                 tags = " ".join(
                     f"t={row['relative_times'][i, eye]:.3f}s {name} camera"
-                    for i in range(4)
+                    for i in range(len(row["relative_times"]))
                     for eye, name in enumerate(("left", "right"))
                 )
                 prompt = f"{tags}. {row['language']}".strip().replace("_", " ").replace("\n", " ")

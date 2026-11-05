@@ -8,7 +8,9 @@ body23 observation transport. No simulation integration/planner is rewritten.
 import hashlib
 import json
 import os
+import sys
 import time
+import types
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -25,7 +27,25 @@ from humanoidverse.deploy_gripper.groot_spatial_vla_receding_v2_control import (
 )
 from scipy.spatial.transform import Rotation
 
-from g1_camera_spatial.runtime import WorldChunk, load_camera_calibration, measured_camera_pose
+# Reuse the established minimal namespace for pure geometry in the clot process;
+# the VLM remains exclusively in its separate, native groot environment.
+_groot = Path(os.environ["GROOT_SPATIAL_REPO"]) / "gr00t"
+for _name, _path in [
+    ("gr00t", _groot),
+    ("gr00t.policy", _groot / "policy"),
+    ("gr00t.data", _groot / "data"),
+    ("gr00t.data.state_action", _groot / "data/state_action"),
+]:
+    if _name not in sys.modules:
+        _module = types.ModuleType(_name)
+        _module.__path__ = [str(_path)]
+        sys.modules[_name] = _module
+from g1_camera_spatial.geometry import CONTRACT  # noqa: E402
+from g1_camera_spatial.runtime import (  # noqa: E402
+    WorldChunk,
+    load_camera_calibration,
+    measured_camera_pose,
+)
 
 
 @dataclass
@@ -77,8 +97,8 @@ class CameraSpatialController(G1SpatialVLARecedingV2Controller):
         self.config = config
         self.runtime_manifest = json.loads(Path(config.runtime_manifest).read_text())
         m = self.runtime_manifest
-        assert m["planner_contract"] == "g1-camera-spatial85-prev30-rw-v1"
-        assert m["action_shape"] == [45, 62] and m["state_shape"] == [13, 85]
+        assert m["planner_contract"] == CONTRACT.version
+        assert m["action_shape"] == [45, 62] and m["state_shape"] == [CONTRACT.state_frames, 85]
         assert (
             hashlib.sha256(Path(config.lowlevel_onnx).read_bytes()).hexdigest()
             == m["lowlevel_onnx_sha256"]
@@ -154,7 +174,7 @@ class CameraSpatialController(G1SpatialVLARecedingV2Controller):
         columns = list(zip(*self.states))
         times, p, q, u, cp, cq, body = [np.asarray(v) for v in columns]
         captured = np.asarray([t for t, _ in self.images])
-        wanted = t0 + np.array([-0.9, -0.6, -0.3, 0])
+        wanted = t0 + np.arange(1 - CONTRACT.image_frames, 1) * CONTRACT.image_period
         wanted = np.maximum(wanted, self.states[0][0])
         indices = np.searchsorted(captured, wanted + 1e-7, side="right") - 1
         assert (indices >= 0).all()

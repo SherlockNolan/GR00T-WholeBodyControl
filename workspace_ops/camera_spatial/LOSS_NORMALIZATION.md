@@ -1,3 +1,9 @@
+# Historical normalized-loss proposal (inactive)
+
+The active3/3 recipe uses the original physical loss and a15% total temporal cap.
+Input/output affine normalization remains; empirical per-channel loss scaling is OFF.
+See [README.md](README.md) for the active contract. The text below is historical.
+
 # 归一化loss实现：相机Spatial85 / previous30，三种原生backbone共用
 
 本文件对应`camera-pairs-normalized-executed15-temporal15-v2`。

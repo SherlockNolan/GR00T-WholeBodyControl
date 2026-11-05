@@ -23,15 +23,20 @@ from gr00t.policy.g1_workhorse_runtime import (
 def format_vlm_history(processor, images, language, *, relative_times=None):
     """Use the existing Qwen chat formatter, with explicit time/physical-eye tags."""
     images = np.asarray(images)
-    if images.shape != (4, 2, 320, 320, 3) or images.dtype != np.uint8:
+    if (
+        images.ndim != 5
+        or images.shape[1:] != (2, 320, 320, 3)
+        or len(images) not in (3, 4)
+        or images.dtype != np.uint8
+    ):
         raise ValueError("Expected time-major stereo RGB [4,2,320,320,3]")
     if relative_times is None:
-        offsets = np.arange(1 - CONTRACT.image_frames, 1) * CONTRACT.image_period
-        relative_times = np.broadcast_to(offsets[:, None], (CONTRACT.image_frames, 2))
-    if np.shape(relative_times) != (4, 2) or not np.isfinite(relative_times).all():
+        offsets = np.arange(1 - len(images), 1) * CONTRACT.image_period
+        relative_times = np.broadcast_to(offsets[:, None], (len(images), 2))
+    if np.shape(relative_times) != (len(images), 2) or not np.isfinite(relative_times).all():
         raise ValueError("Need finite per-eye relative capture times")
     frames, content = [], []
-    for i in range(4):
+    for i in range(len(images)):
         for eye, name in enumerate(("left", "right")):
             frame = torch.from_numpy(np.ascontiguousarray(images[i, eye].transpose(2, 0, 1)))
             frames.append(frame)

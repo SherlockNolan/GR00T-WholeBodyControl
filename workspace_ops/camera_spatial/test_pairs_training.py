@@ -307,33 +307,3 @@ def test_resume_requires_complete_optimizer_scheduler_all_rng(tmp_path):
     (tmp_path / "optimizer.pt").unlink()
     with pytest.raises(ValueError, match="Incomplete"):
         validate_camera_resume(tmp_path, **kw)
-
-
-def test_native_processor_collates_pairs_in_the_shared_layout():
-    from g1_camera_spatial.native_io import NativeProcessor
-
-    processor = object.__new__(NativeProcessor)
-    processor.kind = "pi05"
-    processor.max_length = 32
-    processor.tokenizer = SimpleNamespace(encode=lambda *args, **kwargs: [1])
-
-    def sample(index):
-        return dict(
-            native_content=dict(
-                images=np.full((4, 2, 320, 320, 3), index * 20, np.uint8),
-                language="test",
-                relative_times=np.zeros((4, 2)),
-            ),
-            query_id=np.int64(index),
-            state=np.zeros((13, 85), np.float32),
-        )
-
-    result = processor.collate(
-        [
-            {"g1_spatial_consistency_pair": [sample(0), sample(1)]},
-            {"g1_spatial_consistency_pair": [sample(2), sample(3)]},
-        ]
-    )["inputs"]
-    assert result["g1_spatial_consistency_pair_count"] == 2
-    assert result["query_id"].tolist() == [0, 2, 1, 3]
-    assert result["vlm_inputs"]["images"].shape == (4, 8, 3, 224, 224)

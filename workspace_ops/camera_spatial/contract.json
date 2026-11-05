@@ -1,12 +1,12 @@
 {
-  "version": "g1-camera-spatial85-prev30-rw-v1",
+  "version": "g1-camera-spatial85-h3-i3-prev30-rw-v2",
   "state_shape": [
-    13,
+    3,
     85
   ],
-  "state_period_s": 0.1,
+  "state_period_s": 0.3,
   "image_shape": [
-    4,
+    3,
     2,
     320,
     320,
@@ -50,9 +50,14 @@
   "global_query_observations": 264,
   "feedback_lookahead_steps": 128,
   "producer_validation_policy": "Optional run-namespace capacity gate; actual model injection must be measured, never inferred from process liveness",
-  "training_recipe": "camera-pairs-normalized-executed15-temporal15-v2",
+  "training_recipe": "camera-pairs-physical-executed15-temporal15-v3",
   "direct_gt_start_tick": 15,
   "gt_velocity_acceleration": "full query",
   "independent_continuity_loss": false,
-  "full_state_resume_supported": true
+  "full_state_resume_supported": true,
+  "empirical_loss_normalization": false,
+  "producer_lookahead_steps": 4096,
+  "producer_forecast_lease_s": 45,
+  "producer_forecast_max_step_lag": 64,
+  "max_checkpoint_age_steps": 6500
 }

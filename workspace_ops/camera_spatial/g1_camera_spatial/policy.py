@@ -121,13 +121,16 @@ class G1CameraSpatialPolicy:
             raise ValueError("Measured history is empty")
         times = np.asarray(image_times)
         if (
-            times.shape != (4, 2)
+            times.shape != (CONTRACT.image_frames, 2)
             or not np.isfinite(times).all()
             or abs(times[-1, 0] - t0) > 1e-6
             or (np.abs(times[:, 0] - times[:, 1]) > 0.0200001).any()
         ):
             raise ValueError("Invalid stereo exposure timestamps")
-        wanted = np.maximum(t0 + np.arange(-3, 1) * 0.3, self.history.rows[0][0])
+        wanted = np.maximum(
+            t0 + np.arange(1 - CONTRACT.image_frames, 1) * CONTRACT.image_period,
+            self.history.rows[0][0],
+        )
         if ((times[:, 0] > wanted + 1e-7) | (wanted - times[:, 0] > 0.08)).any():
             raise ValueError("Incorrect/stale image history cadence")
         observed = self.history.observation(t0)

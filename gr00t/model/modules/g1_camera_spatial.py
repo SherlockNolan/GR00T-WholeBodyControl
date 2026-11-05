@@ -157,7 +157,7 @@ class CameraSpatialActionHead(Gr00tN1d7ActionHead):
             raise ValueError("New camera/previous30 checkpoint contract required")
         for key, value in (
             ("max_state_dim", 85),
-            ("state_history_length", 13),
+            ("state_history_length", CONTRACT.state_frames),
             ("max_action_dim", 62),
             ("action_horizon", 45),
         ):
@@ -191,8 +191,14 @@ class CameraSpatialActionHead(Gr00tN1d7ActionHead):
             backbone["image_mask"] = backbone["image_mask"].bool()
         state = inputs["state"]
         valid = inputs["state_valid"].bool()
-        if state.shape[1:] != (13, 85) or valid.shape != state.shape[:2] or not valid[:, -1].all():
-            raise ValueError("Require13 measured state85 frames and a real current observation")
+        if (
+            state.shape[1:] != (CONTRACT.state_frames, 85)
+            or valid.shape != state.shape[:2]
+            or not valid[:, -1].all()
+        ):
+            raise ValueError(
+                "Require matched measured state85 frames and a real current observation"
+            )
         if not torch.isfinite(state).all():
             raise ValueError("Non-finite state")
         features = self.g1_spatial_conditioner(torch.where(valid[..., None], state, 0))
@@ -290,9 +296,6 @@ class CameraSpatialActionHead(Gr00tN1d7ActionHead):
         valid = inputs["action_mask"].bool().all(-1)
         sample_weight = inputs.get("camera_sample_weight", gt.new_ones(len(gt))).float()
         gt_weights = gt_supervision_weights(device=gt.device)
-        temporal_scales = inputs.get("camera_loss_scales")
-        rotation_scale = inputs.get("camera_rotation_loss_scale", gt.new_full((len(gt), 18), 0.5))
-        rotation_scale = rotation_scale.float().reshape(len(gt), 1, 6, 3)
 
         def mse(v, *, direct=True):
             weights = gt_weights if direct else torch.ones_like(gt_weights)
@@ -302,22 +305,18 @@ class CameraSpatialActionHead(Gr00tN1d7ActionHead):
             physical[..., :18].reshape(len(gt), 45, 6, 3),
             target[..., :18].reshape(len(gt), 45, 6, 3),
         )
-        # Loss floors never rewrite input/output normalization or physical GT.
-        position_scale = scale[..., :18].clamp_min(0.005).reshape(len(gt), 1, 6, 3)
-        pos = mse((p - r) / position_scale)
+        # Restore the original physical-unit primary objective; I/O normalization stays unchanged.
+        pos = mse(p - r)
         pair = torch.triu_indices(6, 6, offset=1, device=gt.device)
         relative = mse(
             ((p[:, :, pair[0]] - p[:, :, pair[1]]) - (r[:, :, pair[0]] - r[:, :, pair[1]]))
-            / (
-                position_scale[:, :, pair[0]].square() + position_scale[:, :, pair[1]].square()
-            ).sqrt()
         )
         qp = normalize_quat_xyzw(physical[..., 18:42].reshape(len(gt), 45, 6, 4))
         angle = so3_relative_log_xyzw(qgt, qp)
-        rotation_flow = mse((rv - omega) / rotation_scale)
-        rotation_endpoint = mse(angle / rotation_scale)
-        wrist = mse((physical[..., 42:48] - target[..., 42:48]) / scale[..., 42:48].clamp_min(0.01))
-        finger = mse((physical[..., 48:] - target[..., 48:]) / scale[..., 48:].clamp_min(0.02))
+        rotation_flow = mse(rv - omega)
+        rotation_endpoint = mse(angle)
+        wrist = mse(physical[..., 42:48] - target[..., 42:48])
+        finger = mse(physical[..., 48:] - target[..., 48:])
         primary = (
             8.5 * (pos + 0.25 * relative)
             + rotation_flow
@@ -331,7 +330,6 @@ class CameraSpatialActionHead(Gr00tN1d7ActionHead):
             valid,
             torch.ones(45, device=gt.device),
             orders=(1, 2),
-            scales=temporal_scales,
             sample_weight=sample_weight,
         )
         previous = inputs["camera_previous_reference"].detach().float()
@@ -346,7 +344,6 @@ class CameraSpatialActionHead(Gr00tN1d7ActionHead):
             valid & pv,
             consistency_weights(device=gt.device),
             orders=(0, 1, 2),
-            scales=temporal_scales,
             sample_weight=sample_weight,
         )
         raw = 0.00504118762977 * within + 0.01 * cross
@@ -360,12 +357,12 @@ class CameraSpatialActionHead(Gr00tN1d7ActionHead):
 
         metrics = {
             "loss/primary": primary.detach(),
-            "loss/normalized/position": pos.detach(),
-            "loss/normalized/relative_position": relative.detach(),
-            "loss/normalized/rotation_flow": rotation_flow.detach(),
-            "loss/normalized/rotation_endpoint": rotation_endpoint.detach(),
-            "loss/normalized/wrist": wrist.detach(),
-            "loss/normalized/finger": finger.detach(),
+            "loss/physical/position": pos.detach(),
+            "loss/physical/relative_position": relative.detach(),
+            "loss/physical/rotation_flow": rotation_flow.detach(),
+            "loss/physical/rotation_endpoint": rotation_endpoint.detach(),
+            "loss/physical/wrist": wrist.detach(),
+            "loss/physical/finger": finger.detach(),
             "loss/temporal/within_raw": within.detach(),
             "loss/temporal/cross_raw": cross.detach(),
             "loss/temporal/weighted": temporal.detach(),

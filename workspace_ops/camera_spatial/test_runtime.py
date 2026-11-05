@@ -53,7 +53,7 @@ def test_unsharded_contract_and_same_size_tamper(tmp_path):
     config = dict(
         use_g1_camera_spatial_head=True,
         max_state_dim=85,
-        state_history_length=13,
+        state_history_length=CONTRACT.state_frames,
         max_action_dim=62,
         action_horizon=45,
         num_inference_timesteps=4,

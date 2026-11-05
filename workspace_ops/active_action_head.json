@@ -1,5 +1,5 @@
 {
-  "architecture": "g1-camera-spatial85-prev30-rw-v1",
+  "architecture": "g1-camera-spatial85-h3-i3-prev30-rw-v2",
   "backbone": "gr00t",
   "entry": "workspace_ops/camera_spatial/train.py",
   "inference_entry": "workspace_ops/camera_spatial/serve.py",
@@ -8,12 +8,17 @@
   "previous_action_shared_encoder": true,
   "global_query_pairs": 132,
   "global_query_observations": 264,
-  "previous_cache": "exact future sampler demand only, model branch10%, bounded128 steps",
+  "previous_cache": "exact native sampler future4096-step forecast; native128-step fallback; leased; checkpoint age6500",
   "temporal_total_fraction_cap": 0.15,
   "direct_gt_start_tick": 15,
   "gt_velocity_acceleration": "full query",
   "independent_continuity_loss": false,
-  "training_recipe": "camera-pairs-normalized-executed15-temporal15-v2",
-  "architecture_migration_requires_new_statistics_and_optimizer": true,
-  "same_architecture_full_state_resume_supported": true
+  "training_recipe": "camera-pairs-physical-executed15-temporal15-v3",
+  "same_architecture_full_state_resume_supported": true,
+  "empirical_loss_normalization": false,
+  "state_frames": 3,
+  "state_period_s": 0.3,
+  "image_frames": 3,
+  "architecture_migration_requires_explicit_adapter": true,
+  "history_migration": "13x0.1s to3x0.3s selects rows6,9,12 in time embeddings and Adam moments"
 }

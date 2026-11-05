@@ -209,7 +209,8 @@ def test_feedback_requires_step5000_and_matching_validation_gate(tmp_path):
 
 def test_ready_query_plan_is_bounded_random_and_age_checked(tmp_path):
     spec = importlib.util.spec_from_file_location(
-        "camera_producer_test", Path(__file__).resolve().parent / "produce_previous.py"
+        "camera_producer_test",
+        Path(__file__).resolve().parent / "produce_previous.py",
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -279,19 +280,19 @@ def test_history_augmentation_bridge_preserves_gt_and_current_anchor():
     )
     augmenter = CameraSpatialAugmenter(WorkhorseHistoryAugmenter(calibration, cfg))
     sample = build_sample(episode(), 1.2)
-    rgb = np.full((4, 2, 320, 320, 3), 128, np.uint8)
+    rgb = np.full((3, 2, 320, 320, 3), 128, np.uint8)
     before = {k: np.array(v, copy=True) for k, v in sample.items()}
     out, image, meta = augmenter.apply(
         sample,
         rgb,
-        image_times=np.stack([np.arange(0.3, 1.21, 0.3)] * 2, 1),
+        image_times=np.stack([np.arange(0.6, 1.21, 0.3)] * 2, 1),
         episode=episode(),
         rng=np.random.default_rng(3),
         plan=AugmentationPlan(True, True, True),
-        depth=np.ones((4, 2, 320, 320), np.float32),
+        depth=np.ones((3, 2, 320, 320), np.float32),
         labels=None,
     )
-    assert out["state"].shape == (13, 85) and image.shape == rgb.shape
+    assert out["state"].shape == (3, 85) and image.shape == rgb.shape
     assert np.isfinite(out["state"]).all() and out["state_valid"][-1]
     for key in ["action", "previous_full", "anchor_position", "anchor_quaternion"]:
         np.testing.assert_array_equal(out[key], before[key])
@@ -358,6 +359,39 @@ def test_batched_feedback_unrolls_from_model_not_gt(tmp_path):
             a[:, :18], samples[int(round(t * 10))]["previous_full"][15:, :18] + 0.01, atol=5e-7
         )
     assert sum(not x.any() for x in model.previous_seen) == 2  # two actual bootstraps
+
+    cache = producer.CausalRollinCache(max_states=16)
+    model.previous_seen = []
+    assert (
+        producer.produce(
+            model,
+            Data(),
+            store,
+            [dict(episode=0, t0=0.9)],
+            checkpoint_step=100,
+            batch_size=2,
+            rollin_cache=cache,
+        )
+        == 1
+    )
+    assert len(model.previous_seen) == 3
+    model.previous_seen = []
+    assert (
+        producer.produce(
+            model,
+            Data(),
+            store,
+            [dict(episode=0, t0=1.2)],
+            checkpoint_step=100,
+            batch_size=2,
+            rollin_cache=cache,
+        )
+        == 1
+    )
+    assert len(model.previous_seen) == 1  # reuse .0/.3/.6; generate only demanded predecessor .9
+    assert len(cache.states) <= 16
+    cache.begin(101)
+    assert not cache.states  # same weights may be reused; new weights never inherit old states
 
     class BadModel(Model):
         def get_action(self, inputs):

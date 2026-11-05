@@ -7,6 +7,9 @@ The base model is an existing LOCAL checkpoint; no implicit model download.
 """
 
 import argparse
+import os
+
+os.environ.setdefault("GROOT_VLM_FEATURES_ONLY", "1")
 import fcntl
 import hashlib
 import json
@@ -138,14 +141,15 @@ def main():
         )
         stats_path.write_text(json.dumps(normalizer.statistics, indent=2) + "\n")
         if args.camera_spatial:
-            from g1_camera_spatial.loss_scales import (
-                CameraSpatialLossScales,
-                loss_geometry_samples,
-            )
-
-            loss_scales = CameraSpatialLossScales.fit(loss_geometry_samples(data))
             (args.output / "camera_spatial_loss_normalization.json").write_text(
-                json.dumps(loss_scales.statistics, indent=2) + "\n"
+                json.dumps(
+                    dict(
+                        recipe="camera-pairs-physical-executed15-temporal15-v3",
+                        empirical_loss_normalization=False,
+                        temporal_scaling="original fixed physical tolerances",
+                        temporal_cap=0.15,
+                    )
+                )
             )
         # Save the exact calibrated artifact consumed by all inference adapters.
         (args.output / "camera_parameters.json").write_bytes(args.calibration.read_bytes())
@@ -211,21 +215,21 @@ def main():
     )
 
     if args.camera_spatial:
-        from g1_camera_spatial.loss_scales import (
-            LOSS_RECIPE,
-            CameraSpatialLossScales,
-            loss_geometry_samples,
-        )
-
+        LOSS_RECIPE = "camera-pairs-physical-executed15-temporal15-v3"
         loss_path = args.output / "camera_spatial_loss_normalization.json"
-        with (args.output / "loss_normalization.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if not loss_path.exists():
-                fitted = CameraSpatialLossScales.fit(loss_geometry_samples(data))
-                from g1_camera_spatial.feedback import save_json
+        from g1_camera_spatial.feedback import save_json
 
-                save_json(loss_path, fitted.statistics)
-        data.loss_scales = CameraSpatialLossScales(json.loads(loss_path.read_text()))
+        if not loss_path.exists():
+            save_json(
+                loss_path,
+                dict(
+                    recipe=LOSS_RECIPE,
+                    empirical_loss_normalization=False,
+                    temporal_scaling="original fixed physical tolerances",
+                    temporal_cap=0.15,
+                ),
+            )
+        data.loss_scales = None
         augmentation_record.update(
             logic="camera_spatial_backward_history_and_forward_previous_walk_v1",
             previous_noise=True,
@@ -242,7 +246,10 @@ def main():
         if not args.feedback_root and not args.no_augmentation:
             parser.error("Camera-Spatial augmented training requires --feedback-root")
         if args.feedback_root:
-            from g1_camera_spatial.feedback import CameraPreviousStore, save_json
+            from g1_camera_spatial.feedback import (
+                CameraPreviousStore,
+                save_json,
+            )
 
             namespace = hashlib.sha256(
                 (
@@ -274,6 +281,10 @@ def main():
                     exact_future_demand=not args.single_query,
                     lookahead_steps=args.feedback_lookahead_steps,
                     global_query_pairs=args.global_batch_size if not args.single_query else None,
+                    world_size=world_size,
+                    sampler_seed=42,
+                    training_max_steps=args.max_steps,
+                    backbone_kind=args.backbone,
                     loss_recipe=LOSS_RECIPE,
                     control_root=str(data.feedback.control_root.resolve()),
                     validation_gate=str(args.feedback_validation_gate.resolve())
@@ -367,7 +378,7 @@ def main():
                 )
             model.finalize_trainable()
         for config in (model.config, model.action_head.config):
-            config.g1_camera_loss_recipe = "camera-pairs-normalized-executed15-temporal15-v2"
+            config.g1_camera_loss_recipe = "camera-pairs-physical-executed15-temporal15-v3"
             config.g1_spatial_unified_temporal_max_total_fraction = 0.15
     data.processor = processor
     data.normalizer = normalizer
@@ -538,6 +549,33 @@ def main():
                 )
 
     class WorkhorseTrainer(Trainer):
+        def _load_optimizer_and_scheduler(self, checkpoint):
+            super()._load_optimizer_and_scheduler(checkpoint)
+            migration_path = Path(checkpoint) / "history3_migration.json" if checkpoint else None
+            if migration_path is None or not migration_path.exists():
+                return
+            migration = json.loads(migration_path.read_text())
+            indices = migration["source_state_indices"]
+            mapped = []
+            for name, parameter in self.model.named_parameters():
+                state = self.optimizer.state.get(parameter, {})
+                for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                    value = state.get(key)
+                    if value is None or value.shape == parameter.shape:
+                        continue
+                    if not name.endswith("g1_spatial_conditioner.time_embedding"):
+                        raise ValueError("Unexpected optimizer shape mismatch: " + name)
+                    if value.shape[1] != 13 or parameter.shape[1] != 3:
+                        raise ValueError("Unexpected history time-embedding dimensions")
+                    state[key] = value[:, indices].contiguous()
+                    mapped.append(name + ":" + key)
+            if self.is_world_process_zero():
+                (args.output / "OPTIMIZER_HISTORY_MIGRATION.json").write_text(
+                    json.dumps(
+                        dict(mapped=mapped, source_indices=indices, other_moments_unchanged=True)
+                    )
+                )
+
         def _load_rng_state(self, checkpoint):
             super()._load_rng_state(checkpoint)
             if args.resume_from_checkpoint:
@@ -596,9 +634,14 @@ def main():
                     (args.global_batch_size + world_size - 1) // world_size * world_size
                 )
             if args.camera_spatial and getattr(self, "camera_metrics", None):
-                for key, values in self.camera_metrics.items():
-                    value = torch.stack(values).float().mean()
-                    logs[key] = self.accelerator.gather(value).mean().item()
+                keys = sorted(self.camera_metrics)
+                values = torch.stack(
+                    [torch.stack(self.camera_metrics[key]).float().mean() for key in keys]
+                )
+                # One collective / CPU transfer for the same ordered metrics,
+                # rather than a separate synchronization for every loss term.
+                means = self.accelerator.gather(values[None]).mean(0).cpu().tolist()
+                logs.update(zip(keys, means))
                 self.camera_metrics.clear()
             return super().log(logs, *positional, **kwargs)
 
@@ -628,6 +671,7 @@ def main():
             raise FileExistsError(
                 "Use a fresh run; do not overwrite an existing producer bootstrap"
             )
+        # All ranks must finish the existence check before rank0 creates it.
         trainer.accelerator.wait_for_everyone()
         trainer.save_model(str(bootstrap))
         if trainer.is_world_process_zero():

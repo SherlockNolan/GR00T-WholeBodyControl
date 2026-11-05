@@ -301,7 +301,11 @@ class WorkhorseDataset(Dataset):
                 raise ValueError("t0 must be the actual newest left image capture time")
             source = self.root / spec["path"]
             if source.suffix == ".npy":
-                frames = np.load(source, mmap_mode="r", allow_pickle=False)
+                frames = (
+                    self._producer_rgb(source)
+                    if hasattr(self, "_producer_rgb")
+                    else np.load(source, mmap_mode="r", allow_pickle=False)
+                )
                 if len(frames) != len(times):
                     raise ValueError("RGB frame count and timestamps differ")
                 chosen = np.array(frames[ids], copy=True)
