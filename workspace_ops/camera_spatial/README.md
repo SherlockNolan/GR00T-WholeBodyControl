@@ -32,10 +32,10 @@ previous使用干净时间编码、共享位置编码和专用segment标记，�
 历史state/RGBD采用同一Workhorse式后向SE3随机游走，并叠加观测高斯噪声和历史遮蔽；
 当前真实相机锚点保持不变，未来GT标签保持干净。腕/指/body归一化具有物理std下限。
 
-滚动生产仅为后续使用的随机query bank生成，默认8192条/检查点，不缓存整个数据集。
-模型10%分支随机选择就绪bank中的完整query，RGB/state/GT/previous始终成套；其余90%
-保留原均匀query采样。bank在episode/0.3s相位组间随机选择并随机抽时间，不使用任务或
-关键阶段的手工规则。因此模型分支在有限bank内存在重用/相关性，随检查点滚动更换。
+训练均匀抽取同episode相隔0.3s的query对，沿用[first_queries,following_queries]布局。
+sampler先确定真实训练draw及10%模型分支，只发布后续128step的精确需求，不用ready bank替换采样。
+Trainer消费batch时再读取缓存，以该rank实际optimizer step检查年龄；预取阶段不判缓存命中。
+换模型checkpoint清空有限CPU中间因果状态，不发布未请求的中间query，也不重标缓存年龄。
 每条previous都从该相位第一个观测完整自回归roll-in，只有首个query是masked previous；
 中间绝不用GT warm start。producer跟随**当前训练输出**，namespace绑定run/数据/标定/统计，
 检查点age≤6500，拒绝过期、未来或foreign缓存。进度使用本机私有`/dev/shm`目录。
@@ -45,11 +45,15 @@ previous使用干净时间编码、共享位置编码和专用segment标记，�
 主监督为干净GT：物理六点位置/相对位置、SO(3)角速度/端点、手腕和手指损失。
 统一时序项包含对GT的段内速度/加速度误差，以及对上一源轨迹的位置/速度/加速度误差。
 随机游走之前保存clean reference；真实模型previous作为可被GT纠正的软参考。
-跨query权重用C2曲线：tick0约0.1，tick15为1，tick30降到0。时序总项≤最终loss的30%，
+跨query权重用C2曲线：tick0约0.1，tick14为1，tick30降到0。
+直接GT主损失在0–14关闭，15起为1−previous权重并严格渐入；GT速度/加速度覆盖全query。
+无额外独立连续性项。所有主损失按每通道尺度归一化，旋转用SO3三维误差，不对四元数做z-score。
+位置/腕/指归一化尺度下限5mm/0.01rad/0.02rad；旋转flow尺度计入0.5rad/轴源噪声方差。
+时序每阶/每通道有独立示教std和物理下限，随checkpoint保存camera_spatial_loss_normalization.json。时序总项≤最终loss的15%，
 缩放预算detach，保留时序梯度。没有训练RTC固定前缀或推理端第二层seam blend。
 三者相同4步SO(3)/欧氏flow积分；native decoder使用各自原生时间约定的等价映射。
 
-默认只训action head，50k步、global135（五卡各27）、AdamW fused、LR2e-5、warmup1000、
+默认只训action head，50k步、global132对/264观测（五卡各27对容量，3对零loss填充并修正DDP均值）、AdamW fused、LR2e-5、warmup1000、
 cosine至0、weight decay7e-5、seed42。每3000步保存，保留最新3份；5000额外保存一次，
 所有rank共同保存RNG。VLM冻结/BF16，action head参数FP32、CUDA autocast BF16。
 无运行中资源占用/他人程序/注入比例触发的训练终止器。
@@ -83,8 +87,8 @@ torchrun --standalone --nproc-per-node=5 workspace_ops/camera_spatial/train.py \
   --output /data/runs/new-camera-spatial --base-model /models/NATIVE_BASE \
   --feedback-root /data/cache/new-camera-spatial \
   --feedback-control-root /dev/shm/g1-camera-UNIQUE_RUN \
-  --feedback-start-step 5000 --feedback-query-pool-size 8192 \
-  --global-batch-size 135 --max-steps 50000 --save-steps 3000 \
+  --feedback-start-step 5000 --feedback-lookahead-steps 128 \
+  --global-batch-size 132 --max-steps 50000 --save-steps 3000 \
   --swanlab-project YOUR_PROJECT --swanlab-run YOUR_NEW_RUN
 ```
 
@@ -122,4 +126,15 @@ VLM，Pi0.5冻结prefix K/V在四个expert步骤中只读复用。上下游输�
 
 验证范围记录在`VALIDATION.json`：真实原生小模型前反向、冻结、共享编码器双路径、
 条件影响、保存重载、缓存因果/age/namespace/5k门槛、相机/时间和输入格式。
-CPU小模型验证不代表Psi0/Pi0.5已完成全量训练或物理闭环。GR00T运行副本未因发布修改或重启。
+CPU小模型验证不代表Psi0/Pi0.5已完成全量训练或物理闭环。发布不改变原生VLM/decoder；历史分支和checkpoint保持可追溯。
+
+## 同架构完整续训
+
+已有相机Spatial85/previous30完整checkpoint可添加
+`--resume-from-checkpoint /data/runs/OLD/checkpoint-N`。必须沿用同一manifest、相机标定和输入输出normalizer，
+在新output中保留其归一化/数据合同文件，再使用相同max_steps总目标；不是追加该数量步骤。
+恢复完整模型、optimizer、scheduler和全部rank RNG，不重新warmup或重置学习率。
+Bootstrap以真实N命名，所有rank在目录检查后同步；FP32 action head不经BF16中转，冻结参数按原生精度恢复。
+RESUME_VERIFIED.json及RNG_RESUME_RANK*.json记录实际恢复状态；不允许用只有权重的目录冒充全状态恢复。
+
+完整归一化公式与权重见[LOSS_NORMALIZATION.md](LOSS_NORMALIZATION.md)。

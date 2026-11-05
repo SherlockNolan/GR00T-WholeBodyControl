@@ -305,5 +305,7 @@ def load_model(path):
     from gr00t.model.gr00t_n1d7.processing_gr00t_n1d7 import Gr00tN1d7Processor
 
     model = Gr00tN1d7.from_pretrained(str(path), local_files_only=True, torch_dtype=torch.float32)
-    model.backbone.to(torch.bfloat16)
+    from .resume import restore_saved_backbone_precision
+
+    restore_saved_backbone_precision(model, path)
     return model, Gr00tN1d7Processor.from_pretrained(str(path), local_files_only=True)

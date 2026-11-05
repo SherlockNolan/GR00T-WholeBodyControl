@@ -45,6 +45,46 @@ def read_json_retry(path):
             time.sleep(0.005 * (attempt + 1))
 
 
+def exact_future_requests(store, current_step):
+    """Union live sampler slots; deadlines belong to real optimizer steps."""
+    requests = {}
+    for path in (store.root / "demand_slots").glob("rank*.json"):
+        try:
+            slot = read_json_retry(path)
+        except FeedbackClockUnavailable:
+            continue
+        if slot["namespace"] != store.namespace:
+            raise ValueError("Foreign exact-demand namespace")
+        if current_step > int(slot["through_step"]) + 4:
+            continue
+        for request in slot["requests"]:
+            if request["needed_step"] < current_step - 4:
+                continue
+            key = store.key(request["episode"], request["t0"])
+            if key not in requests or request["needed_step"] < requests[key]["needed_step"]:
+                requests[key] = dict(request, namespace=store.namespace)
+    return sorted(requests.values(), key=lambda x: x["needed_step"])
+
+
+def prune_bounded_entries(store, *, keep_keys, max_entries):
+    """Bound disk too, preserving demanded entries and recently written overlaps."""
+    entries = []
+    for path in (store.root / "entries").glob("*.npz"):
+        try:
+            entries.append((path.stat().st_mtime, path))
+        except FileNotFoundError:
+            pass
+    excess = len(entries) - max_entries
+    deleted = 0
+    for _, path in sorted(entries):
+        if deleted >= excess:
+            break
+        if path.stem not in keep_keys:
+            path.unlink(missing_ok=True)
+            deleted += 1
+    return deleted
+
+
 class CameraPreviousStore:
     def __init__(
         self,
@@ -63,6 +103,7 @@ class CameraPreviousStore:
         self.start_step = int(start_step)
         self.readiness_gate = Path(readiness_gate) if readiness_gate else None
         self.query_pool = bool(query_pool)
+        self.exact_demand = False
         self._pool_checked_at = 0.0
         self._pool = None
         self.root.mkdir(parents=True, exist_ok=True)
@@ -95,7 +136,7 @@ class CameraPreviousStore:
         return int(read_json_retry(self.step_path)["step"])
 
     def request(self, episode, t0, *, step=None):
-        if self.query_pool:
+        if self.query_pool or self.exact_demand:
             return  # The producer's bounded future-query plan is the demand.
         path = self.root / "requests" / (self.key(episode, t0) + ".json")
         try:
@@ -153,9 +194,9 @@ class CameraPreviousStore:
         except FeedbackClockUnavailable:
             return None
 
-    def get(self, episode, t0, observation):
+    def get(self, episode, t0, observation, *, training_step=None):
         try:
-            step = self.training_step()
+            step = self.training_step() if training_step is None else int(training_step)
             self.request(episode, t0, step=step)
             if not self.injection_enabled(step):
                 return None

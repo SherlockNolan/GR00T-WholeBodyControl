@@ -14,6 +14,8 @@ from transformers.feature_extraction_utils import BatchFeature
 from gr00t.data.state_action.g1_camera_spatial import CONTRACT
 from gr00t.model.gr00t_n1d7.gr00t_n1d7 import Gr00tN1d7ActionHead
 from gr00t.model.modules.g1_spatial_ref_head import (
+    _quat_conjugate_xyzw,
+    _quat_multiply_xyzw,
     normalize_quat_xyzw,
     so3_integrate_quat_xyzw,
     so3_relative_log_xyzw,
@@ -22,17 +24,81 @@ from gr00t.model.modules.g1_spatial_temporal import _spatial_increment, budget_t
 
 
 def consistency_weights(*, device=None):
-    """C2 rise0.1->1 at tick15, then fall1->0 at tick30; half-open overlap."""
+    """C2 rise0.1->1 over ticks0..14, then fall to0 at30; GT enters at15."""
     t = torch.arange(45, device=device, dtype=torch.float32)
 
     def smooth(x):
         x = x.clamp(0, 1)
         return x**3 * (10 - 15 * x + 6 * x**2)
 
-    return torch.where(t <= 15, 0.1 + 0.9 * smooth(t / 15), 1 - smooth((t - 15) / 15))
+    return torch.where(t <= 14, 0.1 + 0.9 * smooth(t / 14), 1 - smooth((t - 14) / 16))
 
 
-def trajectory_error(pred, target, valid, weights, *, orders):
+def gt_supervision_weights(*, device=None):
+    """No direct GT before15; complementary C2 rise over the editable overlap."""
+    tick = torch.arange(45, device=device)
+    return torch.where(tick < 15, 0.0, 1 - consistency_weights(device=device))
+
+
+def weighted_action_mse(error, valid, weights, sample_weight):
+    """Fixed batch normalization, including exact zero-loss rank fillers."""
+    return (
+        error.square().flatten(2).mean(-1) * valid * weights[None] * sample_weight[:, None]
+    ).sum() / (len(error) * weights.sum().clamp_min(1))
+
+
+def transform_camera_action(action, from_position, from_quaternion, to_position, to_quaternion):
+    """Full optical SE3 transport using existing Spatial xyzw primitives."""
+    old = normalize_quat_xyzw(from_quaternion.float())
+    inverse = _quat_conjugate_xyzw(normalize_quat_xyzw(to_quaternion.float()))
+    relative = _quat_multiply_xyzw(inverse, old)[:, None, None]
+
+    def rotate(q, v):
+        xyz = q[..., :3].expand(*v.shape)
+        twice = 2 * torch.cross(xyz, v, dim=-1)
+        return v + q[..., 3:] * twice + torch.cross(xyz, twice, dim=-1)
+
+    result = action.float().clone()
+    p = result[..., :18].reshape(*result.shape[:2], 6, 3)
+    shift = rotate(inverse, from_position.float() - to_position.float())[:, None, None]
+    result[..., :18] = (rotate(relative, p) + shift).flatten(-2)
+    q = result[..., 18:42].reshape(*result.shape[:2], 6, 4)
+    result[..., 18:42] = normalize_quat_xyzw(_quat_multiply_xyzw(relative, q)).flatten(-2)
+    return result
+
+
+def paired_previous_reference(physical, inputs, reference, valid):
+    """Native collator layout [first queries, following queries], shift15.
+
+    Detached first-query predictions supply following-query consistency in the
+    following camera frame. Actual cache feedback takes precedence; dropout
+    keeps its clean GT reference and disabled previous-valid mask.
+    """
+    if "g1_spatial_consistency_pair_count" not in inputs:
+        return reference, valid
+    count = int(inputs["g1_spatial_consistency_pair_count"])
+    if len(physical) != 2 * count:
+        raise ValueError("Paired camera batch must contain2*pair_count observations")
+    transformed = transform_camera_action(
+        physical[:count, 15:45].detach(),
+        inputs["camera_anchor_position"][:count],
+        inputs["camera_anchor_quaternion"][:count],
+        inputs["camera_anchor_position"][count:],
+        inputs["camera_anchor_quaternion"][count:],
+    )
+    source = inputs["camera_previous_source"][count:]
+    use_pair = (source != 0) & (source != 1)
+    reference = reference.clone()
+    reference[count:, :30] = torch.where(
+        use_pair[:, None, None], transformed, reference[count:, :30]
+    )
+    valid = valid.clone()
+    first_valid = inputs["action_mask"][:count, 15:45].bool().all(-1)
+    valid[count:, :30] &= ~use_pair[:, None] | first_valid
+    return reference, valid
+
+
+def trajectory_error(pred, target, valid, weights, *, orders, scales=None, sample_weight=None):
     """Physical pose/velocity/acceleration Huber; missing stencils never bridge.
 
     Fixed full-window denominators keep a tiny/late surviving overlap from
@@ -45,6 +111,9 @@ def trajectory_error(pred, target, valid, weights, *, orders):
         ("finger", slice(48, 62), (0.1, 1.0, 10.0)),
     )
     terms, metrics = [], {}
+    start = 0
+    if sample_weight is None:
+        sample_weight = pred.new_ones(len(pred))
     for name, sl, tolerances in groups:
         p, r = pred[..., sl], target.detach()[..., sl]
         mask, weight = valid.bool(), weights.float()
@@ -62,16 +131,23 @@ def trajectory_error(pred, target, valid, weights, *, orders):
             if order not in orders:
                 continue
             error = so3_relative_log_xyzw(r, p) if name == "rotation" and order == 0 else p - r
-            per_tick = (
-                F.smooth_l1_loss(
-                    error / tolerances[order], torch.zeros_like(error), reduction="none"
+            width = 18 if name == "rotation" else sl.stop - sl.start
+            tolerance = tolerances[order]
+            if scales is not None:
+                tolerance = scales[:, order, start : start + width].reshape(
+                    len(pred), 1, *error.shape[2:]
                 )
+            per_tick = (
+                F.smooth_l1_loss(error / tolerance, torch.zeros_like(error), reduction="none")
                 .flatten(2)
                 .mean(-1)
             )
-            term = (per_tick * mask * weight[None]).sum() / (len(p) * weight.sum().clamp_min(1))
+            term = (per_tick * mask * weight[None] * sample_weight[:, None]).sum() / (
+                len(p) * weight.sum().clamp_min(1)
+            )
             metrics[f"{name}_order{order}"] = term.detach()
             terms.append(term)
+        start += 18 if name == "rotation" else sl.stop - sl.start
     return torch.stack(terms).mean(), metrics
 
 
@@ -212,80 +288,110 @@ class CameraSpatialActionHead(Gr00tN1d7ActionHead):
         )
         physical, target = estimate * scale + offset, gt * scale + offset
         valid = inputs["action_mask"].bool().all(-1)
+        sample_weight = inputs.get("camera_sample_weight", gt.new_ones(len(gt))).float()
+        gt_weights = gt_supervision_weights(device=gt.device)
+        temporal_scales = inputs.get("camera_loss_scales")
+        rotation_scale = inputs.get("camera_rotation_loss_scale", gt.new_full((len(gt), 18), 0.5))
+        rotation_scale = rotation_scale.float().reshape(len(gt), 1, 6, 3)
 
-        def mse(v):
-            return (v.square().flatten(2).mean(-1) * valid).sum() / valid.sum().clamp_min(1)
+        def mse(v, *, direct=True):
+            weights = gt_weights if direct else torch.ones_like(gt_weights)
+            return weighted_action_mse(v, valid, weights, sample_weight)
 
         p, r = (
             physical[..., :18].reshape(len(gt), 45, 6, 3),
             target[..., :18].reshape(len(gt), 45, 6, 3),
         )
-        pos = mse(p - r)
+        # Loss floors never rewrite input/output normalization or physical GT.
+        position_scale = scale[..., :18].clamp_min(0.005).reshape(len(gt), 1, 6, 3)
+        pos = mse((p - r) / position_scale)
         pair = torch.triu_indices(6, 6, offset=1, device=gt.device)
         relative = mse(
-            (p[:, :, pair[0]] - p[:, :, pair[1]]) - (r[:, :, pair[0]] - r[:, :, pair[1]])
+            ((p[:, :, pair[0]] - p[:, :, pair[1]]) - (r[:, :, pair[0]] - r[:, :, pair[1]]))
+            / (
+                position_scale[:, :, pair[0]].square() + position_scale[:, :, pair[1]].square()
+            ).sqrt()
         )
         qp = normalize_quat_xyzw(physical[..., 18:42].reshape(len(gt), 45, 6, 4))
         angle = so3_relative_log_xyzw(qgt, qp)
+        rotation_flow = mse((rv - omega) / rotation_scale)
+        rotation_endpoint = mse(angle / rotation_scale)
+        wrist = mse((physical[..., 42:48] - target[..., 42:48]) / scale[..., 42:48].clamp_min(0.01))
+        finger = mse((physical[..., 48:] - target[..., 48:]) / scale[..., 48:].clamp_min(0.02))
         primary = (
             8.5 * (pos + 0.25 * relative)
-            + mse(rv - omega)
-            + 0.3 * mse(angle)
-            + 4 * mse(physical[..., 42:48] - target[..., 42:48])
-            + mse(physical[..., 48:] - target[..., 48:])
+            + rotation_flow
+            + 0.3 * rotation_endpoint
+            + 4 * wrist
+            + finger
         )
         within, wm = trajectory_error(
-            physical, target, valid, torch.ones(45, device=gt.device), orders=(1, 2)
+            physical,
+            target,
+            valid,
+            torch.ones(45, device=gt.device),
+            orders=(1, 2),
+            scales=temporal_scales,
+            sample_weight=sample_weight,
         )
         previous = inputs["camera_previous_reference"].detach().float()
         reference = target.detach().clone()
         reference[:, :30] = previous
         pv = torch.zeros_like(valid)
         pv[:, :30] = inputs["camera_previous_valid"] > 0.5
+        reference, pv = paired_previous_reference(physical, inputs, reference, pv)
         cross, cm = trajectory_error(
-            physical, reference, valid & pv, consistency_weights(device=gt.device), orders=(0, 1, 2)
+            physical,
+            reference,
+            valid & pv,
+            consistency_weights(device=gt.device),
+            orders=(0, 1, 2),
+            scales=temporal_scales,
+            sample_weight=sample_weight,
         )
         raw = 0.00504118762977 * within + 0.01 * cross
-        temporal, factor = budget_temporal_loss(primary, raw, 1, max_total_fraction=0.30)
+        temporal, factor = budget_temporal_loss(primary, raw, 1, max_total_fraction=0.15)
         loss = primary + temporal
+
+        def fraction(flag):
+            # DDP average of rank means; padding correction keeps the global
+            # denominator equal to actual observations, not physical filler rows.
+            return (flag.float() * sample_weight).mean()
+
         metrics = {
             "loss/primary": primary.detach(),
+            "loss/normalized/position": pos.detach(),
+            "loss/normalized/relative_position": relative.detach(),
+            "loss/normalized/rotation_flow": rotation_flow.detach(),
+            "loss/normalized/rotation_endpoint": rotation_endpoint.detach(),
+            "loss/normalized/wrist": wrist.detach(),
+            "loss/normalized/finger": finger.detach(),
             "loss/temporal/within_raw": within.detach(),
             "loss/temporal/cross_raw": cross.detach(),
             "loss/temporal/weighted": temporal.detach(),
             "metric/temporal/fraction": temporal.detach() / loss.detach().clamp_min(1e-12),
             "metric/temporal/budget_factor": factor.detach(),
-            "metric/previous/model_fraction": (inputs["camera_previous_source"] == 0)
-            .float()
-            .mean(),
-            "metric/previous/rw_fraction": (inputs["camera_previous_source"] == 2).float().mean(),
+            "metric/previous/model_fraction": fraction(inputs["camera_previous_source"] == 0),
+            "metric/previous/rw_fraction": fraction(inputs["camera_previous_source"] == 2),
         }
         metrics.update(
             {
-                "metric/pose_rmse_m": pos.detach().sqrt(),
-                "metric/rotation_rmse_rad": (mse(angle).detach() * 3).sqrt(),
+                "metric/pose_rmse_m": mse(p - r, direct=False).detach().sqrt(),
+                "metric/rotation_rmse_rad": (mse(angle, direct=False).detach() * 3).sqrt(),
                 "metric/wrist_rmse_rad": mse(physical[..., 42:48] - target[..., 42:48])
                 .detach()
                 .sqrt(),
                 "metric/finger_rmse_rad": mse(physical[..., 48:] - target[..., 48:])
                 .detach()
                 .sqrt(),
-                "metric/previous/dropout_fraction": (inputs["camera_previous_source"] == 1)
-                .float()
-                .mean(),
-                "metric/previous/gt_fraction": (inputs["camera_previous_source"] == 3)
-                .float()
-                .mean(),
+                "metric/previous/dropout_fraction": fraction(inputs["camera_previous_source"] == 1),
+                "metric/previous/gt_fraction": fraction(inputs["camera_previous_source"] == 3),
             }
         )
         if "camera_feedback_requested" in inputs:
-            metrics["metric/previous/cache_miss_fraction"] = (
-                (
-                    (inputs["camera_feedback_requested"] > 0.5)
-                    & (inputs["camera_previous_source"] != 0)
-                )
-                .float()
-                .mean()
+            metrics["metric/previous/cache_miss_fraction"] = fraction(
+                (inputs["camera_feedback_requested"] > 0.5)
+                & (inputs["camera_previous_source"] != 0)
             )
         metrics.update({"loss/within/" + k: v for k, v in wm.items()})
         metrics.update({"loss/cross/" + k: v for k, v in cm.items()})

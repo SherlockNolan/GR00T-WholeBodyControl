@@ -31,7 +31,9 @@ class Policy:
         model = Gr00tN1d7.from_pretrained(
             str(checkpoint), local_files_only=True, torch_dtype=torch.float32
         )
-        model.backbone.to(dtype=torch.bfloat16)
+        from gr00t.data.camera_spatial_resume import restore_saved_backbone_precision
+
+        restore_saved_backbone_precision(model, checkpoint)
         model.action_head.float()
         model.cuda().requires_grad_(False).eval()
         self.policy = G1CameraSpatialPolicy(

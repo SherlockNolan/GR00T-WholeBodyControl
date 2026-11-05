@@ -330,7 +330,7 @@ def test_native_dit_backward_inference_save_reload(tmp_path, alternate):
     head.train()
     output = head(bb, batch)
     assert torch.isfinite(output.loss)
-    assert output.loss_metrics["metric/temporal/fraction"] <= 0.300001
+    assert output.loss_metrics["metric/temporal/fraction"] <= 0.150001
     output.loss.backward()
     assert all(torch.isfinite(p.grad).all() for p in head.parameters() if p.grad is not None)
     assert head.g1_spatial_previous_chunk_segment_embedding.grad is not None
@@ -351,8 +351,8 @@ def test_native_dit_backward_inference_save_reload(tmp_path, alternate):
     torch.manual_seed(9)
     torch.testing.assert_close(action, other.get_action(bb, batch).action_pred)
     w = consistency_weights()
-    assert w[0] == 0.1 and w[15] == 1 and not w[30:].any()
-    assert (w[1:16] >= w[:15]).all() and (w[16:31] <= w[15:30]).all()
+    assert w[0] == 0.1 and w[14] == 1 and w[15] < 1 and not w[30:].any()
+    assert (w[1:15] >= w[:14]).all() and (w[15:31] <= w[14:30]).all()
 
 
 def test_history_augmentation_bridge_preserves_gt_and_current_anchor():
@@ -459,6 +459,39 @@ def test_batched_feedback_unrolls_from_model_not_gt(tmp_path):
             a[:, :18], samples[int(round(t * 10))]["previous_full"][15:, :18] + 0.01, atol=5e-7
         )
     assert sum(not x.any() for x in model.previous_seen) == 2  # two actual bootstraps
+
+    cache = producer.CausalRollinCache(max_states=16)
+    model.previous_seen = []
+    assert (
+        producer.produce(
+            model,
+            Data(),
+            store,
+            [dict(episode=0, t0=0.9)],
+            checkpoint_step=100,
+            batch_size=2,
+            rollin_cache=cache,
+        )
+        == 1
+    )
+    assert len(model.previous_seen) == 3
+    model.previous_seen = []
+    assert (
+        producer.produce(
+            model,
+            Data(),
+            store,
+            [dict(episode=0, t0=1.2)],
+            checkpoint_step=100,
+            batch_size=2,
+            rollin_cache=cache,
+        )
+        == 1
+    )
+    assert len(model.previous_seen) == 1  # reuse .0/.3/.6; generate only demanded predecessor .9
+    assert len(cache.states) <= 16
+    cache.begin(101)
+    assert not cache.states  # same weights may be reused; new weights never inherit old states
 
     class BadModel(Model):
         def get_action(self, inputs):

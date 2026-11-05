@@ -8,7 +8,7 @@ when weights change; the cache records the actual producer checkpoint age.
 """
 
 import argparse
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 import hashlib
 import json
 from pathlib import Path
@@ -18,12 +18,49 @@ from gr00t.data.camera_spatial_dataset import CameraSpatialDataset, CameraSpatia
 from gr00t.data.camera_spatial_feedback import (
     CameraPreviousStore,
     FeedbackClockUnavailable,
+    exact_future_requests,
+    prune_bounded_entries,
     save_json,
 )
 from gr00t.policy.g1_camera_spatial_policy import SpatialWorldChunk, aligned_previous
 from gr00t.policy.g1_workhorse_runtime import load_camera_calibration
 import numpy as np
 import torch
+
+
+class CausalRollinCache:
+    """Bounded CPU prefix states, generated solely to serve actual demands.
+
+    These states are not injectable entries. Reuse only actual outputs from
+    the same checkpoint; changing weights clears them, with no GT warm-start.
+    """
+
+    def __init__(self, max_states=8192):
+        if max_states < 1:
+            raise ValueError("Positive bounded roll-in state count required")
+        self.max_states, self.checkpoint = max_states, None
+        self.states = OrderedDict()
+
+    def begin(self, checkpoint):
+        if checkpoint != self.checkpoint:
+            self.states.clear()
+            self.checkpoint = checkpoint
+
+    def predecessor(self, episode, phase, before):
+        matches = [key for key in self.states if key[:2] == (episode, phase) and key[2] < before]
+        if not matches:
+            return phase, None
+        key = max(matches, key=lambda x: x[2])
+        chunk = self.states[key]
+        self.states.move_to_end(key)
+        return key[2] + 3, chunk
+
+    def put(self, episode, tick, chunk):
+        key = (episode, tick % 3, tick)
+        self.states[key] = chunk
+        self.states.move_to_end(key)
+        while len(self.states) > self.max_states:
+            self.states.popitem(last=False)
 
 
 def produce(
@@ -36,11 +73,16 @@ def produce(
     batch_size,
     max_wall_seconds=None,
     progress=None,
+    rollin_cache=None,
 ):
     # Same episode/phase shares a causal history. The three phases correspond
     # to10Hz observations and a0.3s replan, never arbitrary approximate cursors.
-    lookups = {(ep, round(t, 7)): i for i, (ep, t) in enumerate(data.index)}
+    lookups = getattr(data, "_producer_query_lookup", None)
+    if lookups is None:
+        lookups = {(ep, round(t, 7)): i for i, (ep, t) in enumerate(data.index)}
+        data._producer_query_lookup = lookups
     grouped = defaultdict(list)
+    deadlines = {}
     for r in requests:
         ep, t = int(r["episode"]), float(r["t0"])
         if (ep, round(t, 7)) not in lookups:
@@ -51,9 +93,19 @@ def produce(
         if abs(tick * 0.1 - t) > 1e-6:
             raise ValueError("Demand is not a genuine10Hz exposure")
         grouped[(ep, tick % 3)].append(tick)
+        if "needed_step" in r:
+            key = (ep, tick)
+            deadlines[key] = min(deadlines.get(key, r["needed_step"]), r["needed_step"])
     lanes = []
+    if rollin_cache is not None:
+        rollin_cache.begin(checkpoint_step)
     for (ep, phase), demanded in grouped.items():
-        lanes.append(dict(ep=ep, tick=phase, targets=set(demanded), end=max(demanded), chunk=None))
+        tick, chunk = (
+            rollin_cache.predecessor(ep, phase, min(demanded))
+            if rollin_cache is not None
+            else (phase, None)
+        )
+        lanes.append(dict(ep=ep, tick=tick, targets=set(demanded), end=max(demanded), chunk=chunk))
     commits = 0
     started = time.monotonic()
     inference_queries = 0
@@ -62,6 +114,17 @@ def produce(
         features, samples, active = [], [], []
         for lane in group:
             ep, tick = lane["ep"], lane["tick"]
+            if deadlines:
+                try:
+                    current = store.training_step()
+                except FeedbackClockUnavailable:
+                    return commits
+                lane["targets"] = {
+                    x for x in lane["targets"] if deadlines.get((ep, x), current) >= current - 4
+                }
+                if not lane["targets"]:
+                    continue
+                lane["end"] = max(lane["targets"])
             if tick > lane["end"]:
                 continue
             t = tick * 0.1
@@ -71,6 +134,7 @@ def produce(
                     raise ValueError("Cannot claim a causal model prefix without predecessor")
                 store.commit(ep, t, lane["chunk"], checkpoint_step=checkpoint_step)
                 commits += 1
+                lane["targets"].remove(tick)
             if tick == lane["end"]:
                 continue  # Generate only predecessor, never the demanded future.
             item = data[lookups[(ep, round(t, 7))]]
@@ -80,6 +144,8 @@ def produce(
                 "camera_previous_reference",
                 "camera_previous_source",
                 "camera_feedback_requested",
+                "camera_feedback_query_index",
+                "camera_feedback_gt_valid",
             ):
                 item.pop(key, None)
             previous, valid = aligned_previous(lane["chunk"], sample)
@@ -124,6 +190,8 @@ def produce(
                         flush=True,
                     )
                     continue
+                if rollin_cache is not None:
+                    rollin_cache.put(lane["ep"], lane["tick"], lane["chunk"])
                 lane["tick"] += 3
                 lanes.append(lane)
         elapsed = time.monotonic() - started
@@ -209,7 +277,11 @@ def main():
         profile["root"], namespace=profile["namespace"], control_root=profile.get("control_root")
     )
     model, loaded_step = None, None
+    rollin_cache = CausalRollinCache()
     pool_size = int(profile.get("query_pool_size", 0))
+    exact_demand = bool(profile.get("exact_future_demand", False))
+    if exact_demand and pool_size:
+        raise ValueError("Exact-demand producer cannot build a ready-query pool")
     flat_index = (
         [
             (ep, float(t))
@@ -245,15 +317,36 @@ def main():
                     dict(namespace=store.namespace, checkpoint_step=step, indices=planned_indices),
                 )
         elif checkpoint:
-            for path in sorted(
-                (store.root / "requests").glob("*.json"),
-                key=lambda x: x.stat().st_mtime,
-                reverse=True,
-            ):
-                r = json.loads(path.read_text())
+            if exact_demand:
+                requests = exact_future_requests(store, current_step)
+                limit = max(
+                    1024,
+                    int(
+                        4
+                        * 0.1
+                        * int(profile["global_query_pairs"])
+                        * int(profile["lookahead_steps"])
+                    )
+                    + 1,
+                )
+                prune_bounded_entries(
+                    store,
+                    keep_keys={store.key(r["episode"], r["t0"]) for r in requests},
+                    max_entries=limit,
+                )
+            else:
+                requests = [
+                    json.loads(path.read_text())
+                    for path in sorted(
+                        (store.root / "requests").glob("*.json"),
+                        key=lambda x: x.stat().st_mtime,
+                        reverse=True,
+                    )
+                ]
+            for r in requests:
                 if r["namespace"] != store.namespace:
                     raise ValueError("Foreign request namespace")
-                entry = store.root / "entries" / (path.stem + ".npz")
+                entry = store.root / "entries" / (store.key(r["episode"], r["t0"]) + ".npz")
                 needed = True
                 if entry.exists():
                     with np.load(entry, allow_pickle=False) as z:
@@ -265,18 +358,17 @@ def main():
                     break
         if pending:
             if loaded_step != step:
+                from gr00t.data.camera_spatial_resume import restore_saved_backbone_precision
                 from gr00t.model.gr00t_n1d7.gr00t_n1d7 import Gr00tN1d7
                 from gr00t.model.gr00t_n1d7.processing_gr00t_n1d7 import Gr00tN1d7Processor
 
                 del model
                 torch.cuda.empty_cache()
-                model = (
-                    Gr00tN1d7.from_pretrained(
-                        str(checkpoint), local_files_only=True, torch_dtype=torch.bfloat16
-                    )
-                    .cuda()
-                    .eval()
+                model = Gr00tN1d7.from_pretrained(
+                    str(checkpoint), local_files_only=True, torch_dtype=torch.float32
                 )
+                restore_saved_backbone_precision(model, checkpoint)
+                model = model.cuda().eval()
                 model.action_head.float()
                 processor = Gr00tN1d7Processor.from_pretrained(
                     str(checkpoint), local_files_only=True
@@ -316,6 +408,7 @@ def main():
                 checkpoint_step=step,
                 batch_size=args.batch_size,
                 progress=progress,
+                rollin_cache=rollin_cache,
             )
             if planned_indices is not None and count == len(pending):
                 save_json(
@@ -333,7 +426,7 @@ def main():
             )
         if args.once:
             return
-        time.sleep(5 if pending else 15)
+        time.sleep(0.1 if exact_demand and pending else 5 if pending else 2 if exact_demand else 15)
 
 
 if __name__ == "__main__":

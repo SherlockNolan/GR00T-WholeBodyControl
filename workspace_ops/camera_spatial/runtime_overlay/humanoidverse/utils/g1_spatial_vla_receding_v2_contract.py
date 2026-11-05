@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+
 from humanoidverse.utils.g1_receding_horizon_v2_contract import (
     FUTURE_REFERENCE_ROW_DIM,
     REFERENCE_DT_S,

@@ -139,6 +139,15 @@ class NativeProcessor:
                 shutil.copy2(source, path / "paligemma_tokenizer.model")
 
     def collate(self, samples):
+        pairs = [sample.get("g1_spatial_consistency_pair") for sample in samples]
+        if any(value is not None for value in pairs):
+            if not all(value is not None and len(value) == 2 for value in pairs):
+                raise ValueError("A batch cannot mix paired and unpaired camera queries")
+            batch = self.collate([p[0] for p in pairs] + [p[1] for p in pairs])
+            batch["inputs"]["g1_spatial_consistency_pair_count"] = torch.tensor(
+                len(pairs), dtype=torch.int64
+            )
+            return batch
         contents = [sample["native_content"] for sample in samples]
         if self.kind == "psi0":
             from .history_policy import format_vlm_history

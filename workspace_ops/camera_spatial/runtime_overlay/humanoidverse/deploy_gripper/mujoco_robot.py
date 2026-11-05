@@ -1,12 +1,11 @@
 """MuJoCo physical robot runtime and motion-tracking integration."""
 
 from humanoidverse.deploy_gripper.mujoco_common import *  # noqa: F401,F403
+from humanoidverse.deploy_gripper.mujoco_viewer import MViewerPlugin
 from humanoidverse.utils.g1_ankle_hardware import (
     configure_native_ankle_actuators,
     uses_configured_native_ankle_caps,
 )
-
-from humanoidverse.deploy_gripper.mujoco_viewer import MViewerPlugin
 
 
 class MujocoRobot(URCIRobot, MViewerPlugin):

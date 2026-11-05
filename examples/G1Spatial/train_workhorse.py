@@ -36,7 +36,10 @@ def main():
     parser.add_argument("--feedback-start-step", type=int, default=0)
     parser.add_argument("--feedback-query-pool-size", type=int, default=0)
     parser.add_argument("--feedback-validation-gate", type=Path)
+    parser.add_argument("--feedback-lookahead-steps", type=int, default=128)
+    parser.add_argument("--single-query", action="store_true", help="Explicit unpaired diagnostic")
     parser.add_argument("--base-model", type=Path)
+    parser.add_argument("--resume-from-checkpoint", type=Path)
     parser.add_argument("--max-steps", type=int, default=50000)
     parser.add_argument("--global-batch-size", type=int, default=132)
     parser.add_argument("--learning-rate", type=float, default=2e-5)
@@ -46,10 +49,14 @@ def main():
     parser.add_argument("--logging-steps", type=int, default=10)
     parser.add_argument("--save-steps", type=int, default=5000)
     parser.add_argument("--augmentation-config", type=Path)
+    parser.add_argument("--swanlab-project")
+    parser.add_argument("--swanlab-run")
     parser.add_argument(
         "--no-augmentation", action="store_true", help="Explicit clean baseline for A/B tests"
     )
     args = parser.parse_args()
+    if args.camera_spatial and not args.single_query and args.feedback_query_pool_size:
+        parser.error("Paired training uses exact future demand; disable --feedback-query-pool-size")
     _, calibration_hash = load_camera_calibration(args.calibration)
     dataset_type, normalizer_type, initializer = (
         WorkhorseDataset,
@@ -110,6 +117,16 @@ def main():
             ),
         )
         stats_path.write_text(json.dumps(normalizer.statistics, indent=2) + "\n")
+        if args.camera_spatial:
+            from gr00t.data.camera_spatial_loss_scales import (
+                CameraSpatialLossScales,
+                loss_geometry_samples,
+            )
+
+            loss_scales = CameraSpatialLossScales.fit(loss_geometry_samples(data))
+            (args.output / "camera_spatial_loss_normalization.json").write_text(
+                json.dumps(loss_scales.statistics, indent=2) + "\n"
+            )
         # Save the exact calibrated artifact consumed by all inference adapters.
         (args.output / "camera_parameters.json").write_bytes(args.calibration.read_bytes())
         (args.output / "data_contract.json").write_text(
@@ -119,7 +136,10 @@ def main():
                     queries=len(data),
                     calibration_sha256=calibration_hash,
                     contract=normalizer.statistics["contract"],
-                    rgb_validation="performed by dataset at sample read, not claimed by geometry-only preparation",
+                    rgb_validation=(
+                        "performed by dataset at sample read, "
+                        "not claimed by geometry-only preparation"
+                    ),
                 ),
                 indent=2,
             )
@@ -130,9 +150,23 @@ def main():
     if not stats_path.is_file() or not args.base_model or not args.base_model.is_dir():
         parser.error("Run preparation first and provide an existing --base-model directory")
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    if args.global_batch_size % world_size:
+    if args.global_batch_size % world_size and (not args.camera_spatial or args.single_query):
         parser.error("global batch must be divisible by DDP world size")
     normalizer = normalizer_type(json.loads(stats_path.read_text()))
+    resume_state = None
+    if args.resume_from_checkpoint:
+        if not args.camera_spatial:
+            parser.error("Full-state resume here requires the explicit camera-Spatial contract")
+        from gr00t.data.camera_spatial_resume import validate_camera_resume
+
+        resume_state = validate_camera_resume(
+            args.resume_from_checkpoint,
+            world_size=world_size,
+            calibration_hash=calibration_hash,
+            normalizer_hash=normalizer.fingerprint(),
+        )
+        if resume_state["global_step"] >= args.max_steps:
+            parser.error("Resume checkpoint already reached the configured total target")
     if (
         not args.camera_spatial
         and not args.no_augmentation
@@ -157,11 +191,33 @@ def main():
     )
 
     if args.camera_spatial:
+        from gr00t.data.camera_spatial_loss_scales import (
+            LOSS_RECIPE,
+            CameraSpatialLossScales,
+            loss_geometry_samples,
+        )
+
+        loss_path = args.output / "camera_spatial_loss_normalization.json"
+        with (args.output / "loss_normalization.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not loss_path.exists():
+                fitted = CameraSpatialLossScales.fit(loss_geometry_samples(data))
+                from gr00t.data.camera_spatial_feedback import save_json
+
+                save_json(loss_path, fitted.statistics)
+        data.loss_scales = CameraSpatialLossScales(json.loads(loss_path.read_text()))
         augmentation_record.update(
             logic="camera_spatial_backward_history_and_forward_previous_walk_v1",
             previous_noise=True,
             previous_mixture=dict(model=0.1, dropout=0.1, random_walk=0.5, gt=0.3),
-            temporal_total_fraction_cap=0.30,
+            temporal_total_fraction_cap=0.15,
+            loss_recipe=LOSS_RECIPE,
+            query_pairs=not args.single_query,
+            global_query_pairs=args.global_batch_size if not args.single_query else None,
+            global_query_observations=args.global_batch_size * (1 if args.single_query else 2),
+            direct_gt_start_tick=15,
+            gt_velocity_acceleration="entire query including ticks0-14",
+            independent_continuity_loss=False,
         )
         if not args.feedback_root and not args.no_augmentation:
             parser.error("Camera-Spatial augmented training requires --feedback-root")
@@ -174,6 +230,7 @@ def main():
                     + calibration_hash
                     + normalizer.fingerprint()
                     + hashlib.sha256(args.manifest.read_bytes()).hexdigest()
+                    + hashlib.sha256(loss_path.read_bytes()).hexdigest()
                 ).encode()
             ).hexdigest()
             data.feedback = CameraPreviousStore(
@@ -184,6 +241,7 @@ def main():
                 readiness_gate=args.feedback_validation_gate,
                 query_pool=args.feedback_query_pool_size > 0,
             )
+            data.feedback.exact_demand = not args.single_query
             save_json(
                 args.output / "feedback_profile.json",
                 dict(
@@ -193,6 +251,10 @@ def main():
                     target_model_fraction=0.1,
                     injection_start_step=args.feedback_start_step,
                     query_pool_size=args.feedback_query_pool_size,
+                    exact_future_demand=not args.single_query,
+                    lookahead_steps=args.feedback_lookahead_steps,
+                    global_query_pairs=args.global_batch_size if not args.single_query else None,
+                    loss_recipe=LOSS_RECIPE,
                     control_root=str(data.feedback.control_root.resolve()),
                     validation_gate=str(args.feedback_validation_gate.resolve())
                     if args.feedback_validation_gate
@@ -225,11 +287,30 @@ def main():
     with (args.output / "model_initialization.lock").open("a") as initialization_lock:
         fcntl.flock(initialization_lock, fcntl.LOCK_EX)
         model = Gr00tN1d7.from_pretrained(
-            str(args.base_model), local_files_only=True, torch_dtype=torch.bfloat16
+            str(args.resume_from_checkpoint or args.base_model),
+            local_files_only=True,
+            torch_dtype=torch.float32 if resume_state is not None else torch.bfloat16,
         )
-    migration = initializer(
-        model, calibration_sha256=calibration_hash, normalization_sha256=normalizer.fingerprint()
-    )
+    if resume_state is None:
+        migration = initializer(
+            model,
+            calibration_sha256=calibration_hash,
+            normalization_sha256=normalizer.fingerprint(),
+        )
+    else:
+        from gr00t.data.camera_spatial_resume import restore_saved_backbone_precision
+
+        restored = restore_saved_backbone_precision(model, args.resume_from_checkpoint)
+        for config in (model.config, model.action_head.config):
+            config.g1_camera_loss_recipe = "camera-pairs-normalized-executed15-temporal15-v2"
+            config.g1_spatial_unified_temporal_max_total_fraction = 0.15
+        migration = dict(
+            resume=str(args.resume_from_checkpoint),
+            step=resume_state["global_step"],
+            full_optimizer_scheduler_rng=True,
+            restored_backbone_dtypes=restored,
+            no_head_reinitialization=True,
+        )
     model.backbone.requires_grad_(False)
     model.backbone.eval()
     model.action_head.float().requires_grad_(True)
@@ -268,7 +349,11 @@ def main():
     training_args = TrainingArguments(
         output_dir=str(args.output),
         max_steps=args.max_steps,
-        per_device_train_batch_size=args.global_batch_size // world_size,
+        per_device_train_batch_size=(
+            (args.global_batch_size + world_size - 1) // world_size
+            if args.camera_spatial and not args.single_query
+            else args.global_batch_size // world_size
+        ),
         learning_rate=args.learning_rate,
         weight_decay=args.weight_decay,
         warmup_steps=1000,
@@ -301,6 +386,11 @@ def main():
             shutil.copy2(args.output / name, target / name)
         if (args.output / "feedback_profile.json").exists():
             shutil.copy2(args.output / "feedback_profile.json", target / "feedback_profile.json")
+        if args.camera_spatial:
+            shutil.copy2(
+                args.output / "camera_spatial_loss_normalization.json",
+                target / "camera_spatial_loss_normalization.json",
+            )
         processor.save_pretrained(target)
         if args.camera_spatial:
             from gr00t.data.camera_spatial_feedback import save_json
@@ -324,14 +414,61 @@ def main():
                 data.epoch.value = int(state.epoch or 0)
 
         def on_step_end(self, arguments, state, control, **kwargs):
-            if args.camera_spatial and data.feedback and state.is_world_process_zero:
-                data.feedback.write_training_step(state.global_step)
-                if state.global_step == args.feedback_start_step:
-                    control.should_save = True
+            if args.camera_spatial:
+                from gr00t.data.camera_spatial_pairs import camera_checkpoint_step_end
+
+                camera_checkpoint_step_end(
+                    data.feedback,
+                    step=state.global_step,
+                    start_step=args.feedback_start_step,
+                    world_process_zero=state.is_world_process_zero,
+                    control=control,
+                )
 
         def on_train_begin(self, arguments, state, control, **kwargs):
             if args.camera_spatial and data.feedback and state.is_world_process_zero:
                 data.feedback.write_training_step(state.global_step)
+            if resume_state is not None:
+                optimizer = kwargs["optimizer"]
+                steps = [int(v["step"].item()) for v in optimizer.state.values() if "step" in v]
+                expected = int(resume_state["global_step"])
+                if (
+                    state.global_step != expected
+                    or not steps
+                    or min(steps) != expected
+                    or max(steps) != expected
+                ):
+                    raise ValueError("Full-state resume did not restore the optimizer step")
+                saved = torch.load(
+                    args.resume_from_checkpoint / "scheduler.pt",
+                    map_location="cpu",
+                    weights_only=True,
+                )
+                actual = kwargs["lr_scheduler"].state_dict()
+                if actual["last_epoch"] != saved["last_epoch"]:
+                    raise ValueError("Resume changed scheduler position")
+                if any(
+                    abs(group["lr"] - lr) > 1e-12
+                    for group, lr in zip(optimizer.param_groups, saved["_last_lr"])
+                ):
+                    raise ValueError("Resume changed saved learning rate")
+                if state.is_world_process_zero:
+                    (args.output / "RESUME_VERIFIED.json").write_text(
+                        json.dumps(
+                            dict(
+                                checkpoint=str(args.resume_from_checkpoint),
+                                step=expected,
+                                optimizer_min_step=min(steps),
+                                optimizer_max_step=max(steps),
+                                scheduler_last_epoch=actual["last_epoch"],
+                                learning_rates=saved["_last_lr"],
+                                global_query_pairs=args.global_batch_size,
+                                global_observations=2 * args.global_batch_size,
+                                no_head_reinitialization=True,
+                            ),
+                            indent=2,
+                        )
+                    )
 
         def on_log(self, arguments, state, control, logs=None, **kwargs):
             if state.is_world_process_zero and logs:
@@ -351,7 +488,41 @@ def main():
                 )
 
     class WorkhorseTrainer(Trainer):
+        def _load_rng_state(self, checkpoint):
+            super()._load_rng_state(checkpoint)
+            if args.resume_from_checkpoint:
+                (args.output / f"RNG_RESUME_RANK{self.args.process_index}.json").write_text(
+                    json.dumps(
+                        dict(
+                            checkpoint=str(checkpoint),
+                            rank=self.args.process_index,
+                            native_rng_loader_completed=True,
+                        )
+                    )
+                )
+
+        def _get_train_sampler(self, train_dataset=None):
+            if args.camera_spatial and not args.single_query:
+                from gr00t.data.camera_spatial_pairs import CameraPairDemandSampler
+
+                return CameraPairDemandSampler(
+                    train_dataset if train_dataset is not None else self.train_dataset,
+                    global_pairs=args.global_batch_size,
+                    feedback=data.feedback,
+                    seed=self.args.seed,
+                    rank=self.args.process_index,
+                    world_size=world_size,
+                    lookahead_steps=args.feedback_lookahead_steps,
+                )
+            return super()._get_train_sampler(train_dataset)
+
         def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+            if args.camera_spatial and not args.single_query:
+                from gr00t.data.camera_spatial_pairs import bind_demand_previous
+
+                bind_demand_previous(
+                    inputs["inputs"], data, data.feedback, training_step=self.state.global_step
+                )
             # GR00T returns BatchFeature (a Mapping, not a built-in dict).
             # Generic Trainer otherwise treats it as a tuple and indexes [0].
             # Keep the head's exact per-sample mean; there is no legacy loss.
@@ -368,6 +539,12 @@ def main():
             return (loss, outputs) if return_outputs else loss
 
         def log(self, logs, *positional, **kwargs):
+            if args.camera_spatial and not args.single_query:
+                logs["metric/batch/query_pairs"] = args.global_batch_size
+                logs["metric/batch/query_observations"] = 2 * args.global_batch_size
+                logs["metric/batch/padded_query_pairs"] = (
+                    (args.global_batch_size + world_size - 1) // world_size * world_size
+                )
             if args.camera_spatial and getattr(self, "camera_metrics", None):
                 for key, values in self.camera_metrics.items():
                     value = torch.stack(values).float().mean()
@@ -375,24 +552,42 @@ def main():
                 self.camera_metrics.clear()
             return super().log(logs, *positional, **kwargs)
 
+    train_dataset = data
+    if args.camera_spatial and not args.single_query:
+        from gr00t.data.camera_spatial_pairs import CameraSpatialQueryPairs
+
+        train_dataset = CameraSpatialQueryPairs(data)
+    callbacks = [SaveCameraContract()]
+    if args.swanlab_project:
+        from swanlab.integration.transformers import SwanLabCallback
+
+        callbacks.append(
+            SwanLabCallback(project=args.swanlab_project, experiment_name=args.swanlab_run)
+        )
     trainer = WorkhorseTrainer(
         model=model,
         args=training_args,
-        train_dataset=data,
+        train_dataset=train_dataset,
         data_collator=model.collator,
-        callbacks=[SaveCameraContract()],
+        callbacks=callbacks,
     )
     if args.camera_spatial and data.feedback is not None:
-        bootstrap = args.output / "checkpoint-0"
+        bootstrap_step = resume_state["global_step"] if resume_state is not None else 0
+        bootstrap = args.output / f"checkpoint-{bootstrap_step}"
         if bootstrap.exists():
             raise FileExistsError(
                 "Use a fresh run; do not overwrite an existing producer bootstrap"
             )
+        # All ranks must finish the existence check before rank0 creates it.
+        trainer.accelerator.wait_for_everyone()
         trainer.save_model(str(bootstrap))
         if trainer.is_world_process_zero():
             save_runtime_artifacts(bootstrap)
+            if resume_state is not None:
+                (bootstrap / "RESUME_SOURCE.json").write_text(json.dumps(migration, indent=2))
+            data.feedback.write_training_step(bootstrap_step)
         trainer.accelerator.wait_for_everyone()
-    trainer.train()
+    trainer.train(resume_from_checkpoint=str(args.resume_from_checkpoint) if resume_state else None)
     trainer.save_model(str(args.output / "final"))
     if trainer.is_world_process_zero():
         save_runtime_artifacts(args.output / "final")

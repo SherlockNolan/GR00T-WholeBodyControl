@@ -170,7 +170,7 @@ def test_native_forward_backward_checkpoint(kind, tmp_path):
         and model.action_head.previous_segment.grad.abs().sum() > 0
     )
     assert model.action_head.state_encoder.frame_projector[1].weight.grad.abs().sum() > 0
-    assert float(out["loss_metrics"]["metric/temporal/fraction"]) <= 0.300001
+    assert float(out["loss_metrics"]["metric/temporal/fraction"]) <= 0.150001
     model.eval()
     torch.manual_seed(91)
     expected = model.get_action(data)["action_pred"]

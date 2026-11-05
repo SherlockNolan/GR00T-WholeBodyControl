@@ -204,6 +204,7 @@ class CameraSpatialDataset(WorkhorseDataset):
     def __init__(self, *args, feedback=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.feedback = feedback
+        self.loss_scales = None
         self.epoch = multiprocessing.get_context("spawn").Value("q", 0)
 
     def enable_augmentation(self, calibration_path, config=None):
@@ -257,7 +258,14 @@ class CameraSpatialDataset(WorkhorseDataset):
             draw = rng.random() if forced is None else forced
             if draw < 0.1:
                 requested = True
-                value = self.feedback.get(ep, t0, sample) if self.feedback is not None else None
+                # Native demand feedback is bound by Trainer at consumption,
+                # not by prefetched workers before the producer can finish.
+                value = (
+                    self.feedback.get(ep, t0, sample)
+                    if self.feedback is not None
+                    and not getattr(self.feedback, "exact_demand", False)
+                    else None
+                )
                 if value is not None:
                     previous, valid = value
                     reference = previous.copy()
@@ -267,7 +275,10 @@ class CameraSpatialDataset(WorkhorseDataset):
                 valid[:] = False
             elif draw < 0.7:
                 source = 2
-                key = f"{CONTRACT.version}:{self.epoch.value}:{self.rows[ep].get('seed', ep)}:{t0 - 0.3:.7f}"
+                key = (
+                    f"{CONTRACT.version}:{self.epoch.value}:"
+                    f"{self.rows[ep].get('seed', ep)}:{t0 - 0.3:.7f}"
+                )
                 seed = int.from_bytes(
                     hashlib.blake2b(key.encode(), digest_size=8).digest(), "little"
                 )
@@ -282,6 +293,8 @@ class CameraSpatialDataset(WorkhorseDataset):
             camera_previous_valid=valid.astype(np.float32),
             camera_previous_source=np.int64(source),
             camera_feedback_requested=np.float32(requested),
+            camera_feedback_query_index=np.int64(index),
+            camera_feedback_gt_valid=sample["previous_valid"].astype(np.float32),
             camera_action_offset=np.asarray(
                 self.normalizer.statistics["action"]["offset"], np.float32
             ),
@@ -291,6 +304,11 @@ class CameraSpatialDataset(WorkhorseDataset):
             camera_anchor_position=sample["anchor_position"],
             camera_anchor_quaternion=sample["anchor_quaternion"],
         )
+        if getattr(self, "loss_scales", None) is not None:
+            vlm.update(
+                camera_loss_scales=self.loss_scales.temporal,
+                camera_rotation_loss_scale=self.loss_scales.rotation,
+            )
         return vlm
 
 
@@ -300,7 +318,8 @@ def initialize_camera_spatial(model, *, calibration_sha256, normalization_sha256
     No old optimizer/statistics are resumed across this camera/history change.
     """
     import torch
-    from gr00t.model.modules.g1_camera_spatial import CameraSpatialActionHead
+
+    from g1_camera_spatial.objective import CameraSpatialActionHead
 
     config, old = model.config, model.action_head
     config.use_g1_camera_spatial_head = True
@@ -328,7 +347,8 @@ def initialize_camera_spatial(model, *, calibration_sha256, normalization_sha256
     config.g1_spatial_previous_noise_anchor = config.g1_spatial_self_forcing_anchor = False
     config.g1_spatial_visual_history_frames = 4
     config.g1_spatial_state_noise = {}
-    config.g1_spatial_unified_temporal_max_total_fraction = 0.30
+    config.g1_spatial_unified_temporal_max_total_fraction = 0.15
+    config.g1_camera_loss_recipe = "camera-pairs-normalized-executed15-temporal15-v2"
     config.state_dropout_prob = 0.0  # Explicit previous dropout only in this recipe.
     head = CameraSpatialActionHead(config).to(device=old.device, dtype=torch.float32)
     prior = old.state_dict()

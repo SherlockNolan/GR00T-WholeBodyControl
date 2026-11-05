@@ -1,8 +1,8 @@
 {
   "gr00t/data/state_action/g1_camera_spatial.py": "fd2176852cec0f59a2816c97e4643c5ab905bfa59c756cd951bda8f85d3a7808",
   "gr00t/data/state_action/g1_workhorse.py": "47c68803ed71f95a57d9b5763487355f48d61bf674c2ca255c2760f563a31b30",
-  "gr00t/data/camera_spatial_dataset.py": "5418bd89e40c6c8b1d1894014593065486c01981b485deb4eaa820e931ff02dc",
-  "gr00t/data/camera_spatial_feedback.py": "bea521b07d9ac39354e2c93ba1c392e4f8a1ee0cf2e09c7b15c4ee6d0295c3b3",
+  "gr00t/data/camera_spatial_dataset.py": "e03e2b2bfd8e9f968bef2dafc312b746bfc69b65c30e8bcf596b8f0ba591dbae",
+  "gr00t/data/camera_spatial_feedback.py": "bb5a66d9f98e6cb97bfa84a422480af80e7c78c9ad1f70f56ebfe657b0f47d97",
   "gr00t/data/workhorse_dataset.py": "cb597fa8bec1aaf1e74f2c25489adfc1ce4b4be03324f956d627c69721bdc2d3",
   "gr00t/data/workhorse_augmentation.py": "3bf71545cc6e6cdebd40d27c29532590404185b3061b8d066a721bf742d981e6",
   "gr00t/data/workhorse_rgbd.py": "5ba56d8d210ddc03bec766144159224cff034d16cc88777502c15fe282f1f681",
@@ -13,5 +13,11 @@
   "gr00t/model/modules/qwen3_backbone.py": "d60a4b799856cfc3dd2c9927a695746fb5329a6fa6188ba47914a7fc155a5915",
   "gr00t/utils/video_utils.py": "e0ab240153f733ec76b78bb1fd0bc3b51816abd5b579b9966b32ec545b8921e7",
   "gr00t/utils/decoded_video_cache.py": "2bbaea01703d2c9761be31205dff9bc044db9bd18ad8f37fb99d6fe1c948fb41",
-  "gr00t/utils/determinism.py": "b73f26b24dca042e44ab549f2c47714f6a062644493006567e93edd285356986"
+  "gr00t/utils/determinism.py": "b73f26b24dca042e44ab549f2c47714f6a062644493006567e93edd285356986",
+  "gr00t/data/camera_spatial_loss_scales.py": "d8c7ebdde1f14302df110937483bcedb97e50e3372854402c4454fc1c0495569",
+  "gr00t/data/camera_spatial_pairs.py": "c7a1a1574aeef888ee552af54d40f4389dae27b650a93402fb7499372aec5ca2",
+  "gr00t/data/camera_spatial_resume.py": "0283f21710d843815bd758351f1174ee23deac18021649bad7a1e2d21579a06e",
+  "gr00t/model/modules/g1_camera_spatial.py": "87e0e9526774f7b7042deb209c8022736ee083d768be52d445169d1917d92b5f",
+  "examples/G1Spatial/train_workhorse.py": "a82a755ae8add0d3b580b1d984edcb45eb526155ede9b2a691e4e9532744f9bf",
+  "examples/G1Spatial/produce_camera_previous.py": "66b819696e480c0e1c78a323bf16e1b1ef088efd3fb5cd4fb8448abbaa2e26d3"
 }

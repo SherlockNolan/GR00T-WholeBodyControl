@@ -20,11 +20,11 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import torch
+
 from humanoidverse.deploy_gripper.g1_hand_kinematics import (
     project_g1_hand_targets_to_physical_close_branch,
 )
 from humanoidverse.utils.g1_receding_horizon_v2_contract import validate_control_dt
-
 from humanoidverse.utils.g1_spatial_vla_receding_v2_contract import (
     ABSOLUTE_PREVIOUS40_ABI,
     ACTION_GROUPS,
