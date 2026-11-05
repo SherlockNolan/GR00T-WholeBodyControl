@@ -1,7 +1,7 @@
 {
   "gr00t/data/state_action/g1_camera_spatial.py": "fd2176852cec0f59a2816c97e4643c5ab905bfa59c756cd951bda8f85d3a7808",
   "gr00t/data/state_action/g1_workhorse.py": "47c68803ed71f95a57d9b5763487355f48d61bf674c2ca255c2760f563a31b30",
-  "gr00t/data/camera_spatial_dataset.py": "e03e2b2bfd8e9f968bef2dafc312b746bfc69b65c30e8bcf596b8f0ba591dbae",
+  "gr00t/data/camera_spatial_dataset.py": "04c4929f912f37f10ef317a3bbf7a05fea611b622a8ad3af520e210396a75ec0",
   "gr00t/data/camera_spatial_feedback.py": "bb5a66d9f98e6cb97bfa84a422480af80e7c78c9ad1f70f56ebfe657b0f47d97",
   "gr00t/data/workhorse_dataset.py": "cb597fa8bec1aaf1e74f2c25489adfc1ce4b4be03324f956d627c69721bdc2d3",
   "gr00t/data/workhorse_augmentation.py": "3bf71545cc6e6cdebd40d27c29532590404185b3061b8d066a721bf742d981e6",
@@ -18,6 +18,6 @@
   "gr00t/data/camera_spatial_pairs.py": "c7a1a1574aeef888ee552af54d40f4389dae27b650a93402fb7499372aec5ca2",
   "gr00t/data/camera_spatial_resume.py": "0283f21710d843815bd758351f1174ee23deac18021649bad7a1e2d21579a06e",
   "gr00t/model/modules/g1_camera_spatial.py": "87e0e9526774f7b7042deb209c8022736ee083d768be52d445169d1917d92b5f",
-  "examples/G1Spatial/train_workhorse.py": "a82a755ae8add0d3b580b1d984edcb45eb526155ede9b2a691e4e9532744f9bf",
-  "examples/G1Spatial/produce_camera_previous.py": "66b819696e480c0e1c78a323bf16e1b1ef088efd3fb5cd4fb8448abbaa2e26d3"
+  "examples/G1Spatial/train_workhorse.py": "77435aee0cc8371d19362d27e8fb4eb613bd1e8443f367a7ce64dd8a4f1f328d",
+  "examples/G1Spatial/produce_camera_previous.py": "65cda8bf1121298c51b8399004259c47925013f4d87b68cd41dc1df039fe5f12"
 }

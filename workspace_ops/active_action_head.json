@@ -6,7 +6,6 @@
   "contract": "workspace_ops/camera_spatial/contract.json",
   "native_decoder_retained": true,
   "previous_action_shared_encoder": true,
-  "new_statistics_and_optimizer_required": true,
   "global_query_pairs": 132,
   "global_query_observations": 264,
   "previous_cache": "exact future sampler demand only, model branch10%, bounded128 steps",
@@ -14,5 +13,7 @@
   "direct_gt_start_tick": 15,
   "gt_velocity_acceleration": "full query",
   "independent_continuity_loss": false,
-  "training_recipe": "camera-pairs-normalized-executed15-temporal15-v2"
+  "training_recipe": "camera-pairs-normalized-executed15-temporal15-v2",
+  "architecture_migration_requires_new_statistics_and_optimizer": true,
+  "same_architecture_full_state_resume_supported": true
 }

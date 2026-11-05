@@ -27,9 +27,9 @@
     "random_walk": 0.5,
     "gt": 0.3
   },
-  "temporal_total_fraction_cap": 0.3,
+  "temporal_total_fraction_cap": 0.15,
   "anchor": "latest actual calibrated left optical camera SE3",
-  "global_batch": 135,
+  "global_batch": 132,
   "training_steps": 50000,
   "injection_start_step": 5000,
   "pre5000_previous_mixture": {
@@ -38,12 +38,21 @@
     "random_walk": 0.5,
     "gt": 0.4
   },
-  "producer_validation_required": true,
-  "feedback_query_pool_size": 8192,
-  "model_sampling": "whole query selected uniformly within bounded random episode-phase query bank; remaining90% native sampler",
+  "producer_validation_required": false,
+  "feedback_query_pool_size": 0,
+  "model_sampling": "Exact native query-pair sampler future128-step demand; never replace rows from a ready pool",
   "native_decoder_preserved": true,
   "previous_action_shared_encoder": true,
   "training_rtc_clamping": false,
   "source_image_period_s": 0.1,
-  "query_period_s": 0.1
+  "query_period_s": 0.1,
+  "global_query_pairs": 132,
+  "global_query_observations": 264,
+  "feedback_lookahead_steps": 128,
+  "producer_validation_policy": "Optional run-namespace capacity gate; actual model injection must be measured, never inferred from process liveness",
+  "training_recipe": "camera-pairs-normalized-executed15-temporal15-v2",
+  "direct_gt_start_tick": 15,
+  "gt_velocity_acceleration": "full query",
+  "independent_continuity_loss": false,
+  "full_state_resume_supported": true
 }
