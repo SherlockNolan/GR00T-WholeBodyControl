@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Batch causal model roll-ins for demanded camera-previous30 queries only.
+
+Recorded observations are used; previous ALWAYS comes from preceding model
+output in the same0.3s lane, bootstrapped with a masked prefix. No GT previous,
+no future query, no physics success claim. Restart from each lane's beginning
+when weights change; the cache records the actual producer checkpoint age.
+"""
+
+import argparse
+from collections import defaultdict
+import hashlib
+import json
+from pathlib import Path
+import time
+
+from gr00t.data.camera_spatial_dataset import CameraSpatialDataset, CameraSpatialNormalizer
+from gr00t.data.camera_spatial_feedback import (
+    CameraPreviousStore,
+    FeedbackClockUnavailable,
+    save_json,
+)
+from gr00t.policy.g1_camera_spatial_policy import SpatialWorldChunk, aligned_previous
+from gr00t.policy.g1_workhorse_runtime import load_camera_calibration
+import numpy as np
+import torch
+
+
+def produce(
+    model,
+    data,
+    store,
+    requests,
+    *,
+    checkpoint_step,
+    batch_size,
+    max_wall_seconds=None,
+    progress=None,
+):
+    # Same episode/phase shares a causal history. The three phases correspond
+    # to10Hz observations and a0.3s replan, never arbitrary approximate cursors.
+    lookups = {(ep, round(t, 7)): i for i, (ep, t) in enumerate(data.index)}
+    grouped = defaultdict(list)
+    for r in requests:
+        ep, t = int(r["episode"]), float(r["t0"])
+        if (ep, round(t, 7)) not in lookups:
+            raise ValueError("Foreign demand query")
+        if t < 0.3 - 1e-7:
+            continue
+        tick = int(round(t / 0.1))
+        if abs(tick * 0.1 - t) > 1e-6:
+            raise ValueError("Demand is not a genuine10Hz exposure")
+        grouped[(ep, tick % 3)].append(tick)
+    lanes = []
+    for (ep, phase), demanded in grouped.items():
+        lanes.append(dict(ep=ep, tick=phase, targets=set(demanded), end=max(demanded), chunk=None))
+    commits = 0
+    started = time.monotonic()
+    inference_queries = 0
+    while lanes:
+        group, lanes = lanes[:batch_size], lanes[batch_size:]
+        features, samples, active = [], [], []
+        for lane in group:
+            ep, tick = lane["ep"], lane["tick"]
+            if tick > lane["end"]:
+                continue
+            t = tick * 0.1
+            sample = data.geometry(lookups[(ep, round(t, 7))])
+            if tick in lane["targets"]:
+                if lane["chunk"] is None:
+                    raise ValueError("Cannot claim a causal model prefix without predecessor")
+                store.commit(ep, t, lane["chunk"], checkpoint_step=checkpoint_step)
+                commits += 1
+            if tick == lane["end"]:
+                continue  # Generate only predecessor, never the demanded future.
+            item = data[lookups[(ep, round(t, 7))]]
+            for key in (
+                "action",
+                "action_mask",
+                "camera_previous_reference",
+                "camera_previous_source",
+                "camera_feedback_requested",
+            ):
+                item.pop(key, None)
+            previous, valid = aligned_previous(lane["chunk"], sample)
+            item.update(camera_previous=previous, camera_previous_valid=valid)
+            features.append(item)
+            samples.append(sample)
+            active.append(lane)
+        if features:
+            inputs = model.collator(features)["inputs"]
+            with (
+                torch.inference_mode(),
+                torch.autocast(
+                    device_type=model.device.type,
+                    dtype=torch.bfloat16,
+                    enabled=model.device.type == "cuda",
+                ),
+            ):
+                prediction = model.get_action(inputs).action_pred.float().cpu().numpy()
+            inference_queries += len(features)
+            for lane, sample, action in zip(active, samples, prediction):
+                try:
+                    lane["chunk"] = SpatialWorldChunk.from_action(
+                        data.normalizer.denormalize("action", action),
+                        observation_time=sample["observation_time"],
+                        camera_position=sample["anchor_position"],
+                        camera_quaternion=sample["anchor_quaternion"],
+                    )
+                except ValueError as error:
+                    # A bad initial/model prediction is never published as
+                    # valid feedback. Retain demand for retry with newer weights;
+                    # other lanes and the learner keep running.
+                    print(
+                        json.dumps(
+                            dict(
+                                rejected_prediction=True,
+                                episode=lane["ep"],
+                                tick=lane["tick"],
+                                checkpoint_step=checkpoint_step,
+                                reason=str(error),
+                            )
+                        ),
+                        flush=True,
+                    )
+                    continue
+                lane["tick"] += 3
+                lanes.append(lane)
+        elapsed = time.monotonic() - started
+        if progress is not None:
+            progress(
+                dict(
+                    elapsed_seconds=elapsed,
+                    committed=commits,
+                    inference_queries=inference_queries,
+                    remaining_lanes=len(lanes),
+                )
+            )
+        if max_wall_seconds is not None and elapsed >= max_wall_seconds:
+            break
+        # Check age between batches; don't finish an already expired full roll-in.
+        try:
+            age = store.training_step() - checkpoint_step
+        except FeedbackClockUnavailable:
+            break
+        if not 0 <= age <= store.max_age:
+            break
+    return commits
+
+
+def ready_checkpoint(root, current_step):
+    candidates = []
+    for path in root.glob("checkpoint-*"):
+        try:
+            step = int(path.name.split("-")[-1])
+            if not 0 <= current_step - step <= 6500:
+                continue
+            if not (path / "CAMERA_RUNTIME_READY.json").is_file():
+                continue  # Artifacts are written by post-save callback.
+            if (path / "model.safetensors.index.json").exists():
+                index = json.loads((path / "model.safetensors.index.json").read_text())
+                complete = all((path / n).is_file() for n in set(index["weight_map"].values()))
+            else:
+                complete = (path / "model.safetensors").is_file()
+            if complete:
+                candidates.append((step, path))
+        except (ValueError, FileNotFoundError, json.JSONDecodeError):
+            continue
+    return max(candidates, default=(None, None))
+
+
+def plan_query_pool(index, *, size, seed, min_lanes=32):
+    """A bounded random future-query bank, spread over whole causal phase lanes.
+
+    Randomize episode/phase, then query time within those lanes. No task/stage
+    labels or error scores are used. Only selected query overlaps are committed.
+    Whole causal roll-ins are still required to construct every model previous.
+    """
+    lanes = defaultdict(list)
+    for i, (ep, t) in enumerate(index):
+        if t >= 0.3 - 1e-7:
+            lanes[(ep, int(round(t / 0.1)) % 3)].append(i)
+    rng = np.random.default_rng(seed)
+    keys = list(lanes)
+    order = rng.permutation(len(keys))
+    candidates = []
+    for n, j in enumerate(order):
+        candidates.extend(lanes[keys[j]])
+        if len(candidates) >= size and n + 1 >= min(min_lanes, len(keys)):
+            break
+    indices = rng.choice(candidates, size=min(size, len(candidates)), replace=False)
+    return [int(i) for i in indices]
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--run", type=Path, required=True)
+    p.add_argument("--manifest", type=Path, required=True)
+    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--request-budget", type=int, default=256)
+    p.add_argument("--once", action="store_true")
+    args = p.parse_args()
+    if args.batch_size < 1 or args.request_budget < 1:
+        p.error("Positive batch and budget required")
+    profile = json.loads((args.run / "feedback_profile.json").read_text())
+    if hashlib.sha256(args.manifest.read_bytes()).hexdigest() != profile["manifest_sha256"]:
+        raise ValueError("Producer dataset differs from learner manifest")
+    store = CameraPreviousStore(
+        profile["root"], namespace=profile["namespace"], control_root=profile.get("control_root")
+    )
+    model, loaded_step = None, None
+    pool_size = int(profile.get("query_pool_size", 0))
+    flat_index = (
+        [
+            (ep, float(t))
+            for ep, row in enumerate(
+                json.loads(line) for line in args.manifest.read_text().splitlines() if line.strip()
+            )
+            for t in row["query_times"]
+        ]
+        if pool_size
+        else None
+    )
+    while True:
+        try:
+            current_step = store.training_step()
+        except FeedbackClockUnavailable:
+            time.sleep(0.1)
+            continue
+        step, checkpoint = ready_checkpoint(args.run, current_step)
+        pending = []
+        planned_indices = None
+        if checkpoint and pool_size:
+            pool_path = store.root / "READY_QUERY_POOL.json"
+            published_step = (
+                json.loads(pool_path.read_text())["checkpoint_step"] if pool_path.exists() else -1
+            )
+            if published_step != step:
+                planned_indices = plan_query_pool(flat_index, size=pool_size, seed=20261105 + step)
+                pending = [
+                    dict(episode=flat_index[i][0], t0=flat_index[i][1]) for i in planned_indices
+                ]
+                save_json(
+                    store.root / "QUERY_PLAN.json",
+                    dict(namespace=store.namespace, checkpoint_step=step, indices=planned_indices),
+                )
+        elif checkpoint:
+            for path in sorted(
+                (store.root / "requests").glob("*.json"),
+                key=lambda x: x.stat().st_mtime,
+                reverse=True,
+            ):
+                r = json.loads(path.read_text())
+                if r["namespace"] != store.namespace:
+                    raise ValueError("Foreign request namespace")
+                entry = store.root / "entries" / (path.stem + ".npz")
+                needed = True
+                if entry.exists():
+                    with np.load(entry, allow_pickle=False) as z:
+                        age = current_step - int(z["checkpoint_step"])
+                        needed = age >= store.max_age - 3000 and int(z["checkpoint_step"]) < step
+                if needed:
+                    pending.append(r)
+                if len(pending) >= args.request_budget:
+                    break
+        if pending:
+            if loaded_step != step:
+                from gr00t.model.gr00t_n1d7.gr00t_n1d7 import Gr00tN1d7
+                from gr00t.model.gr00t_n1d7.processing_gr00t_n1d7 import Gr00tN1d7Processor
+
+                del model
+                torch.cuda.empty_cache()
+                model = (
+                    Gr00tN1d7.from_pretrained(
+                        str(checkpoint), local_files_only=True, torch_dtype=torch.bfloat16
+                    )
+                    .cuda()
+                    .eval()
+                )
+                model.action_head.float()
+                processor = Gr00tN1d7Processor.from_pretrained(
+                    str(checkpoint), local_files_only=True
+                )
+                normalizer = CameraSpatialNormalizer(
+                    json.loads((checkpoint / "camera_spatial_normalization.json").read_text())
+                )
+                _, sha = load_camera_calibration(checkpoint / "camera_parameters.json")
+                if (
+                    sha != profile["calibration_sha256"]
+                    or normalizer.fingerprint() != profile["normalization_sha256"]
+                ):
+                    raise ValueError("Producer calibration/statistics differ from learner")
+                data = CameraSpatialDataset(
+                    args.manifest,
+                    calibration_sha256=sha,
+                    processor=processor,
+                    normalizer=normalizer,
+                )
+                if model.config.g1_camera_spatial_normalization_sha256 != normalizer.fingerprint():
+                    raise ValueError("Producer normalization differs from checkpoint")
+                if json.loads((checkpoint / "feedback_profile.json").read_text()) != profile:
+                    raise ValueError("Producer checkpoint namespace differs")
+                loaded_step = step
+
+            def progress(value):
+                save_json(
+                    store.root / "PRODUCER_PROGRESS.json",
+                    dict(at=time.time(), checkpoint_step=step, demands=len(pending), **value),
+                )
+
+            count = produce(
+                model,
+                data,
+                store,
+                pending,
+                checkpoint_step=step,
+                batch_size=args.batch_size,
+                progress=progress,
+            )
+            if planned_indices is not None and count == len(pending):
+                save_json(
+                    store.root / "READY_QUERY_POOL.json",
+                    dict(
+                        namespace=store.namespace,
+                        checkpoint_step=step,
+                        indices=planned_indices,
+                        at=time.time(),
+                    ),
+                )
+            print(
+                json.dumps(dict(checkpoint_step=step, demands=len(pending), committed=count)),
+                flush=True,
+            )
+        if args.once:
+            return
+        time.sleep(5 if pending else 15)
+
+
+if __name__ == "__main__":
+    main()

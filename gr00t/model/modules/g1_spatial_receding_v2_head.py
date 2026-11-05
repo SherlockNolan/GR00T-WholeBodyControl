@@ -492,9 +492,9 @@ class G1SpatialRecedingV2Conditioner(nn.Module):
             raise ValueError(
                 f"Spatial v2 condition_dim={condition_dim}; expected explicit23,27,30,76or79"
             )
-        if int(max_history_length) not in (1, 3, 5):
+        if int(max_history_length) not in (1, 3, 5, 13):
             raise ValueError(
-                f"Spatial v2 state history={max_history_length}; expected explicit1,3or legacy5frames"
+                f"Spatial v2 state history={max_history_length}; expected explicit1,3,13or legacy5frames"
             )
         self.condition_dim = int(condition_dim)
         self.max_history_length = int(max_history_length)
@@ -556,9 +556,9 @@ class G1SpatialRecedingV2ActionDecoder(nn.Module):
             raise ValueError("Spatial v2 decoder received a non-v2 action layout")
         self.action_groups = V2_ACTION_GROUPS.copy()
         self.action_horizon = int(action_horizon)
-        if self.action_horizon not in (60, 70, 80):
+        if self.action_horizon not in (45, 60, 70, 80):
             raise ValueError(
-                "Spatial v2 action horizon must match a supported 60/10, "
+                "Spatial v2 action horizon must match camera45/15 or supported 60/10, "
                 f"70/20 or 80/30 ABI; got {self.action_horizon}"
             )
         self.input_dim = int(input_dim)

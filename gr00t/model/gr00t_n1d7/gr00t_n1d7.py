@@ -98,8 +98,6 @@ logger = logging.getLogger(__name__)
 # Preserve their source FP32 values across model input device placement.
 _G1_SPATIAL_FP32_METADATA_KEYS = frozenset(
     {
-        "workhorse_rtc_prior",
-        "workhorse_rtc_weights",
         "g1_spatial_query_anchor_xy_yaw",
         "g1_spatial_trajectory_origin_time_s",
         "g1_spatial_v2_query_control_step",
@@ -2531,10 +2529,10 @@ class Gr00tN1d7(PreTrainedModel):
         )
 
         # Initialize action head
-        if getattr(config, "use_g1_workhorse_head", False):
-            from gr00t.model.modules.g1_workhorse import G1WorkhorseActionHead
+        if getattr(config, "use_g1_camera_spatial_head", False):
+            from gr00t.model.modules.g1_camera_spatial import CameraSpatialActionHead
 
-            self.action_head = G1WorkhorseActionHead(config)
+            self.action_head = CameraSpatialActionHead(config)
         else:
             self.action_head = Gr00tN1d7ActionHead(config)
         from .processing_gr00t_n1d7 import Gr00tN1d7DataCollator
@@ -2570,6 +2568,16 @@ class Gr00tN1d7(PreTrainedModel):
             for key in _G1_SPATIAL_FP32_METADATA_KEYS
             if key in action_inputs and torch.is_floating_point(action_inputs[key])
         }
+        if getattr(self.config, "use_g1_camera_spatial_head", False):
+            fp32_action_metadata.update(
+                {
+                    key: value
+                    for key, value in action_inputs.items()
+                    if (key.startswith("camera_") or key in ("action", "state"))
+                    and torch.is_tensor(value)
+                    and torch.is_floating_point(value)
+                }
+            )
 
         # Move to device and dtype
         def to_device_with_dtype(x):

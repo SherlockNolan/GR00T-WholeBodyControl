@@ -1,0 +1,49 @@
+{
+  "version": "g1-camera-spatial85-prev30-rw-v1",
+  "state_shape": [
+    13,
+    85
+  ],
+  "state_period_s": 0.1,
+  "image_shape": [
+    4,
+    2,
+    320,
+    320,
+    3
+  ],
+  "image_period_s": 0.3,
+  "action_shape": [
+    45,
+    62
+  ],
+  "action_period_s": 0.02,
+  "replan_period_s": 0.3,
+  "previous_steps": 30,
+  "query_shift": 15,
+  "previous_mixture": {
+    "model": 0.1,
+    "dropout": 0.1,
+    "random_walk": 0.5,
+    "gt": 0.3
+  },
+  "temporal_total_fraction_cap": 0.3,
+  "anchor": "latest actual calibrated left optical camera SE3",
+  "global_batch": 135,
+  "training_steps": 50000,
+  "injection_start_step": 5000,
+  "pre5000_previous_mixture": {
+    "model": 0,
+    "dropout": 0.1,
+    "random_walk": 0.5,
+    "gt": 0.4
+  },
+  "producer_validation_required": true,
+  "feedback_query_pool_size": 8192,
+  "model_sampling": "whole query selected uniformly within bounded random episode-phase query bank; remaining90% native sampler",
+  "native_decoder_preserved": true,
+  "previous_action_shared_encoder": true,
+  "training_rtc_clamping": false,
+  "source_image_period_s": 0.1,
+  "query_period_s": 0.1
+}

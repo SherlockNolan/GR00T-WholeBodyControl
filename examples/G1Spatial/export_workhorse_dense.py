@@ -12,7 +12,6 @@ import json
 from pathlib import Path
 import sys
 
-from gr00t.data.state_action.g1_workhorse import CONTRACT, build_sample
 from gr00t.policy.g1_workhorse_runtime import (
     load_camera_calibration,
     measured_camera_pose,
@@ -22,7 +21,20 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 
-def export_dense(rollout, vla_repo, calibration, output, kinematic_model=None, metadata_path=None):
+def export_dense(
+    rollout,
+    vla_repo,
+    calibration,
+    output,
+    kinematic_model=None,
+    metadata_path=None,
+    *,
+    camera_spatial=False,
+):
+    if camera_spatial:
+        from gr00t.data.state_action.g1_camera_spatial import CONTRACT, build_sample
+    else:
+        from gr00t.data.state_action.g1_workhorse import CONTRACT, build_sample
     # Reuse the established command interpretation, including its local-Z
     # semantics. Reimplementing this from raw arrays caused historical bugs.
     sys.path.insert(0, str(vla_repo))
@@ -124,6 +136,15 @@ def export_dense(rollout, vla_repo, calibration, output, kinematic_model=None, m
         camera_positions=np.asarray(camera_positions),
         camera_quaternions=np.asarray(camera_quaternions),
     )
+    if camera_spatial:
+        from gr00t.data.state_action.g1_measured_sixpoint import BODY_JOINT_NAMES
+
+        names = meta["dof_names"]
+        if len(names) != len(set(names)) or any(name not in names for name in BODY_JOINT_NAMES):
+            raise ValueError("Recording lacks unambiguous measured body23 joints")
+        dense["measured_body_joints"] = np.asarray(raw["dof_pos"])[
+            :, [names.index(name) for name in BODY_JOINT_NAMES]
+        ]
     # Both start-state bootstrap and an interior/full-horizon sample must pass.
     for t0 in (0.0, min(1.0, times[-1] - (CONTRACT.horizon - 1) * dt)):
         build_sample(dense, t0)
@@ -146,6 +167,7 @@ def export_dense(rollout, vla_repo, calibration, output, kinematic_model=None, m
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--camera-spatial", action="store_true")
     parser.add_argument("--rollout", type=Path, required=True)
     parser.add_argument("--vla-repo", type=Path, required=True)
     parser.add_argument("--calibration", type=Path, required=True)
@@ -159,7 +181,12 @@ def main():
     print(
         json.dumps(
             export_dense(
-                args.rollout, args.vla_repo, args.calibration, args.output, args.kinematic_model
+                args.rollout,
+                args.vla_repo,
+                args.calibration,
+                args.output,
+                args.kinematic_model,
+                camera_spatial=args.camera_spatial,
             ),
             indent=2,
         )

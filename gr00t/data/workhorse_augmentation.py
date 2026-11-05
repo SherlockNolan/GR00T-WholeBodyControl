@@ -4,8 +4,10 @@ One backward random walk moves recorded body/camera histories; smaller walks
 move wrists/feet. At the newest exposure all walks are identity. RGB uses the
 same camera transforms and calibrated depth. Optional rigid part labels refine
 self-body projection; the paper-style default does not require segmentation. Future clean
-commands, query anchor, current geometric state and measured joint angles are
-never perturbed. This is segmented rigid reprojection, not a new IK/physics run.
+commands, query anchor and current geometric state are never perturbed.
+Measured wrist/finger angles additionally receive small, correlated sensing
+noise, including at t0. This does not move the robot or alter rendered geometry.
+This is segmented rigid reprojection, not a new IK/physics run.
 """
 
 from dataclasses import asdict, dataclass
@@ -16,6 +18,8 @@ from scipy.spatial.transform import Rotation
 
 from gr00t.data.state_action.g1_workhorse import (
     CONTRACT,
+    FINGER_STATE_NOISE_STD_RAD,
+    WRIST_STATE_NOISE_STD_RAD,
     interpolate_stream,
     pack_history,
     unpack_poses,
@@ -31,12 +35,17 @@ PART_LINKS = (None, None, 1, 2, 4, 5)
 
 @dataclass(frozen=True)
 class WorkhorseAugmentationConfig:
-    version: str = "workhorse-history-augmentation-v1"
+    version: str = "workhorse-history-augmentation-v2"
     probability: float = 1.0
     drift_probability: float = 1.0
     photometric_probability: float = 1.0
     history_mask_probability: float = 0.05
     link_mask_probability: float = 0.02
+    joint_measurement_noise_probability: float = 1.0
+    wrist_measurement_noise_std_rad: float = WRIST_STATE_NOISE_STD_RAD
+    finger_measurement_noise_std_rad: float = FINGER_STATE_NOISE_STD_RAD
+    joint_noise_history_correlation: float = 0.8
+    joint_noise_clip_std: float = 3.0
     body_translation_step_m: float = 0.003
     body_rotation_step_rad: float = 0.003
     body_translation_limit_m: float = 0.03
@@ -70,12 +79,19 @@ class WorkhorseAugmentationConfig:
                 raise ValueError(f"Invalid photometric bounds {key}")
         if self.motion_reference_m_s <= 0 or self.maximum_motion_multiplier < 1:
             raise ValueError("Invalid motion-dependent walk scale")
+        if self.joint_noise_history_correlation > 1 or self.joint_noise_clip_std <= 0:
+            raise ValueError("Invalid joint sensing noise correlation/clip")
         return self
 
     @classmethod
     def from_json(cls, path):
         with open(path) as stream:
-            return cls(**json.load(stream)).validate()
+            values = json.load(stream)
+        # Explicit historical v1 configs remain reproducible. Fresh defaults
+        # are v2; do not silently enable a new noise source in an archived run.
+        if values.get("version") == "workhorse-history-augmentation-v1":
+            values.setdefault("joint_measurement_noise_probability", 0.0)
+        return cls(**values).validate()
 
     def to_dict(self):
         return asdict(self)
@@ -404,6 +420,7 @@ class WorkhorseHistoryAugmenter:
             drift_applied=False,
             drift_rejected=False,
             maximum_hole_fraction=0.0,
+            joint_measurement_noise_applied=False,
         )
         if not plan.active:
             return sample, images, metadata
@@ -463,4 +480,25 @@ class WorkhorseHistoryAugmenter:
             result["state"][links[:, link], link * 3 : link * 3 + 3] = 0
             result["state"][links[:, link], 18 + link * 6 : 18 + link * 6 + 6] = 0
         result["masked_links"] = links
+        cfg = self.config
+        if (
+            cfg.joint_measurement_noise_probability > 0
+            and rng.random() < cfg.joint_measurement_noise_probability
+        ):
+            # Measurement error, not pose drift: current angles can be noisy
+            # while the current camera/poses and clean action targets stay exact.
+            # A shared bias models calibration error; the smaller frame term
+            # models sensing jitter without independently shaking every history.
+            sigma = np.repeat(
+                [cfg.wrist_measurement_noise_std_rad, cfg.finger_measurement_noise_std_rad],
+                [6, 14],
+            )
+            rho = cfg.joint_noise_history_correlation
+            noise = np.sqrt(rho) * rng.normal(size=(1, 20)) + np.sqrt(1 - rho) * rng.normal(
+                size=(CONTRACT.state_frames, 20)
+            )
+            noise = np.clip(noise, -cfg.joint_noise_clip_std, cfg.joint_noise_clip_std) * sigma
+            valid = result["state_valid"]
+            result["state"][valid, 58:] += noise[valid].astype(np.float32)
+            metadata["joint_measurement_noise_applied"] = bool((sigma > 0).any())
         return result, output, metadata

@@ -15,7 +15,13 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from gr00t.data.state_action.g1_workhorse import CONTRACT, build_sample, image_indices
+from gr00t.data.state_action.g1_workhorse import (
+    CONTRACT,
+    FINGER_STATE_NOISE_STD_RAD,
+    WRIST_STATE_NOISE_STD_RAD,
+    build_sample,
+    image_indices,
+)
 
 
 class WorkhorseNormalizer:
@@ -44,8 +50,54 @@ class WorkhorseNormalizer:
         payload = json.dumps(self.statistics, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()
 
+    def validate_joint_noise_scales(self, wrist_std, finger_std):
+        """Reject new sensing noise with an incompatible old fitted normalizer.
+
+        Existing checkpoints retain their exact statistics/hash. Refitting only
+        the JSON underneath an old state encoder is not a valid model migration.
+        """
+        sigma = np.repeat([wrist_std, finger_std], [6, 14])
+        scale = np.asarray(self.statistics["state"]["scale"])[58:]
+        bad = np.flatnonzero(scale + 1e-12 < sigma)
+        if len(bad):
+            raise ValueError(
+                "Joint measurement noise exceeds state normalization scale at dimensions "
+                f"{(bad + 58).tolist()}. Prepare fresh noise-aware statistics; do not overwrite "
+                "an existing checkpoint's normalization."
+            )
+
+    def joint_state_diagnostics(self, state, *, warning_z=8.0):
+        """Read-only deployment telemetry, in the same units as model inputs."""
+        value = np.asarray(state)
+        if value.shape[-1] != 78 or not np.isfinite(value).all():
+            raise ValueError("Expected finite measured state78 for joint diagnostics")
+        scale = np.asarray(self.statistics["state"]["scale"])[58:]
+        offset = np.asarray(self.statistics["state"]["offset"])[58:]
+        z = np.abs((value[..., 58:] - offset) / scale).reshape(-1, 20)
+        maximum = z.max(axis=0)
+        return dict(
+            maximum_abs_normalized=float(maximum.max()),
+            outlier_state_dimensions=(np.flatnonzero(maximum > warning_z) + 58).tolist(),
+            small_scale_state_dimensions=(
+                np.flatnonzero(
+                    scale
+                    < np.repeat([WRIST_STATE_NOISE_STD_RAD, FINGER_STATE_NOISE_STD_RAD], [6, 14])
+                )
+                + 58
+            ).tolist(),
+        )
+
     @classmethod
-    def fit(cls, samples):
+    def fit(
+        cls,
+        samples,
+        *,
+        wrist_state_scale_floor_rad=WRIST_STATE_NOISE_STD_RAD,
+        finger_state_scale_floor_rad=FINGER_STATE_NOISE_STD_RAD,
+    ):
+        floors = np.repeat([wrist_state_scale_floor_rad, finger_state_scale_floor_rad], [6, 14])
+        if not np.isfinite(floors).all() or (floors <= 0).any():
+            raise ValueError("State joint scale floors must be finite positive radians")
         moments = {
             key: [0, np.zeros(dim), np.zeros(dim)] for key, dim in (("state", 78), ("action", 74))
         }
@@ -63,20 +115,41 @@ class WorkhorseNormalizer:
                     mean + delta * count / (n + count),
                     m2 + ((values - batch_mean) ** 2).sum(0) + delta**2 * n * count / (n + count),
                 ]
-        stats = {"contract": CONTRACT.to_dict()}
+        stats = {
+            "contract": CONTRACT.to_dict(),
+            "state_joint_normalization": {
+                "version": "physical-joint-scale-floor-v1",
+                "wrist_floor_rad": float(wrist_state_scale_floor_rad),
+                "finger_floor_rad": float(finger_state_scale_floor_rad),
+                "indices": [58, 78],
+                "rule": "max(clean_data_std, physical_measurement_noise_std)",
+            },
+        }
         for key, (n, mean, m2) in moments.items():
             if n < 2:
                 raise ValueError("Insufficient genuine training observations for normalization")
-            scale = np.sqrt(m2 / n)
-            scale = np.where(scale > 1e-5, scale, 1.0)
+            data_std = np.sqrt(m2 / n)
+            scale = np.where(data_std > 1e-5, data_std, 1.0)
+            if key == "state":
+                # Includes exactly constant measured joints. The legacy1e-5
+                # branch created an abrupt1.0 ->1e-5 input-scale discontinuity.
+                scale[58:] = np.maximum(data_std[58:], floors)
             # Rotation6d and projected gravity retain geometric unit scale.
             geometric = slice(18, 57 if key == "state" else 54)
             mean[geometric], scale[geometric] = 0.0, 1.0
-            stats[key] = {"offset": mean.tolist(), "scale": scale.tolist(), "count": n}
+            stats[key] = {
+                "offset": mean.tolist(),
+                "scale": scale.tolist(),
+                "data_std": data_std.tolist(),
+                "count": n,
+            }
         return cls(stats)
 
 
 class WorkhorseDataset(Dataset):
+    contract = CONTRACT
+    build_geometry_sample = staticmethod(build_sample)
+
     def __init__(self, manifest_path, *, calibration_sha256, processor=None, normalizer=None):
         self.manifest_path = Path(manifest_path).resolve()
         self.root = self.manifest_path.parent
@@ -92,7 +165,7 @@ class WorkhorseDataset(Dataset):
         self.index = []
         for i, row in enumerate(rows):
             if (
-                row.get("contract") != CONTRACT.version
+                row.get("contract") != self.contract.version
                 or row.get("calibration_sha256") != calibration_sha256
             ):
                 raise ValueError("Dataset contract/calibration differs from deployment")
@@ -121,7 +194,7 @@ class WorkhorseDataset(Dataset):
         spec = self.rows[i]["geometry_cache"]
         directory = self.root / spec["path"]
         record = json.loads((directory / "READY.json").read_text())
-        if record["contract"] != CONTRACT.to_dict():
+        if record["contract"] != self.contract.to_dict():
             raise ValueError("Prepared geometry uses a different time/coordinate contract")
         if record["calibration_sha256"] != self.calibration_sha256:
             raise ValueError("Prepared geometry calibration differs from the dataset")
@@ -151,7 +224,7 @@ class WorkhorseDataset(Dataset):
             if row >= len(arrays["observation_time"]) or arrays["observation_time"][row] != t0:
                 raise ValueError("Query is absent from the prepared geometry")
             return {key: np.array(value[row], copy=True) for key, value in arrays.items()}
-        return build_sample(self.episode(i), t0)
+        return self.build_geometry_sample(self.episode(i), t0)
 
     def __len__(self):
         return len(self.index)
@@ -164,9 +237,9 @@ class WorkhorseDataset(Dataset):
         for i in range(len(self.rows)):
             arrays = self.prepared_geometry(i)
             yield dict(
-                state=arrays["state"].reshape(-1, CONTRACT.state_dim),
+                state=arrays["state"].reshape(-1, self.contract.state_dim),
                 state_valid=arrays["state_valid"].reshape(-1),
-                action=arrays["action"].reshape(-1, CONTRACT.action_dim),
+                action=arrays["action"].reshape(-1, self.contract.action_dim),
             )
 
     def enable_augmentation(self, calibration_path, config=None):
@@ -288,20 +361,27 @@ class WorkhorseDataset(Dataset):
         vlm = format_vlm_history(
             self.processor, images, row["language"], relative_times=np.stack(selected_times, 1) - t0
         )
+        normalized_state = self.normalize_sample_state(sample)
+        vlm.update(
+            state=normalized_state,
+            state_valid=sample["state_valid"],
+            action=self.normalizer.normalize("action", sample["action"]),
+            action_mask=np.ones((self.contract.horizon, self.contract.action_dim), np.float32),
+            embodiment_id=np.int64(row.get("embodiment_id", 31)),
+        )
+        return self.condition_features(vlm, sample, index)
+
+    def condition_features(self, vlm, sample, index):
+        return vlm
+
+    def normalize_sample_state(self, sample):
         normalized_state = self.normalizer.normalize("state", sample["state"])
         if "masked_links" in sample:
             for link in range(6):
                 dropped = sample["masked_links"][:, link]
                 normalized_state[dropped, link * 3 : link * 3 + 3] = 0
                 normalized_state[dropped, 18 + link * 6 : 18 + link * 6 + 6] = 0
-        vlm.update(
-            state=normalized_state,
-            state_valid=sample["state_valid"],
-            action=self.normalizer.normalize("action", sample["action"]),
-            action_mask=np.ones((CONTRACT.horizon, CONTRACT.action_dim), np.float32),
-            embodiment_id=np.int64(row.get("embodiment_id", 31)),
-        )
-        return vlm
+        return normalized_state
 
 
 def initialize_workhorse_from_groot(model, *, calibration_sha256, normalization_sha256):

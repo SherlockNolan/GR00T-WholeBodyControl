@@ -4,6 +4,8 @@ The caller supplies measured FK history and timestamped stereo frames; this
 class never invokes the legacy Spatial processor to decode action74 as action62.
 """
 
+import warnings
+
 import numpy as np
 import torch
 
@@ -63,6 +65,8 @@ class G1WorkhorsePolicy:
         self.embodiment_id = embodiment_id
         self.history = CameraHistory()
         self.committed_chunk = None
+        self.last_joint_state_diagnostics = None
+        self._warned_joint_state_outlier = False
         self.model.eval()
 
     @torch.no_grad()
@@ -78,6 +82,23 @@ class G1WorkhorsePolicy:
         if ((times[:, 0] > wanted + 1e-7) | (wanted - times[:, 0] > 0.08)).any():
             raise ValueError("Wrong history cadence or stale/future RGB")
         observed = self.history.observation(t0)
+        self.last_joint_state_diagnostics = self.normalizer.joint_state_diagnostics(
+            observed["state"][observed["state_valid"]]
+        )
+        if (
+            self.last_joint_state_diagnostics["outlier_state_dimensions"]
+            and not self._warned_joint_state_outlier
+        ):
+            warnings.warn(
+                "Measured wrist/finger state is outside the checkpoint's training scale: "
+                f"{self.last_joint_state_diagnostics}. Check radians/joint order/calibration. "
+                "An old near-constant state normalizer may amplify small sensing errors; "
+                "do not replace its statistics without adapting the checkpoint. "
+                "Input values are unchanged by this diagnostic.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            self._warned_joint_state_outlier = True
         features = format_vlm_history(
             self.processor, stereo_images, language, relative_times=times - t0
         )

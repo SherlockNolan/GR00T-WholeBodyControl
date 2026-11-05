@@ -1,3 +1,5 @@
+> Latest camera-frame Spatial85 / previous30 training and inference: [workspace_ops/camera_spatial](workspace_ops/camera_spatial/README.md).
+
 > Latest G1 Workhorse training, native backbone adapters, deployment and closed-loop evaluation: [workspace_ops/workhorse](workspace_ops/workhorse/README.md). Older previous40 entrypoints remain historical.
 
 <div align="center">

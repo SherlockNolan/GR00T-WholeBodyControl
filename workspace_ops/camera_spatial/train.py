@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""Explicit camera-contract preparation/training. Never inherits legacy cache flags.
+
+Run --prepare-only to audit dense geometry and fit NEW normalization. For actual
+DDP training use torchrun with --global-batch-size divisible by world size.
+The base model is an existing LOCAL checkpoint; no implicit model download.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import time
+from pathlib import Path
+
+import torch
+
+from g1_camera_spatial.history_dataset import (
+    WorkhorseDataset,
+    WorkhorseNormalizer,
+    initialize_workhorse_from_groot,
+)
+from g1_camera_spatial.runtime import load_camera_calibration
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--calibration", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--camera-spatial", action="store_true")
+    parser.add_argument("--feedback-root", type=Path)
+    parser.add_argument("--feedback-control-root", type=Path)
+    parser.add_argument("--feedback-start-step", type=int, default=0)
+    parser.add_argument("--feedback-query-pool-size", type=int, default=0)
+    parser.add_argument("--feedback-validation-gate", type=Path)
+    parser.add_argument("--base-model", type=Path)
+    parser.add_argument("--max-steps", type=int, default=50000)
+    parser.add_argument("--global-batch-size", type=int, default=132)
+    parser.add_argument("--learning-rate", type=float, default=2e-5)
+    parser.add_argument("--weight-decay", type=float, default=7e-5)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--validated-data", type=Path)
+    parser.add_argument("--logging-steps", type=int, default=10)
+    parser.add_argument("--save-steps", type=int, default=5000)
+    parser.add_argument("--augmentation-config", type=Path)
+    parser.add_argument(
+        "--no-augmentation", action="store_true", help="Explicit clean baseline for A/B tests"
+    )
+    parser.add_argument(
+        "--backbone",
+        choices=["gr00t", "psi0", "pi05"],
+        default=json.loads((Path(__file__).parent / "backbone.json").read_text())["backbone"],
+    )
+    parser.add_argument("--processor-path", type=Path)
+    parser.add_argument("--vlm-config", type=Path)
+    parser.add_argument("--swanlab-project")
+    parser.add_argument("--swanlab-run")
+    parser.set_defaults(
+        camera_spatial=True,
+        feedback_start_step=5000,
+        feedback_query_pool_size=8192,
+        global_batch_size=135,
+        workers=8,
+        save_steps=3000,
+    )
+    args = parser.parse_args()
+    own = json.loads((Path(__file__).parent / "backbone.json").read_text())["backbone"]
+    if args.backbone != own:
+        parser.error("Use the selected native backbone repository/environment")
+    _, calibration_hash = load_camera_calibration(args.calibration)
+    dataset_type, normalizer_type, _initializer = (
+        WorkhorseDataset,
+        WorkhorseNormalizer,
+        initialize_workhorse_from_groot,
+    )
+    if args.camera_spatial:
+        from g1_camera_spatial.dataset import (
+            CameraSpatialDataset,
+            CameraSpatialNormalizer,
+            initialize_camera_spatial,
+        )
+
+        dataset_type, normalizer_type, _initializer = (
+            CameraSpatialDataset,
+            CameraSpatialNormalizer,
+            initialize_camera_spatial,
+        )
+    data = dataset_type(args.manifest, calibration_sha256=calibration_hash)
+    args.output.mkdir(parents=True, exist_ok=True)
+    prefix = "camera_spatial" if args.camera_spatial else "workhorse"
+    stats_name = prefix + "_normalization.json"
+    augmentation_name = prefix + "_augmentation.json"
+    stats_path = args.output / stats_name
+    from g1_camera_spatial.augmentation import WorkhorseAugmentationConfig
+    from g1_camera_spatial.history_geometry import (
+        FINGER_STATE_NOISE_STD_RAD,
+        WRIST_STATE_NOISE_STD_RAD,
+    )
+
+    augmentation = (
+        WorkhorseAugmentationConfig.from_json(args.augmentation_config)
+        if args.augmentation_config
+        else WorkhorseAugmentationConfig()
+    )
+    if args.camera_spatial:
+        from dataclasses import replace
+
+        augmentation = replace(augmentation, joint_measurement_noise_probability=0)
+    if args.prepare_only:
+        if stats_path.exists():
+            raise FileExistsError(
+                "Use a fresh preparation directory; do not overwrite run statistics"
+            )
+        normalizer = normalizer_type.fit(
+            data.normalization_samples(),
+            **(
+                {}
+                if args.camera_spatial
+                else dict(
+                    wrist_state_scale_floor_rad=max(
+                        WRIST_STATE_NOISE_STD_RAD, augmentation.wrist_measurement_noise_std_rad
+                    ),
+                    finger_state_scale_floor_rad=max(
+                        FINGER_STATE_NOISE_STD_RAD, augmentation.finger_measurement_noise_std_rad
+                    ),
+                )
+            ),
+        )
+        stats_path.write_text(json.dumps(normalizer.statistics, indent=2) + "\n")
+        # Save the exact calibrated artifact consumed by all inference adapters.
+        (args.output / "camera_parameters.json").write_bytes(args.calibration.read_bytes())
+        (args.output / "data_contract.json").write_text(
+            json.dumps(
+                dict(
+                    manifest=str(args.manifest.resolve()),
+                    queries=len(data),
+                    calibration_sha256=calibration_hash,
+                    contract=normalizer.statistics["contract"],
+                    rgb_validation="performed by dataset at sample read, not claimed by geometry-only preparation",
+                ),
+                indent=2,
+            )
+            + "\n"
+        )
+        print(f"Prepared {len(data)} dense camera-frame queries; no training launched")
+        return
+    if not stats_path.is_file() or not args.base_model or not args.base_model.is_dir():
+        parser.error("Run preparation first and provide an existing --base-model directory")
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if args.global_batch_size % world_size:
+        parser.error("global batch must be divisible by DDP world size")
+    normalizer = normalizer_type(json.loads(stats_path.read_text()))
+    if (
+        not args.camera_spatial
+        and not args.no_augmentation
+        and augmentation.probability > 0
+        and augmentation.joint_measurement_noise_probability > 0
+    ):
+        normalizer.validate_joint_noise_scales(
+            augmentation.wrist_measurement_noise_std_rad,
+            augmentation.finger_measurement_noise_std_rad,
+        )
+    if not args.no_augmentation:
+        data.enable_augmentation(args.calibration, augmentation)
+    augmentation_record = dict(
+        enabled=not args.no_augmentation,
+        config=augmentation.to_dict(),
+        logic="workhorse_backward_history_plus_joint_sensing",
+        legacy_state_noise=False,
+        previous_noise=False,
+        clean_future_targets=True,
+        clean_current_camera_and_geometry=not args.camera_spatial,
+        clean_actual_camera_anchor=True,
+    )
+
+    if args.camera_spatial:
+        augmentation_record.update(
+            logic="camera_spatial_backward_history_and_forward_previous_walk_v1",
+            previous_noise=True,
+            previous_mixture=dict(model=0.1, dropout=0.1, random_walk=0.5, gt=0.3),
+            temporal_total_fraction_cap=0.30,
+        )
+        if not args.feedback_root and not args.no_augmentation:
+            parser.error("Camera-Spatial augmented training requires --feedback-root")
+        if args.feedback_root:
+            from g1_camera_spatial.feedback import CameraPreviousStore, save_json
+
+            namespace = hashlib.sha256(
+                (
+                    str(args.output.resolve())
+                    + calibration_hash
+                    + normalizer.fingerprint()
+                    + hashlib.sha256(args.manifest.read_bytes()).hexdigest()
+                ).encode()
+            ).hexdigest()
+            data.feedback = CameraPreviousStore(
+                args.feedback_root,
+                namespace=namespace,
+                control_root=args.feedback_control_root,
+                start_step=args.feedback_start_step,
+                readiness_gate=args.feedback_validation_gate,
+                query_pool=args.feedback_query_pool_size > 0,
+            )
+            save_json(
+                args.output / "feedback_profile.json",
+                dict(
+                    root=str(args.feedback_root.resolve()),
+                    namespace=namespace,
+                    max_checkpoint_age_steps=6500,
+                    target_model_fraction=0.1,
+                    injection_start_step=args.feedback_start_step,
+                    query_pool_size=args.feedback_query_pool_size,
+                    control_root=str(data.feedback.control_root.resolve()),
+                    validation_gate=str(args.feedback_validation_gate.resolve())
+                    if args.feedback_validation_gate
+                    else None,
+                    manifest_sha256=hashlib.sha256(args.manifest.read_bytes()).hexdigest(),
+                    normalization_sha256=normalizer.fingerprint(),
+                    calibration_sha256=calibration_hash,
+                    contract=data.contract.to_dict(),
+                ),
+            )
+
+    # Import the established GR00T model, processor and collator only in its
+    # complete training environment. Geometry preparation stays CPU-only.
+    from transformers import Trainer, TrainerCallback, TrainingArguments, set_seed
+
+    if os.environ.get("GROOT_DISABLE_UNUSED_DEEPSPEED") == "1":
+        # Same runtime-only-image compatibility as Gr00tTrainer: this job uses
+        # native DDP/AdamW, so Accelerate must not import an unused CUDA builder.
+        import accelerate.accelerator as accelerate_accelerator
+        import accelerate.utils.other as accelerate_other
+
+        accelerate_accelerator.is_deepspeed_available = lambda: False
+        accelerate_other.is_deepspeed_available = lambda: False
+
+    set_seed(42)
+    # Serialize cold model imports/NAS reads, retaining the successful shared-host
+    # initialization pattern. This lock never monitors or stops a live learner.
+    if (args.output / "camera_parameters.json").read_bytes() != args.calibration.read_bytes():
+        raise ValueError("Prepared and training camera calibration differ")
+    prepared_contract = json.loads((args.output / "data_contract.json").read_text())
+    if prepared_contract["manifest"] != str(args.manifest.resolve()) or prepared_contract[
+        "queries"
+    ] != len(data):
+        raise ValueError("Prepared and training query manifest differ")
+    with (args.output / "model_initialization.lock").open("a") as initialization_lock:
+        fcntl.flock(initialization_lock, fcntl.LOCK_EX)
+        if args.backbone == "gr00t":
+            from gr00t.model.gr00t_n1d7.gr00t_n1d7 import Gr00tN1d7
+            from gr00t.model.gr00t_n1d7.processing_gr00t_n1d7 import Gr00tN1d7Processor
+
+            model = Gr00tN1d7.from_pretrained(
+                str(args.base_model), local_files_only=True, torch_dtype=torch.bfloat16
+            )
+            from gr00t.data.camera_spatial_dataset import initialize_camera_spatial
+
+            migration = initialize_camera_spatial(
+                model,
+                calibration_sha256=calibration_hash,
+                normalization_sha256=normalizer.fingerprint(),
+            )
+            model.backbone.requires_grad_(False).eval()
+            model.action_head.float().requires_grad_(True)
+            model.action_head.state_encoder.requires_grad_(False)
+            processor = Gr00tN1d7Processor.from_pretrained(
+                str(args.base_model), local_files_only=True
+            )
+        else:
+            if not args.processor_path:
+                parser.error("Native Psi0/Pi0.5 require --processor-path")
+            from g1_camera_spatial.native import initialize
+
+            model, processor, migration = initialize(
+                args.backbone,
+                args.base_model,
+                args.processor_path,
+                calibration_hash=calibration_hash,
+                normalizer_hash=normalizer.fingerprint(),
+                vlm_config_path=args.vlm_config,
+            )
+    data.processor = processor
+    data.normalizer = normalizer
+    # Force actual stereo input decoding before allocating an optimizer/job.
+    if args.validated_data:
+        receipt = json.loads(args.validated_data.read_text())
+        if not (
+            receipt.get("passed")
+            and receipt["manifest_sha256"] == hashlib.sha256(args.manifest.read_bytes()).hexdigest()
+            and receipt["calibration_sha256"] == calibration_hash
+            and receipt["episodes"] == len(data.rows)
+            and receipt["queries"] == len(data)
+        ):
+            raise ValueError("Prepared data receipt does not certify this exact dataset")
+        data[0]
+    else:
+        seen = set()
+        for first, (episode, _) in enumerate(data.index):
+            if episode not in seen:
+                data[first]
+                seen.add(episode)
+    if int(os.environ.get("RANK", "0")) == 0:
+        (args.output / "architecture_migration.json").write_text(
+            json.dumps(migration, indent=2) + "\n"
+        )
+        (args.output / augmentation_name).write_text(
+            json.dumps(augmentation_record, indent=2) + "\n"
+        )
+    training_args = TrainingArguments(
+        output_dir=str(args.output),
+        max_steps=args.max_steps,
+        per_device_train_batch_size=args.global_batch_size // world_size,
+        learning_rate=args.learning_rate,
+        weight_decay=args.weight_decay,
+        warmup_steps=1000,
+        lr_scheduler_type="cosine",
+        optim="adamw_torch_fused",
+        bf16=True,
+        dataloader_num_workers=args.workers,
+        dataloader_prefetch_factor=1 if args.workers > 0 else None,
+        dataloader_persistent_workers=args.workers > 0,
+        remove_unused_columns=False,
+        save_steps=args.save_steps,
+        save_total_limit=3,
+        logging_steps=args.logging_steps,
+        logging_first_step=True,
+        logging_nan_inf_filter=False,
+        disable_tqdm=True,
+        report_to="none",
+        ddp_find_unused_parameters=False,
+    )
+
+    def save_runtime_artifacts(target):
+        target.mkdir(parents=True, exist_ok=True)
+        for name in (
+            stats_name,
+            "camera_parameters.json",
+            "data_contract.json",
+            "architecture_migration.json",
+            augmentation_name,
+        ):
+            shutil.copy2(args.output / name, target / name)
+        if (args.output / "feedback_profile.json").exists():
+            shutil.copy2(args.output / "feedback_profile.json", target / "feedback_profile.json")
+        processor.save_pretrained(target)
+        if args.camera_spatial:
+            from g1_camera_spatial.feedback import save_json
+
+            save_json(
+                target / "CAMERA_RUNTIME_READY.json",
+                dict(
+                    contract=data.contract.to_dict(),
+                    calibration_sha256=calibration_hash,
+                    normalization_sha256=normalizer.fingerprint(),
+                ),
+            )
+
+    class SaveCameraContract(TrainerCallback):
+        def __init__(self):
+            self.last_time = time.monotonic()
+            self.last_step = 0
+
+        def on_epoch_begin(self, arguments, state, control, **kwargs):
+            if args.camera_spatial:
+                data.epoch.value = int(state.epoch or 0)
+
+        def on_step_end(self, arguments, state, control, **kwargs):
+            if args.camera_spatial and data.feedback:
+                if state.is_world_process_zero:
+                    data.feedback.write_training_step(state.global_step)
+                if state.global_step == args.feedback_start_step:
+                    control.should_save = True
+
+        def on_train_begin(self, arguments, state, control, **kwargs):
+            if args.camera_spatial and data.feedback and state.is_world_process_zero:
+                data.feedback.write_training_step(state.global_step)
+
+        def on_log(self, arguments, state, control, logs=None, **kwargs):
+            if state.is_world_process_zero and logs:
+                now = time.monotonic()
+                values = dict(logs, step=state.global_step)
+                if state.global_step > self.last_step:
+                    values["seconds_per_step"] = (now - self.last_time) / (
+                        state.global_step - self.last_step
+                    )
+                print(json.dumps(values), flush=True)
+                self.last_time, self.last_step = now, state.global_step
+
+        def on_save(self, arguments, state, control, **kwargs):
+            if state.is_world_process_zero:
+                save_runtime_artifacts(
+                    Path(arguments.output_dir) / f"checkpoint-{state.global_step}"
+                )
+
+    class WorkhorseTrainer(Trainer):
+        def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+            # GR00T returns BatchFeature (a Mapping, not a built-in dict).
+            # Generic Trainer otherwise treats it as a tuple and indexes [0].
+            # Keep the head's exact per-sample mean; there is no legacy loss.
+            outputs = dict(model(**inputs))
+            loss = outputs["loss"]
+            if args.camera_spatial:
+                metrics = outputs.get("loss_metrics", {})
+                if not hasattr(self, "camera_metrics"):
+                    self.camera_metrics = {}
+                for key, value in metrics.items():
+                    self.camera_metrics.setdefault(key, []).append(value.detach())
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Non-finite clean Workhorse flow loss")
+            return (loss, outputs) if return_outputs else loss
+
+        def log(self, logs, *positional, **kwargs):
+            if args.camera_spatial and getattr(self, "camera_metrics", None):
+                for key, values in self.camera_metrics.items():
+                    value = torch.stack(values).float().mean()
+                    logs[key] = self.accelerator.gather(value).mean().item()
+                self.camera_metrics.clear()
+            return super().log(logs, *positional, **kwargs)
+
+    callbacks = [SaveCameraContract()]
+    if args.swanlab_project:
+        from swanlab.integration.transformers import SwanLabCallback
+
+        callbacks.append(
+            SwanLabCallback(project=args.swanlab_project, experiment_name=args.swanlab_run)
+        )
+    trainer = WorkhorseTrainer(
+        model=model,
+        args=training_args,
+        train_dataset=data,
+        data_collator=model.collator,
+        callbacks=callbacks,
+    )
+    if args.camera_spatial and data.feedback is not None:
+        bootstrap = args.output / "checkpoint-0"
+        if bootstrap.exists():
+            raise FileExistsError(
+                "Use a fresh run; do not overwrite an existing producer bootstrap"
+            )
+        trainer.accelerator.wait_for_everyone()
+        trainer.save_model(str(bootstrap))
+        if trainer.is_world_process_zero():
+            save_runtime_artifacts(bootstrap)
+        trainer.accelerator.wait_for_everyone()
+    trainer.train()
+    trainer.save_model(str(args.output / "final"))
+    if trainer.is_world_process_zero():
+        save_runtime_artifacts(args.output / "final")
+
+
+if __name__ == "__main__":
+    main()

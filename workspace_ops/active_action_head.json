@@ -1,0 +1,10 @@
+{
+  "architecture": "g1-camera-spatial85-prev30-rw-v1",
+  "backbone": "gr00t",
+  "entry": "workspace_ops/camera_spatial/train.py",
+  "inference_entry": "workspace_ops/camera_spatial/serve.py",
+  "contract": "workspace_ops/camera_spatial/contract.json",
+  "native_decoder_retained": true,
+  "previous_action_shared_encoder": true,
+  "new_statistics_and_optimizer_required": true
+}

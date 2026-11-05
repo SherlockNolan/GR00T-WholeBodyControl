@@ -328,52 +328,14 @@ class Gr00tTrainer(Trainer):
             self.add_callback(ImportanceFlushCallback(self))
 
     def _load_optimizer_and_scheduler(self, checkpoint):
-        if checkpoint is None or os.environ.get("GROOT_RESUME_ACTION_HEAD_FROM_FULL") != "1":
-            result = super()._load_optimizer_and_scheduler(checkpoint)
-            if checkpoint is not None and os.environ.get("GROOT_OPTIMIZER") == "adamw_torch_fused":
-                from gr00t.experiment.optimizer_runtime import restore_fused_adamw_runtime
+        result = super()._load_optimizer_and_scheduler(checkpoint)
+        if checkpoint is not None and os.environ.get("GROOT_OPTIMIZER") == "adamw_torch_fused":
+            from gr00t.experiment.optimizer_runtime import restore_fused_adamw_runtime
 
-                logging.info(
-                    "FUSED_ADAMW_RESUME_RUNTIME %s", restore_fused_adamw_runtime(self.optimizer)
-                )
-            return result
-        if (
-            os.environ.get("G1_ACTION_HEAD_ONLY") != "1"
-            or self.is_deepspeed_enabled
-            or self.is_fsdp_enabled
-            or str(self.args.optim.value) != "adamw_torch"
-        ):
-            raise ValueError(
-                "Full-to-head optimizer migration supports only audited head-only AdamW/DDP"
-            )
-        from gr00t.experiment.action_head_resume import prepare_action_head_optimizer_view
-
-        view = Path(self.args.output_dir) / "action_head_optimizer_resume"
-        if self.accelerator.is_main_process:
-            receipt = prepare_action_head_optimizer_view(
-                checkpoint,
-                view,
-                self.model,
-                self.optimizer,
-                self.get_decay_parameter_names(self.model),
-            )
             logging.info(
-                "ACTION_HEAD_OPTIMIZER_SUBSET %s",
-                {k: v for k, v in receipt.items() if k != "target_names"},
+                "FUSED_ADAMW_RESUME_RUNTIME %s", restore_fused_adamw_runtime(self.optimizer)
             )
-        self.accelerator.wait_for_everyone()
-        # Reuse HF loading for AdamW and the original scheduler. Model/TrainerState
-        # and per-rank RNG still restore from the untouched original checkpoint.
-        super()._load_optimizer_and_scheduler(str(view))
-        expected = int(os.environ["GROOT_EXPECTED_RESUME_STEP"])
-        if self.lr_scheduler.last_epoch != expected:
-            raise ValueError("Head-only transition lost the original scheduler step")
-        logging.info(
-            "ACTION_HEAD_OPTIMIZER_RESUMED step=%s groups=%s lr=%s",
-            expected,
-            [len(g["params"]) for g in self.optimizer.param_groups],
-            self.lr_scheduler.get_last_lr(),
-        )
+        return result
 
     def _flush_importance_feedback(self):
         if not self._importance_enabled:
@@ -644,39 +606,7 @@ class Gr00tTrainer(Trainer):
         # the Spatial action head immediately before forward.  Traverse the
         # small set of wrappers used by DDP/Accelerate without assuming one
         # particular distributed layout.
-        pending = [model]
-        visited: set[int] = set()
-        spatial_action_head = None
-        while pending:
-            candidate = pending.pop()
-            if id(candidate) in visited:
-                continue
-            visited.add(id(candidate))
-            action_head = getattr(candidate, "action_head", None)
-            if action_head is not None:
-                action_head._g1_spatial_trainer_global_step = int(self.state.global_step)
-                spatial_action_head = action_head
-            for attribute in ("module", "model", "base_model", "_orig_mod"):
-                wrapped = getattr(candidate, attribute, None)
-                if wrapped is not None and wrapped is not candidate:
-                    pending.append(wrapped)
         if os.environ.get("G1_SPATIAL_FEEDBACK_REQUESTS"):
-            rtc = bool(
-                getattr(
-                    getattr(spatial_action_head, "config", None), "g1_spatial_rtc_enabled", False
-                )
-            )
-            rtc_feedback = os.environ.get("G1_SPATIAL_RTC_PREDICTED_PREFIX", "0") == "1"
-            prefix_source = getattr(
-                getattr(spatial_action_head, "config", None),
-                "g1_spatial_rtc_training_prefix_source",
-                "demonstration",
-            )
-            if rtc != rtc_feedback or (rtc and prefix_source != "mixed_predicted"):
-                if rtc or rtc_feedback:
-                    raise ValueError(
-                        "RTC demand injection must explicitly enable mixed_predicted prefix training"
-                    )
             feedback_step_path = os.environ.get("G1_SPATIAL_FEEDBACK_STEP_PATH")
             step = int(self.state.global_step)
             if (
@@ -692,16 +622,22 @@ class Gr00tTrainer(Trainer):
             if not hasattr(self, "_late_feedback"):
                 from gr00t.data.demand_previous import LateFeedback
 
-                self._late_feedback = LateFeedback(self.train_dataset, rtc_prefix_only=rtc)
+                self._late_feedback = LateFeedback(self.train_dataset)
             self._late_feedback.apply(inputs["inputs"], self.state.global_step)
-        elif (
-            spatial_action_head is not None
-            and getattr(
-                spatial_action_head.config, "g1_spatial_rtc_training_prefix_source", "demonstration"
-            )
-            == "mixed_predicted"
-        ):
-            raise ValueError("Mixed RTC training requires live demand requests and fresh producers")
+        pending = [model]
+        visited: set[int] = set()
+        while pending:
+            candidate = pending.pop()
+            if id(candidate) in visited:
+                continue
+            visited.add(id(candidate))
+            action_head = getattr(candidate, "action_head", None)
+            if action_head is not None:
+                action_head._g1_spatial_trainer_global_step = int(self.state.global_step)
+            for attribute in ("module", "model", "base_model", "_orig_mod"):
+                wrapped = getattr(candidate, attribute, None)
+                if wrapped is not None and wrapped is not candidate:
+                    pending.append(wrapped)
 
         # Use parent implementation to preserve built-in functionality.
         loss, outputs = super().compute_loss(
@@ -779,15 +715,6 @@ class Gr00tTrainer(Trainer):
                     pred_sample,
                 )
 
-        if model.training and os.environ.get("GROOT_ALLOW_UNEVEN_DDP_BATCH") == "1":
-            from gr00t.experiment.uneven_batch import ddp_mean_weight
-
-            weight = ddp_mean_weight(
-                int(os.environ["GROOT_DDP_GLOBAL_PAIRS"]),
-                self.args.world_size,
-                self.args.process_index,
-            )
-            loss = loss * weight
         return (loss, outputs) if return_outputs else loss
 
     def training_step(self, model, inputs, num_items_in_batch=None):

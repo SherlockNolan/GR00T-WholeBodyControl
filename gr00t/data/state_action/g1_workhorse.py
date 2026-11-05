@@ -39,6 +39,12 @@ class WorkhorseContract:
 
 CONTRACT = WorkhorseContract()
 
+# Initial engineering tolerances in physical radians, not measured hardware
+# accuracy. These are shared by the new joint-sensing augmentation and state
+# normalization; never infer sensing accuracy from a nearly stationary demo.
+WRIST_STATE_NOISE_STD_RAD = 0.01
+FINGER_STATE_NOISE_STD_RAD = 0.02
+
 
 def rotation_to_6d(matrix):
     matrix = np.asarray(matrix)
