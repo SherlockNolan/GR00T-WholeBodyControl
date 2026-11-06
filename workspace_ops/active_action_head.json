@@ -11,7 +11,7 @@
   "previous_cache": "exact native sampler future4096-step forecast; native128-step fallback; leased; checkpoint age6500",
   "temporal_total_fraction_cap": 0.15,
   "independent_continuity_loss": false,
-  "training_recipe": "camera-pairs-identity-blended-reference15-temporal15-v4",
+  "training_recipe": "camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5",
   "same_architecture_full_state_resume_supported": true,
   "empirical_loss_normalization": false,
   "state_frames": 3,
@@ -26,5 +26,6 @@
   "derivative_reference": "same detached blended trajectory",
   "paired_flow_time": true,
   "flow_source_sigma_rad_per_axis": 0.5,
-  "previous_target_source": "actual input after random walk or model-cache binding"
+  "previous_target_source": "actual input after random walk or model-cache binding",
+  "rotation_flow_log": "continuous_valid_segment_lift"
 }

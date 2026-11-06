@@ -122,7 +122,7 @@ def main():
             (args.output / "camera_spatial_loss_normalization.json").write_text(
                 json.dumps(
                     dict(
-                        recipe="camera-pairs-identity-blended-reference15-temporal15-v4",
+                        recipe="camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5",
                         empirical_loss_normalization=False,
                         temporal_scaling="original fixed physical tolerances",
                         temporal_cap=0.15,
@@ -193,7 +193,7 @@ def main():
     )
 
     if args.camera_spatial:
-        LOSS_RECIPE = "camera-pairs-identity-blended-reference15-temporal15-v4"
+        LOSS_RECIPE = "camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5"
         loss_path = args.output / "camera_spatial_loss_normalization.json"
         from gr00t.data.camera_spatial_feedback import save_json
 
@@ -315,7 +315,9 @@ def main():
 
         restored = restore_saved_backbone_precision(model, args.resume_from_checkpoint)
         for config in (model.config, model.action_head.config):
-            config.g1_camera_loss_recipe = "camera-pairs-identity-blended-reference15-temporal15-v4"
+            config.g1_camera_loss_recipe = (
+                "camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5"
+            )
             config.g1_spatial_unified_temporal_max_total_fraction = 0.15
         migration = dict(
             resume=str(args.resume_from_checkpoint),

@@ -50,7 +50,7 @@
   "global_query_observations": 264,
   "feedback_lookahead_steps": 128,
   "producer_validation_policy": "Optional run-namespace capacity gate; actual model injection must be measured, never inferred from process liveness",
-  "training_recipe": "camera-pairs-identity-blended-reference15-temporal15-v4",
+  "training_recipe": "camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5",
   "independent_continuity_loss": false,
   "full_state_resume_supported": true,
   "empirical_loss_normalization": false,
@@ -65,5 +65,6 @@
   "derivative_reference": "same detached blended trajectory",
   "paired_flow_time": true,
   "flow_source_sigma_rad_per_axis": 0.5,
-  "previous_target_source": "actual input after random walk or model-cache binding"
+  "previous_target_source": "actual input after random walk or model-cache binding",
+  "rotation_flow_log": "continuous_valid_segment_lift"
 }

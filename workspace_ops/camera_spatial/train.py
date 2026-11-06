@@ -146,7 +146,7 @@ def main():
             (args.output / "camera_spatial_loss_normalization.json").write_text(
                 json.dumps(
                     dict(
-                        recipe="camera-pairs-identity-blended-reference15-temporal15-v4",
+                        recipe="camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5",
                         empirical_loss_normalization=False,
                         temporal_scaling="original fixed physical tolerances",
                         temporal_cap=0.15,
@@ -217,7 +217,7 @@ def main():
     )
 
     if args.camera_spatial:
-        LOSS_RECIPE = "camera-pairs-identity-blended-reference15-temporal15-v4"
+        LOSS_RECIPE = "camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5"
         loss_path = args.output / "camera_spatial_loss_normalization.json"
         from g1_camera_spatial.feedback import save_json
 
@@ -387,7 +387,9 @@ def main():
                 )
             model.finalize_trainable()
         for config in (model.config, model.action_head.config):
-            config.g1_camera_loss_recipe = "camera-pairs-identity-blended-reference15-temporal15-v4"
+            config.g1_camera_loss_recipe = (
+                "camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5"
+            )
             config.g1_spatial_unified_temporal_max_total_fraction = 0.15
     data.processor = processor
     data.normalizer = normalizer

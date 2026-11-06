@@ -1,5 +1,5 @@
 {
-  "humanoidverse/deploy_gripper/groot_spatial_vla_receding_v2_control.py": "38eca94d5073631ad04392670b455f587c480379d368626aa85ce7688b8b23bc",
+  "humanoidverse/deploy_gripper/groot_spatial_vla_receding_v2_control.py": "957629779f992971438218686c801c10e2db1b432eb7b4d2ef36df16c19f0d44",
   "humanoidverse/deploy_gripper/mujoco_robot.py": "e4d3c4f45580637acfb5d62b8e6e38a115809e57485b3716cee72fccd8024a55",
   "humanoidverse/deploy_gripper/mujoco_viewer.py": "3a47a9710d856554f6f77ae06942dab076bb88ae2b17a22629574fbdbace0797",
   "humanoidverse/deploy_gripper/real_deploy_camera.py": "2ba807976d17603658e56ddb460694f1cd56f24336ce8f25dcdf526046c6a197",

@@ -233,7 +233,7 @@ class CameraSpatialController(G1SpatialVLARecedingV2Controller):
         )
         assert np.isfinite(chunk.positions).all() and np.isfinite(chunk.controls).all()
         assert np.allclose(np.linalg.norm(chunk.quaternions, axis=-1), 1, atol=1e-4)
-        assert step % 15 == 0 and 0 <= step - r["step"] <= 35
+        assert step % 15 == 0 and 15 <= step - r["step"] <= 35
         chunk.executable_window(step * 0.02)
         transport = TrackerChunk(
             r["id"],
@@ -279,9 +279,15 @@ class CameraSpatialController(G1SpatialVLARecedingV2Controller):
     def step(self, robot):
         if self.closed or getattr(robot, "_stop_requested", False):
             return
+        # Reset.UpdateObs runs before routing activates a policy. It must
+        # not consume a prediction or RNG draw before the real control tick0.
+        if getattr(robot, "_ref_pid", 0) < 0:
+            return
         try:
             self._check_robot_contract(robot)
             step = int(robot.timer)
+            if step == self.last_observed_step:
+                return  # Duplicate observations are not new control ticks.
             self._observe(robot, step)
             if step % 15 == 0:
                 if self.pending is not None:

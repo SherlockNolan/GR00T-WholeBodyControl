@@ -40,7 +40,10 @@ class Policy:
         self.reset()
 
     def reset(self, options=None):
-        seed = int((options or {}).get("evaluation_seed", 2026110500))
+        seed = int(
+            (options or {}).get("evaluation_seed", getattr(self, "evaluation_seed", 2026110500))
+        )
+        self.evaluation_seed = seed
         seed_everything(seed)
         self.policy.history = SpatialCameraHistory()
         self.policy.committed_chunk = None
@@ -86,6 +89,7 @@ class Policy:
             action_shape=[45, 62],
             replan_period=0.3,
             wall_s=time.perf_counter() - start,
+            evaluation_seed=self.evaluation_seed,
         )
         print("CAMERA_SPATIAL_QUERY " + json.dumps(dict(t0=o["t0"], **info)), flush=True)
         return result, info

@@ -234,3 +234,49 @@ transition invalidation, world-camera alignment, prefetch bounds, missing tails,
 native recorder/RoPE behavior and exact sampler equality. Do not stop an admitted
 learner for load or injection fluctuations. No host-specific controllers,
 credentials, datasets or model weights are shipped.
+
+
+## 2026-11-06 continuous rotation-flow and startup repair
+
+Training recipe: `camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5`.
+The rotation bridge uses a detached, vectorized continuous quaternion lift over
+each valid trajectory segment/keypoint. A whole segment chooses one log chart,
+so smooth target rotations crossing pi no longer produce opposing per-tick
+flow labels. Physical endpoints are unchanged. Pose/temporal distance metrics
+retain the principal shortest-path SO(3) log. Unsupported full-winding log-pole
+cases raise explicitly; no zero tangent or weaker output guard is substituted.
+
+No extra neural forward, RNG draw, context token or denoising step is added.
+Identity-source0.5rad/axis,132query-pairs264observations, state/image history3,
+previous10/10/50/30, original primary weights and15%temporal cap stay unchanged.
+`metric/rotation_flow/continuous_bridge=1` identifies the corrected forward.
+Existing weight/optimizer shapes remain compatible; weights trained underv4
+need further training to learn the new flow path. A compatible tensor shape
+is not evidence that an unchanged old checkpoint has improved behavior.
+
+The native robot's Reset.UpdateObs calls are gated while routing `_ref_pid<0`.
+Only actual control tick0 submits the first query; duplicate observations at
+the same tick do not resubmit or activate. The first query activates no earlier
+than15ticks. Handshake reset(None) preserves the explicit case seed. The camera
+runtime factory uses `G1_CAMERA_SPATIAL_ENABLED`, not the legacy Workhorse flag.
+
+Regression coverage includes pi crossings, q/-q invariance, padding/gaps,
+small-angle/FP32/BF16/FP16 labels, oracle endpoints, full-turn rejection,512
+random smooth trajectories without RNG changes, startup/reset and native
+forward/backward/reload. Real GR00T54-observation head fwd+bwd measured
+0.292160s→0.292848s(+0.235%); VLM/DDP/dataIO are excluded from that A/B.
+The original real-data tangent jumps6.275/6.273rad fell to0.0496/0.0511rad
+with endpoint errors<5.1e-7rad. Full-size native Psi0/Pi0.5 GPU cost is unmeasured.
+
+The current operator experiment resumes60k→70k with explicit LR1e-6→0 and
+queues the same fixed10-scene physical comparison. This is an experimental
+continuation, not a claim of completed closed-loop improvement. Keep4-step
+inference and the90deg/20ms protection for a fair comparison.
+
+For a fresh continuation, let the native trainer create its producer bootstrap;
+do not precreate checkpoint-<resume-step>. Use a fresh feedback namespace/control
+root after changing output paths or the loss recipe. Materialize the desired
+loss metadata before DDP admission to avoid concurrent recipe-upgrade hashing;
+never relabel a foreign cache to bypass its contract. Do not overwrite an active
+run's code or original checkpoint. See rotation_flow_release_20261106.json for
+the measured validation boundary. No host credentials or weights are shipped.

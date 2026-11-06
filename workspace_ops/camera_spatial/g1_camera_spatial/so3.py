@@ -72,6 +72,85 @@ def so3_relative_log_xyzw(source: torch.Tensor, target: torch.Tensor) -> torch.T
     return so3_log_quat_xyzw(relative)
 
 
+@torch.no_grad()
+def so3_trajectory_log_xyzw(
+    source: torch.Tensor, target: torch.Tensor, valid: torch.Tensor | None = None
+) -> torch.Tensor:
+    """A time-continuous logarithm for each valid trajectory segment/keypoint.
+
+    Only flow-training bridges use this lift; geodesic pose/temporal metrics
+    keep the principal SO(3) log. Inputs broadcast to [..., T, K, 4]; valid is
+    [..., T]. Antipodal quaternion signs are removed by a vectorized prefix
+    product, with independent restarts at invalid-frame gaps. One sign for the
+    WHOLE segment then chooses the lift furthest from the -identity log pole.
+    Angles may exceed pi, preserving the same physical target without a pi-cut
+    jump. A full winding through both quaternion poles has no single log chart;
+    reject its singular case explicitly instead of inventing a zero tangent.
+    This detached label computation adds no model forward/backward or RNG draw.
+    """
+    source, target = torch.broadcast_tensors(source.float(), target.float())
+    if source.ndim < 3 or source.shape[-1] != 4 or source.shape[-3] == 0:
+        raise ValueError("Rotation trajectories require [..., T, K, 4]")
+    if valid is None:
+        valid = torch.ones(source.shape[:-2], device=source.device, dtype=torch.bool)
+    elif valid.shape != source.shape[:-2]:
+        raise ValueError("Rotation trajectory mask must be [..., T]")
+    else:
+        valid = valid.to(device=source.device, dtype=torch.bool)
+    relative = normalize_quat_xyzw(
+        _quat_multiply_xyzw(
+            _quat_conjugate_xyzw(normalize_quat_xyzw(source)), normalize_quat_xyzw(target)
+        )
+    )
+    scalar = relative[..., 3]
+    # Make the first representative of a segment invariant to q/-q, including
+    # exactly pi (w=0), where the largest vector component breaks the tie.
+    vector = relative[..., :3]
+    pivot = vector.gather(-1, vector.abs().argmax(-1, keepdim=True)).squeeze(-1)
+    first_sign = torch.where(torch.where(scalar.abs() < 1e-7, pivot, scalar) < 0, -1.0, 1.0)
+    links = valid[..., 1:] & valid[..., :-1]
+    dot = (relative[..., 1:, :, :] * relative[..., :-1, :, :]).sum(-1)
+    edges = torch.cat(
+        (
+            torch.ones_like(scalar[..., :1, :]),
+            torch.where(links[..., None] & (dot < 0), -1.0, 1.0),
+        ),
+        dim=-2,
+    )
+    prefix = edges.cumprod(dim=-2)
+    prior_valid = torch.cat((torch.zeros_like(valid[..., :1]), valid[..., :-1]), -1)
+    starts = valid & ~prior_valid
+    tick = torch.arange(source.shape[-3], device=source.device)
+    segment = torch.where(starts, tick, 0).cummax(-1).values
+    index = segment[..., None].expand_as(scalar)
+    initial = (first_sign * prefix).gather(-2, index)
+    lifted = relative * (prefix * initial)[..., None]
+    w = lifted[..., 3]
+    low = torch.full_like(w, float("inf")).scatter_reduce_(
+        -2, index, torch.where(valid[..., None], w, float("inf")), reduce="amin"
+    )
+    high = torch.full_like(w, -float("inf")).scatter_reduce_(
+        -2, index, torch.where(valid[..., None], w, -float("inf")), reduce="amax"
+    )
+    balance = torch.where(valid[..., None], (low + high).gather(-2, index), 0.0)
+    lifted = torch.where((balance < -1e-6)[..., None], -lifted, lifted)
+    # Padding keeps the previous principal bridge; it cannot select a valid
+    # segment's chart and it never connects two separated valid segments.
+    principal = torch.where((scalar < 0)[..., None], -relative, relative)
+    lifted = torch.where(valid[..., None, None], lifted, principal)
+    vector, scalar = lifted[..., :3], lifted[..., 3:4]
+    sin_half = vector.norm(dim=-1, keepdim=True)
+    if ((sin_half[..., 0] < 1e-6) & (scalar[..., 0] < 0) & valid[..., None]).any():
+        raise ValueError("Rotation flow trajectory crosses the full-turn logarithm pole")
+    theta = 2.0 * torch.atan2(sin_half, scalar)
+    scale = torch.where(
+        sin_half > 1e-6,
+        theta / sin_half.clamp_min(1e-6),
+        2.0 + sin_half.square() / 3.0,
+    )
+    return vector * scale
+
+
 def so3_integrate_quat_xyzw(quat: torch.Tensor, omega: torch.Tensor) -> torch.Tensor:
     """Right-trivialized group update ``R <- R Exp(omega)``."""
 

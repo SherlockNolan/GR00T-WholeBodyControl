@@ -352,7 +352,9 @@ def initialize_camera_spatial(model, *, calibration_sha256, normalization_sha256
     config.g1_spatial_visual_history_frames = CONTRACT.image_frames
     config.g1_spatial_state_noise = {}
     config.g1_spatial_unified_temporal_max_total_fraction = 0.15
-    config.g1_camera_loss_recipe = "camera-pairs-identity-blended-reference15-temporal15-v4"
+    config.g1_camera_loss_recipe = (
+        "camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5"
+    )
     config.g1_spatial_rotation_flow_reference = "identity"
     config.state_dropout_prob = 0.0  # Explicit previous dropout only in this recipe.
     head = CameraSpatialActionHead(config).to(device=old.device, dtype=torch.float32)

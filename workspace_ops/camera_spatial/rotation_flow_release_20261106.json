@@ -1,0 +1,75 @@
+{
+  "recipe": "camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5",
+  "scope": "continuous rotation-flow labels and matching startup-clock repair",
+  "tensor_abi_unchanged": true,
+  "physical_pose_and_temporal_metrics": "principal SO3 shortest distance unchanged",
+  "rotation_source": "identity plus0.5rad/axis, unchanged",
+  "extra_model_forward_calls": 0,
+  "extra_rng_draws": 0,
+  "inference_steps": 4,
+  "checkpoint_shapes_unchanged": true,
+  "same_state_previous_and_images": true,
+  "temporal_cap": 0.15,
+  "real_gr00t_validation": {
+    "observations": 54,
+    "head_forward_backward_s": {
+      "principal": {
+        "median_s": 0.2921604737639427,
+        "mean_s": 0.29202324400345486,
+        "samples_s": [
+          0.2916290797293186,
+          0.29229089617729187,
+          0.2924203984439373,
+          0.2913488782942295,
+          0.2924201600253582,
+          0.29203005135059357
+        ],
+        "bridge_ms": 0.32947737723588943
+      },
+      "continuous": {
+        "median_s": 0.2928479388356209,
+        "mean_s": 0.29255198997755844,
+        "samples_s": [
+          0.29394152760505676,
+          0.2929478771984577,
+          0.291520144790411,
+          0.2911279648542404,
+          0.2930264249444008,
+          0.29274800047278404
+        ],
+        "bridge_ms": 0.8126774802803993
+      }
+    },
+    "head_overhead_fraction": 0.002353039282903202,
+    "finite_gradients": {
+      "all_finite": true,
+      "parameters_with_nonzero_grad": 586,
+      "continuous_bridge_metric": 1.0,
+      "temporal_fraction": 0.14999987185001373
+    },
+    "real_training_queries": [
+      {
+        "episode": 0,
+        "old_jump_rad": 6.275077819824219,
+        "new_jump_rad": 0.049552906304597855,
+        "endpoint_error_rad": 4.970223130840168e-07
+      },
+      {
+        "episode": 1,
+        "old_jump_rad": 0.029852820560336113,
+        "new_jump_rad": 0.029852820560336113,
+        "endpoint_error_rad": 5.000010219191608e-07
+      },
+      {
+        "episode": 2,
+        "old_jump_rad": 6.272914409637451,
+        "new_jump_rad": 0.05107821524143219,
+        "endpoint_error_rad": 4.6630347583231924e-07
+      }
+    ]
+  },
+  "native_psi_pi_full_gpu_benchmark_measured": false,
+  "closed_loop_success_not_yet_validated": true,
+  "old_weights_require_continued_training": true,
+  "weights_or_data_included": false
+}

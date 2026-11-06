@@ -10,6 +10,7 @@ from .so3 import (
     normalize_quat_xyzw,
     so3_integrate_quat_xyzw,
     so3_relative_log_xyzw,
+    so3_trajectory_log_xyzw,
 )
 from .temporal import _spatial_increment, budget_temporal_loss
 
@@ -215,7 +216,9 @@ class CameraSpatialObjective:
         noise = torch.randn_like(gt)
         q0 = self._rotation_source(inputs)
         qgt = normalize_quat_xyzw(gt[..., 18:42].reshape(len(gt), 45, 6, 4))
-        omega = so3_relative_log_xyzw(q0, qgt)
+        # One continuous lift per query segment, rather than a per-tick pi cut.
+        valid = inputs["action_mask"].bool().all(-1)
+        omega = so3_trajectory_log_xyzw(q0, qgt, valid)
         qt = so3_integrate_quat_xyzw(q0, time[:, None, None, None] * omega)
         xt = (1 - time[:, None, None]) * noise + time[:, None, None] * gt
         xt[..., 18:42] = qt.flatten(-2)
@@ -229,7 +232,6 @@ class CameraSpatialObjective:
         rv = pred["future_heading_key_rot"].float().reshape(len(gt), 45, 6, 3)
         estimate[..., 18:42] = so3_integrate_quat_xyzw(qt, remain[..., None] * rv).flatten(-2)
         physical = estimate * scale + offset
-        valid = inputs["action_mask"].bool().all(-1)
         sample_weight = inputs.get("camera_sample_weight", gt.new_ones(len(gt))).float()
         all_ticks = torch.ones(45, device=gt.device)
 
@@ -281,6 +283,7 @@ class CameraSpatialObjective:
             return (flag.float() * sample_weight).mean()
 
         metrics = {
+            "metric/rotation_flow/continuous_bridge": primary.new_tensor(1.0),
             "loss/primary": primary.detach(),
             "loss/physical/position": pos.detach(),
             "loss/physical/relative_position": relative.detach(),
