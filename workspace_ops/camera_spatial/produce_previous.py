@@ -21,7 +21,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-
 from g1_camera_spatial.dataset import CameraSpatialDataset, CameraSpatialNormalizer
 from g1_camera_spatial.feedback import (
     CameraPreviousStore,
@@ -29,6 +28,7 @@ from g1_camera_spatial.feedback import (
     exact_future_requests,
     save_json,
 )
+from g1_camera_spatial.model_branch_sampling import configured_model_branch_sampling
 from g1_camera_spatial.policy import SpatialWorldChunk, aligned_previous
 from g1_camera_spatial.producer import (
     CausalRollinCache,
@@ -138,6 +138,7 @@ def produce(
     commits = cached_commits
     inference_queries = 0
     data_seconds = collate_seconds = inference_seconds = 0.0
+    rejected_predictions = 0
     while lanes:
         batch_started = time.monotonic()
         group, lanes = lanes[:batch_size], lanes[batch_size:]
@@ -169,6 +170,7 @@ def produce(
         features, samples, active = [], [], []
         reused = []
         feature_indices = []
+        ready_commits = []
         for lane in group:
             ep, tick = lane["ep"], lane["tick"]
             if deadlines:
@@ -188,8 +190,7 @@ def produce(
             if tick in lane["targets"]:
                 if lane["chunk"] is None:
                     raise ValueError("Cannot claim a causal model prefix without predecessor")
-                store.commit(ep, t, lane["chunk"], checkpoint_step=checkpoint_step)
-                commits += 1
+                ready_commits.append((ep, t, lane["chunk"]))
                 lane["targets"].remove(tick)
             if tick == lane["end"]:
                 continue  # Generate only predecessor, never the demanded future.
@@ -215,6 +216,17 @@ def produce(
             feature_indices.append(lookups[(ep, round(t, 7))])
             samples.append(data.geometry(lookups[(ep, round(t, 7))]))
             active.append(lane)
+
+        def commit_lane(item):
+            ep, t, chunk = item
+            return store.commit(ep, t, chunk, checkpoint_step=checkpoint_step)
+
+        if hasattr(data, "_producer_executor"):
+            list(data._producer_executor.map(commit_lane, ready_commits))
+        else:
+            for item in ready_commits:
+                commit_lane(item)
+        commits += len(ready_commits)
         if feature_indices and hasattr(data, "_prefetch"):
             items = data._prefetch.take_many(feature_indices)
         elif feature_indices:
@@ -279,6 +291,7 @@ def produce(
                         camera_quaternion=sample["anchor_quaternion"],
                     )
                 except ValueError as error:
+                    rejected_predictions += 1
                     # A bad initial/model prediction is never published as
                     # valid feedback. Retain demand for retry with newer weights;
                     # other lanes and the learner keep running.
@@ -314,6 +327,7 @@ def produce(
                     if hasattr(model, "_rope_index_cpu")
                     else {},
                     inference_queries=inference_queries,
+                    rejected_predictions=rejected_predictions,
                     gpu_peak_gib=torch.cuda.max_memory_allocated() / 2**30
                     if model.device.type == "cuda"
                     else 0,
@@ -343,6 +357,7 @@ def produce(
                 if hasattr(model, "_rope_index_cpu")
                 else {},
                 inference_queries=inference_queries,
+                rejected_predictions=rejected_predictions,
                 gpu_peak_gib=torch.cuda.max_memory_allocated() / 2**30
                 if model.device.type == "cuda"
                 else 0,
@@ -423,6 +438,8 @@ def main():
     store = CameraPreviousStore(
         profile["root"], namespace=profile["namespace"], control_root=profile.get("control_root")
     )
+    if profile.get("model_branch_sampling") != configured_model_branch_sampling():
+        raise ValueError("Producer model-branch profile differs from learner")
     start_forecaster(args, profile)
     model, loaded_step, data = None, None, None
     rollin_cache = CausalRollinCache(max_states=327680)

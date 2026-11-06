@@ -9,6 +9,7 @@ The base model is an existing LOCAL checkpoint; no implicit model download.
 import argparse
 import os
 
+from g1_camera_spatial.model_branch_sampling import configured_model_branch_sampling
 from g1_camera_spatial.sharded_pair_order import configured_sampling
 
 os.environ.setdefault("GROOT_VLM_FEATURES_ONLY", "1")
@@ -21,7 +22,6 @@ import time
 from pathlib import Path
 
 import torch
-
 from g1_camera_spatial.history_dataset import (
     WorkhorseDataset,
     WorkhorseNormalizer,
@@ -268,6 +268,7 @@ def main():
                 (
                     str(args.output.resolve())
                     + json.dumps(configured_sampling(), sort_keys=True)
+                    + json.dumps(configured_model_branch_sampling(), sort_keys=True)
                     + calibration_hash
                     + normalizer.fingerprint()
                     + hashlib.sha256(args.manifest.read_bytes()).hexdigest()
@@ -298,6 +299,7 @@ def main():
                     world_size=world_size,
                     sampler_seed=42,
                     query_sampling=configured_sampling(),
+                    model_branch_sampling=configured_model_branch_sampling(),
                     training_max_steps=args.max_steps,
                     backbone_kind=args.backbone,
                     loss_recipe=LOSS_RECIPE,

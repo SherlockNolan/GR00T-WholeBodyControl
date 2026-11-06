@@ -1,0 +1,7 @@
+{
+  "version": "episode-phase-contiguous-model-branch-v1",
+  "origin_step": 0,
+  "model_probability": 0.1,
+  "query_order_unchanged": true,
+  "no_cache_readiness_resampling": true
+}

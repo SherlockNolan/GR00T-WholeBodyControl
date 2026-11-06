@@ -12,6 +12,7 @@ import torch
 from torch.utils.data import Dataset, Sampler
 
 from .feedback import FeedbackClockUnavailable, save_json
+from .model_branch_sampling import coherent_model_mask, configured_model_branch_sampling
 from .sharded_pair_order import configured_sampling, pair_order, sampling_contract
 
 
@@ -88,6 +89,7 @@ class CameraPairDemandSampler(Sampler):
         )
         if sampling is not None and sampling != self.sampling:
             raise ValueError("Foreign query sampling contract")
+        self.model_branch_sampling = configured_model_branch_sampling()
         self.dataset, self.global_pairs, self.feedback = dataset, global_pairs, feedback
         self.padded_pairs = math.ceil(global_pairs / world_size) * world_size
         self.seed, self.rank, self.epoch = seed, rank, 0
@@ -118,7 +120,24 @@ class CameraPairDemandSampler(Sampler):
         # view's marginal10%model/10%dropout/50%walk/30%GT probability.
         draws = 0.1 + 0.9 * random[:, 1:]
         model_pair = random[:, 0] < 0.1
+        changed = np.zeros(len(order), bool)
+        if self.model_branch_sampling:
+            model_pair, changed = coherent_model_mask(
+                self.dataset,
+                order,
+                self.shard_segments,
+                seed=self.seed,
+                epoch=self.epoch,
+                global_pairs=self.global_pairs,
+                steps_per_epoch=self.steps_per_epoch,
+                profile=self.model_branch_sampling,
+                legacy=model_pair,
+            )
         draws[model_pair] = random[model_pair, :1]
+        # New correlated selection is independent of the native uniform draws.
+        # Map selected source draws toU[0,.1), retaining10/10/50/30 marginals.
+        new_model = model_pair & changed
+        draws[new_model] = 0.1 * random[new_model, :1]
         plan = []
         correction = self.padded_pairs / self.global_pairs
         for start in range(0, count, self.global_pairs):
@@ -171,6 +190,7 @@ class CameraPairDemandSampler(Sampler):
                 lookahead_steps=self.lookahead_steps,
                 model_fraction=0.1,
                 query_sampling=self.sampling,
+                model_branch_sampling=self.model_branch_sampling,
                 requests=list(requests.values()),
             ),
         )

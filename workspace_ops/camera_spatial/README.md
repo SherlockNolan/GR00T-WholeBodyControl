@@ -311,3 +311,29 @@ Metrics include `loss/temporal/rotation_smooth_raw`, its actual budget-scaled
 `rotation_smooth_weighted`, and `within_weighted`; the latter two sum to
 `loss/temporal/weighted`. This is a soft training regularizer, not a guarantee
 that every four-step inference output is smooth.
+
+
+### Single-GPU demand supply with coherent model branches
+
+For fresh runs export both `CAMERA_QUERY_SAMPLING_PROFILE` (32-episode shard
+profile) and `CAMERA_MODEL_BRANCH_PROFILE` (the included origin-zero
+`model_branch_profile.json`) in the learner AND producer environment. The
+forecaster inherits and verifies both profiles against all rank demand slots.
+For full-state resume set origin_step to the consumed step to preserve the old
+source assignments in the consumed prefix. Without the model-branch environment
+variable the legacy independent source assignment remains available.
+
+The query order, coverage and 10/10/50/30 model/drop/walk/GT marginal mix stay
+unchanged. Model-source choices are correlated within causal episode/phase
+lanes using a uniformly positioned circular interval. This avoids unrolling
+nearly every lane just to provide randomly scattered model previous tokens.
+It does not sample by cache readiness, task success or prediction error.
+Native atomic causal commits are published in parallel by the existing I/O
+executor. Previous tokens still come from actual earlier same-checkpoint
+model predictions; no GT warm start or future labels are used.
+
+Measured on the GitHub 12,000-episode Pi0.5 run, the repair reduced causal
+forward demand by 6.25x on eight actual native shard spans and attained
+9.94% actual model-source observations over a 500-step window with seven
+learners and one producer. This validates supply, not physical task success.
+The new v6 rotation regularizer is retained independently.

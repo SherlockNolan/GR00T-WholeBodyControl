@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .dataset import CameraSpatialDataset
 from .feedback import FeedbackClockUnavailable, read_json_retry, save_json
+from .model_branch_sampling import configured_model_branch_sampling
 from .pairs import CameraPairDemandSampler, CameraSpatialQueryPairs
 from .sharded_pair_order import forecast_through, sampling_contract
 
@@ -51,6 +52,8 @@ class ExactDemandForecast:
                 raise ValueError("Foreign sampler namespace")
             if slot.get("query_sampling", sampling_contract()) != self.sampler.sampling:
                 raise ValueError("Forecast query sampling contract differs from learner")
+            if slot.get("model_branch_sampling") != self.sampler.model_branch_sampling:
+                raise ValueError("Forecast model-branch sampling differs from learner")
             epoch = slot["epoch"]
             if epoch not in self.signatures:
                 signatures = {}
@@ -120,6 +123,8 @@ def main():
         raise ValueError("Require exact native pair demand")
     if hashlib.sha256(args.manifest.read_bytes()).hexdigest() != profile["manifest_sha256"]:
         raise ValueError("Forecast manifest differs from learner")
+    if profile.get("model_branch_sampling") != configured_model_branch_sampling():
+        raise ValueError("Forecast producer environment changes model-branch profile")
     world = args.world_size or profile.get("world_size")
     if not world or (profile.get("world_size") is not None and profile["world_size"] != world):
         raise ValueError("Exact learner world size required")
@@ -158,6 +163,7 @@ def main():
             lookahead_steps=args.lookahead_steps,
             model_fraction=0.1,
             query_sampling=profile.get("query_sampling", sampling_contract()),
+            model_branch_sampling=profile.get("model_branch_sampling"),
             through_shards=11,
             requests=rows,
         )
@@ -173,6 +179,7 @@ def main():
                 native_sampler=True,
                 query_resampling=False,
                 query_sampling=profile.get("query_sampling", sampling_contract()),
+                model_branch_sampling=profile.get("model_branch_sampling"),
             ),
         )
         forecast.prune_plans(current)
