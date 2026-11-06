@@ -3,6 +3,8 @@
 planned cadence0.3s, public action45x62, previous30; no RTC clamping.
 """
 
+import time
+
 import numpy as np
 import torch
 
@@ -155,12 +157,33 @@ class G1CameraSpatialPolicy:
             enabled=self.model.device.type == "cuda",
         ):
             action = self.model.get_action(inputs).action_pred[0].float().cpu().numpy()
-        return SpatialWorldChunk.from_action(
-            self.normalizer.denormalize("action", action),
-            observation_time=t0,
-            camera_position=observed["anchor_position"],
-            camera_quaternion=observed["anchor_quaternion"],
-        )
+        physical_action = self.normalizer.denormalize("action", action)
+        try:
+            return SpatialWorldChunk.from_action(
+                physical_action,
+                observation_time=t0,
+                camera_position=observed["anchor_position"],
+                camera_quaternion=observed["anchor_quaternion"],
+            )
+        except ValueError:
+            import os
+            from pathlib import Path
+
+            debug = os.environ.get("G1_CAMERA_SPATIAL_DEBUG_DIR")
+            if debug:
+                folder = Path(debug)
+                folder.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(
+                    folder / f"rejected_{time.time_ns()}_t{t0:.2f}.npz",
+                    action=physical_action,
+                    t0=t0,
+                    anchor_position=observed["anchor_position"],
+                    anchor_quaternion=observed["anchor_quaternion"],
+                    state=observed["state"],
+                    previous=previous,
+                    previous_valid=valid,
+                )
+            raise
 
     def commit(self, chunk, now):
         chunk.executable_window(now)

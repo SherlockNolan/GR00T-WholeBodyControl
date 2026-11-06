@@ -280,3 +280,14 @@ loss metadata before DDP admission to avoid concurrent recipe-upgrade hashing;
 never relabel a foreign cache to bypass its contract. Do not overwrite an active
 run's code or original checkpoint. See rotation_flow_release_20261106.json for
 the measured validation boundary. No host credentials or weights are shipped.
+
+
+The matching evaluator derives3state/3image history from CONTRACT instead of
+legacy13/4 constants. Suite summaries preserve task IDs without duplicate-key
+construction errors. Raw mathematically rejected predictions are recorded under
+policy_rejections while the original guards remain active. Such model failures
+remain failed outcomes in the fixed-suite denominator; runtime_valid stays false,
+and evaluation_valid is true only with valid scene preflight, actual observations,
+initialization and finite replay. Infrastructure/observation failures still stop
+the suite. Rotated container openings use the native object-frame majority
+geometry with the same physical support/release/stability/area thresholds.

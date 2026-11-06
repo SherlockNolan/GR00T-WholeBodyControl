@@ -145,6 +145,7 @@ def main():
     with (output / "policy.log").open("ab", buffering=0) as log:
         try:
             policy_env = dict(env, CUDA_VISIBLE_DEVICES=str(args.policy_gpu))
+            policy_env["G1_CAMERA_SPATIAL_DEBUG_DIR"] = str(output / "policy_rejections")
             server = subprocess.Popen(
                 [
                     str(args.policy_python.resolve()),
@@ -183,17 +184,23 @@ def main():
                         / "score.json"
                     ).read_text()
                 )
-                results.append(dict(case_id=row["case_id"], task_id=row["task_id"], **score))
+                results.append({**score, "case_id": row["case_id"], "task_id": row["task_id"]})
                 summary = dict(
                     completed=len(results),
                     requested=len(commands),
                     runtime_invalid=sum(not row["runtime_valid"] for row in results),
+                    evaluation_invalid=sum(
+                        not row.get("evaluation_valid", row["runtime_valid"]) for row in results
+                    ),
+                    policy_invalid_predictions=sum(
+                        row.get("policy_invalid_prediction", False) for row in results
+                    ),
                     successes=sum(bool(row["success"]) for row in results),
                     cases=results,
                 )
                 summary["success_rate"] = summary["successes"] / len(results)
                 (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-                if not score["runtime_valid"]:
+                if not score.get("evaluation_valid", score["runtime_valid"]):
                     raise RuntimeError(
                         "Invalid physical/control-chain case; inspect artifacts before continuing"
                     )

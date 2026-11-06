@@ -51,10 +51,11 @@ REAL_DEPLOY_COLLECTION_RUNTIME_PROFILE = getattr(
     "REAL_DEPLOY_COLLECTION_RUNTIME_PROFILE",
     "g1_real_deploy_collection_20260919_v1",
 )
+from g1_camera_spatial.geometry import CONTRACT
 from runtime_contract import validate_camera_profiles, validate_checkpoint
 from runtime_contract import validate_manifest as validate_runtime_manifest
 
-STATE_HISTORY, STATE_DIM = 13, 85
+STATE_HISTORY, STATE_DIM = CONTRACT.state_frames, 85
 
 
 def save(path, value):
@@ -315,7 +316,7 @@ def main():
         model=str(args.model),
         lowlevel=str(args.lowlevel),
         camera_profile=str(args.camera_profile.resolve()),
-        input_rgb_shape=[1, 4, 2, 320, 320, 3],
+        input_rgb_shape=[1, CONTRACT.image_frames, 2, 320, 320, 3],
         bootstrap_motion=str(motion) if prepared else None,
         source_camera=profile.get("source_camera") if profile else None,
         training_file_label_parity=(profile["source_camera"] == "head_camera_left")
@@ -328,7 +329,7 @@ def main():
         )
         if profile
         else None,
-        state_history=13,
+        state_history=CONTRACT.state_frames,
         state_dim=85,
         previous_rows=30,
         query_interval_ticks=15,
@@ -600,7 +601,7 @@ def main():
             if (
                 os.environ.get("G1_EVAL_REQUIRE_VALID_FIRST_CASE") == "1"
                 and len(results) == 1
-                and not results[-1]["runtime_valid"]
+                and not results[-1].get("evaluation_valid", results[-1]["runtime_valid"])
             ):
                 raise RuntimeError(
                     "First-case control-chain validation failed; remaining cases not launched"

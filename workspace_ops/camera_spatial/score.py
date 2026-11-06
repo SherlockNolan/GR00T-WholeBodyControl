@@ -155,14 +155,19 @@ def _score_case(case_dir: Path, audit_output: Path | None = None) -> dict[str, A
     )
     if selected_profile and audit.get("available") and replay_finite:
         import mujoco
-        from humanoidverse.task_generation.open_container_majority import SCHEMA, evaluate_majority
+        from humanoidverse.task_generation.layout_majority_geometry import evaluate_majority
+        from humanoidverse.task_generation.open_container_majority import SCHEMA
 
         profile = json.loads(Path(selected_profile).read_text())
         if profile["schema"] != SCHEMA:
             raise ValueError("Unknown explicit evaluation profile")
         terminal = audit["terminal_check"]
-        if terminal.get("containment_frame") != "world":
-            raise ValueError("Majority profile requires world-fixed opening")
+        frame = terminal.get("containment_frame")
+        if frame not in ("world", "object"):
+            raise ValueError("Unknown declared opening frame")
+        opening_body = terminal.get("containment_body") if frame == "object" else None
+        if frame == "object" and not opening_body:
+            raise ValueError("Missing physical opening body")
         bounds = terminal["required_bounds_containment_frame"]
         model = mujoco.MjModel.from_binary_path(str(required["actual_replay_mjb"]))
         data = mujoco.MjData(model)
@@ -180,6 +185,7 @@ def _score_case(case_dir: Path, audit_output: Path | None = None) -> dict[str, A
             window=profile["terminal_window_frames"],
             maximum_displacement=profile["maximum_displacement_m"],
             tolerance_m=profile["floor_tolerance_m"],
+            opening_body=opening_body,
         )
         legacy = audit
         audit = dict(
@@ -204,6 +210,39 @@ def _score_case(case_dir: Path, audit_output: Path | None = None) -> dict[str, A
         and initialization_valid
         and audit.get("available") is True
         and audit.get("passed") is True
+    )
+    # A native mathematical-reference guard is a model failure, not a reason
+    # to discard the remaining benchmark scenes. Keep runtime_valid unchanged.
+    reference_errors = [
+        "Reference angular step exceeds90deg/20ms",
+        "Reference linear step exceeds1m/20ms",
+        "Invalid/divergent camera-Spatial reference",
+    ]
+    policy_error = next(
+        (
+            text
+            for text in reference_errors
+            if "fail-closed:" in runtime_text and text in runtime_text
+        ),
+        None,
+    )
+    preflight_path = case_dir.parent / "preflight.json"
+    preflight_valid = (
+        preflight_path.exists() and json.loads(preflight_path.read_text()).get("passed") is True
+    )
+    policy_invalid_prediction = bool(
+        policy_error
+        and replay_finite
+        and preflight_valid
+        and observations_valid
+        and initialization_valid
+    )
+    native_runtime_valid = bool(
+        returncode == 0
+        and replay_finite
+        and observations_valid
+        and control_chain_valid
+        and initialization_valid
     )
     return {
         **case,
@@ -233,7 +272,10 @@ def _score_case(case_dir: Path, audit_output: Path | None = None) -> dict[str, A
             and control_chain_valid
             and initialization_valid
         ),
-        "success": success,
+        "evaluation_valid": bool(native_runtime_valid or policy_invalid_prediction),
+        "policy_invalid_prediction": policy_invalid_prediction,
+        "policy_failure_reason": policy_error if policy_invalid_prediction else None,
+        "success": bool(success and not policy_invalid_prediction),
     }
 
 
