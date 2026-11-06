@@ -330,7 +330,7 @@ def test_native_dit_backward_inference_save_reload(tmp_path, alternate):
     head.train()
     output = head(bb, batch)
     assert torch.isfinite(output.loss)
-    assert output.loss_metrics["metric/temporal/fraction"] <= 0.150001
+    assert output.loss_metrics["metric/temporal/fraction"] <= 0.200001
     output.loss.backward()
     assert all(torch.isfinite(p.grad).all() for p in head.parameters() if p.grad is not None)
     assert head.g1_spatial_previous_chunk_segment_embedding.grad is not None

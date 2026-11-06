@@ -12,7 +12,7 @@ from .so3 import (
     so3_relative_log_xyzw,
     so3_trajectory_log_xyzw,
 )
-from .temporal import _spatial_increment, budget_temporal_loss
+from .temporal import _spatial_increment, adjacent_rotation_smoothness, budget_temporal_loss
 
 
 def consistency_weights(*, device=None):
@@ -273,8 +273,13 @@ class CameraSpatialObjective:
         # Cross-query continuity is now encoded in target itself. Do not
         # replace it with this same forward's noisy endpoint prediction or
         # add a second, competing previous-only position/derivative objective.
-        raw = 0.00504118762977 * within
-        temporal, factor = budget_temporal_loss(primary, raw, 1, max_total_fraction=0.15)
+        rotation_smooth = adjacent_rotation_smoothness(qp, valid, sample_weight=sample_weight)
+        # Restore the historical direct adjacent-quaternion penalty inside the
+        # SAME20% budget as GT/blended-target derivative tracking.
+        smooth_raw = 0.25 * rotation_smooth
+        within_raw = 0.00504118762977 * within
+        raw = within_raw + smooth_raw
+        temporal, factor = budget_temporal_loss(primary, raw, 1, max_total_fraction=0.20)
         loss = primary + temporal
 
         def fraction(flag):
@@ -292,6 +297,9 @@ class CameraSpatialObjective:
             "loss/physical/wrist": wrist.detach(),
             "loss/physical/finger": finger.detach(),
             "loss/temporal/within_raw": within.detach(),
+            "loss/temporal/rotation_smooth_raw": rotation_smooth.detach(),
+            "loss/temporal/rotation_smooth_weighted": (smooth_raw * factor).detach(),
+            "loss/temporal/within_weighted": (within_raw * factor).detach(),
             "loss/temporal/weighted": temporal.detach(),
             "metric/temporal/fraction": temporal.detach() / loss.detach().clamp_min(1e-12),
             "metric/temporal/budget_factor": factor.detach(),

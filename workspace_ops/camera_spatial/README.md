@@ -291,3 +291,23 @@ and evaluation_valid is true only with valid scene preflight, actual observation
 initialization and finite replay. Infrastructure/observation failures still stop
 the suite. Rotated container openings use the native object-frame majority
 geometry with the same physical support/release/stability/area thresholds.
+
+
+## Restored adjacent rotation regularizer (2026-11-06, v6)
+
+New training uses `camera-pairs-continuous-flow-adjacent-rotation-temporal20-v6`.
+The historical direct quaternion penalty `mean((1-abs(dot(q[t],q[t+1])))**2)`
+is restored on the reconstructed physical endpoint, with raw coefficient0.25.
+It shares ONE20% final-total-loss budget with existing blended-target velocity/
+acceleration tracking; it does not get a separate20% allowance. Pair validity,
+zero-weight DDP padding, q/-q equivalence and FP32 normalization are preserved.
+This term is separate from matching target angular derivatives. The old code
+contained the term, but inspected recent configurations set its weight to0;
+0.25 is this newly enabled recipe, not a verified past successful-run setting.
+No parameters/tokens/normalizer or inference updates are added. Current admitted
+v5 runs keep their frozen code; v6 takes effect only in a new training launch.
+
+Metrics include `loss/temporal/rotation_smooth_raw`, its actual budget-scaled
+`rotation_smooth_weighted`, and `within_weighted`; the latter two sum to
+`loss/temporal/weighted`. This is a soft training regularizer, not a guarantee
+that every four-step inference output is smooth.

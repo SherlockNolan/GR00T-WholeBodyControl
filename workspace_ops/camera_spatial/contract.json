@@ -27,7 +27,7 @@
     "random_walk": 0.5,
     "gt": 0.3
   },
-  "temporal_total_fraction_cap": 0.15,
+  "temporal_total_fraction_cap": 0.2,
   "anchor": "latest actual calibrated left optical camera SE3",
   "global_batch": 132,
   "training_steps": 50000,
@@ -50,7 +50,7 @@
   "global_query_observations": 264,
   "feedback_lookahead_steps": 128,
   "producer_validation_policy": "Optional run-namespace capacity gate; actual model injection must be measured, never inferred from process liveness",
-  "training_recipe": "camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5",
+  "training_recipe": "camera-pairs-continuous-flow-adjacent-rotation-temporal20-v6",
   "independent_continuity_loss": false,
   "full_state_resume_supported": true,
   "empirical_loss_normalization": false,
@@ -66,5 +66,7 @@
   "paired_flow_time": true,
   "flow_source_sigma_rad_per_axis": 0.5,
   "previous_target_source": "actual input after random walk or model-cache binding",
-  "rotation_flow_log": "continuous_valid_segment_lift"
+  "rotation_flow_log": "continuous_valid_segment_lift",
+  "adjacent_rotation_smooth_weight": 0.25,
+  "adjacent_rotation_smooth_formula": "mean((1-abs(quat_dot))**2)"
 }

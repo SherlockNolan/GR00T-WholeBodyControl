@@ -162,3 +162,26 @@ def budget_temporal_loss(primary, temporal, weight, max_total_fraction=0.20):
     )
     factor = (budget / raw.detach().clamp_min(1e-12)).clamp(max=1)
     return raw * factor, factor
+
+
+def adjacent_rotation_smoothness(quat, valid, *, sample_weight=None):
+    """Historical Spatial (1-|<q[t],q[t+1]>|)^2, with native pair masks.
+
+    This is a direct prediction regularizer, not another GT derivative error.
+    The small-angle penalty is quartic, so ordinary motion is penalized much
+    less than a large single-tick flip. Quaternion signs do not change it.
+    A fixed batch/window denominator preserves zero-loss DDP filler semantics.
+    """
+    if quat.ndim != 4 or quat.shape[-1] != 4 or valid.shape != quat.shape[:2]:
+        raise ValueError("Rotation smoothness requires [B,T,K,4] and [B,T] validity")
+    q = normalize_quat_xyzw(quat.float())
+    if q.shape[1] < 2:
+        return q.sum() * 0
+    if sample_weight is None:
+        sample_weight = q.new_ones(len(q))
+    if sample_weight.shape != (len(q),):
+        raise ValueError("Rotation smoothness requires one sample weight per observation")
+    dot = (q[:, 1:] * q[:, :-1]).sum(-1).abs().clamp(max=1)
+    error = (1 - dot).square().mean(-1)
+    pairs = valid[:, 1:].bool() & valid[:, :-1].bool()
+    return (error * pairs * sample_weight[:, None]).sum() / (len(q) * (q.shape[1] - 1))

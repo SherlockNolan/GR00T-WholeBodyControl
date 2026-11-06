@@ -146,10 +146,12 @@ def main():
             (args.output / "camera_spatial_loss_normalization.json").write_text(
                 json.dumps(
                     dict(
-                        recipe="camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5",
+                        recipe="camera-pairs-continuous-flow-adjacent-rotation-temporal20-v6",
                         empirical_loss_normalization=False,
                         temporal_scaling="original fixed physical tolerances",
-                        temporal_cap=0.15,
+                        temporal_cap=0.20,
+                        adjacent_rotation_smooth_weight=0.25,
+                        adjacent_rotation_smooth_formula="mean((1-abs(quat_dot))**2)",
                     )
                 )
             )
@@ -217,7 +219,7 @@ def main():
     )
 
     if args.camera_spatial:
-        LOSS_RECIPE = "camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5"
+        LOSS_RECIPE = "camera-pairs-continuous-flow-adjacent-rotation-temporal20-v6"
         loss_path = args.output / "camera_spatial_loss_normalization.json"
         from g1_camera_spatial.feedback import save_json
 
@@ -228,7 +230,9 @@ def main():
                     recipe=LOSS_RECIPE,
                     empirical_loss_normalization=False,
                     temporal_scaling="original fixed physical tolerances",
-                    temporal_cap=0.15,
+                    temporal_cap=0.20,
+                    adjacent_rotation_smooth_weight=0.25,
+                    adjacent_rotation_smooth_formula="mean((1-abs(quat_dot))**2)",
                 ),
             )
         data.loss_scales = None
@@ -236,7 +240,7 @@ def main():
             logic="camera_spatial_backward_history_and_forward_previous_walk_v1",
             previous_noise=True,
             previous_mixture=dict(model=0.1, dropout=0.1, random_walk=0.5, gt=0.3),
-            temporal_total_fraction_cap=0.15,
+            temporal_total_fraction_cap=0.20,
             loss_recipe=LOSS_RECIPE,
             query_pairs=not args.single_query,
             global_query_pairs=args.global_batch_size if not args.single_query else None,
@@ -249,6 +253,8 @@ def main():
             paired_flow_time=True,
             rotation_flow_source="identity",
             independent_continuity_loss=False,
+            adjacent_rotation_smooth_weight=0.25,
+            adjacent_rotation_smooth_formula="mean((1-abs(quat_dot))**2)",
         )
         if not args.feedback_root and not args.no_augmentation:
             parser.error("Camera-Spatial augmented training requires --feedback-root")
@@ -388,9 +394,9 @@ def main():
             model.finalize_trainable()
         for config in (model.config, model.action_head.config):
             config.g1_camera_loss_recipe = (
-                "camera-pairs-identity-continuous-flow-blended-reference15-temporal15-v5"
+                "camera-pairs-continuous-flow-adjacent-rotation-temporal20-v6"
             )
-            config.g1_spatial_unified_temporal_max_total_fraction = 0.15
+            config.g1_spatial_unified_temporal_max_total_fraction = 0.20
     data.processor = processor
     data.normalizer = normalizer
     # Force actual stereo input decoding before allocating an optimizer/job.

@@ -1,0 +1,24 @@
+{
+  "recipe": "camera-pairs-continuous-flow-adjacent-rotation-temporal20-v6",
+  "temporal_cap": 0.2,
+  "smooth_raw_weight": 0.25,
+  "local_tests": {
+    "gr00t": 51,
+    "psi0": 55,
+    "pi05": 56
+  },
+  "remote_native_tests": {
+    "initial_passed": 57,
+    "corrected_cap_assertion_recheck_passed": 2
+  },
+  "same_weights_four_step_inference_bitwise_equal": true,
+  "parameters_shapes_and_trainable_flags_unchanged": true,
+  "running_training_unchanged": true,
+  "no_extra_model_forward": true,
+  "physical_success_not_yet_verified": true,
+  "historical_formula": "mean((1-abs(unit_quat_dot))**2)",
+  "coefficient_is_newly_enabled_recipe": true,
+  "full_model_gpu_cost_not_measured": true,
+  "fresh_training_initial_lr": 2e-05,
+  "fresh_training_max_steps": 50000
+}

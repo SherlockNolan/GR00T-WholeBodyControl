@@ -326,7 +326,7 @@ def test_actual_native_head_trains_on_paired_normalized_batch():
     )
     out = head(bb, batch)
     out.loss.backward()
-    assert out.loss_metrics["metric/temporal/fraction"] <= 0.150001
+    assert out.loss_metrics["metric/temporal/fraction"] <= 0.200001
     assert all(
         p.grad is not None and torch.isfinite(p.grad).all()
         for p in head.parameters()
