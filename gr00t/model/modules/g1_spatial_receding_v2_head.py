@@ -488,11 +488,11 @@ class G1SpatialRecedingV2Conditioner(nn.Module):
         zero_init: bool = False,
     ) -> None:
         super().__init__()
-        if int(condition_dim) not in (23, 27, 30, 69, 76, 79, 85):
+        if int(condition_dim) not in (23, 27, 30, 62, 69, 76, 79, 85):
             raise ValueError(
                 f"Spatial v2 condition_dim={condition_dim}; expected explicit23,27,30,76or79"
             )
-        if int(max_history_length) not in (1, 3, 5, 13):
+        if int(max_history_length) not in (1, 3, 5, 7, 10, 13):
             raise ValueError(
                 f"Spatial v2 state history={max_history_length}; expected explicit1,3,13or legacy5frames"
             )
@@ -694,7 +694,7 @@ def g1_spatial_receding_v2_physics_losses(
     if action_mask.shape != physical_action.shape:
         raise ValueError("v2 action mask must match the dense [B,H,62] action")
     horizon = int(physical_action.shape[1])
-    if horizon not in (60, 70, 80):
+    if horizon not in (45, 60, 70, 80):
         raise ValueError(f"unsupported Spatial v2 physical horizon {horizon}")
     dt = float(reference_dt_s)
     if abs(dt - V2_REFERENCE_DT_S) > 1e-9:

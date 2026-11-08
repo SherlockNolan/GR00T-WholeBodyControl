@@ -2529,7 +2529,11 @@ class Gr00tN1d7(PreTrainedModel):
         )
 
         # Initialize action head
-        if getattr(config, "use_g1_camera_spatial_head", False):
+        if getattr(config, "use_g1_reference_spatial_head", False):
+            from gr00t.model.modules.g1_reference_spatial import ReferenceSpatialActionHead
+
+            self.action_head = ReferenceSpatialActionHead(config)
+        elif getattr(config, "use_g1_camera_spatial_head", False):
             from gr00t.model.modules.g1_camera_spatial import CameraSpatialActionHead
 
             self.action_head = CameraSpatialActionHead(config)
@@ -2568,6 +2572,26 @@ class Gr00tN1d7(PreTrainedModel):
             for key in _G1_SPATIAL_FP32_METADATA_KEYS
             if key in action_inputs and torch.is_floating_point(action_inputs[key])
         }
+        if getattr(self.config, "use_g1_reference_spatial_head", False):
+            # Geometry/targets are transported before BF16 placement. Preserve
+            # physical labels, SO3 inputs and affine metadata for this new ABI.
+            fp32_action_metadata.update(
+                {
+                    key: action_inputs[key]
+                    for key in (
+                        "state",
+                        "action",
+                        "camera_previous",
+                        "camera_previous_reference",
+                        "camera_action_offset",
+                        "camera_action_scale",
+                        "camera_anchor_position",
+                        "camera_anchor_quaternion",
+                        "camera_sample_weight",
+                    )
+                    if key in action_inputs
+                }
+            )
         if getattr(self.config, "use_g1_camera_spatial_head", False):
             fp32_action_metadata.update(
                 {

@@ -1,0 +1,4 @@
+# Frozen simulator source: retain its native star-import/lambda style.
+extend = "../ruff.toml"
+[lint]
+ignore = ["F403", "F405", "E731", "E402", "F841", "F821", "E741", "E722"]

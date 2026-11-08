@@ -72,6 +72,10 @@ class Gr00tN1d7Config(PretrainedConfig):
 
     # Action head configuration parameters
     use_g1_camera_spatial_head: bool = False
+    use_g1_reference_spatial_head: bool = False
+    g1_reference_spatial_contract: dict | None = None
+    g1_reference_spatial_calibration_sha256: str = ""
+    g1_reference_spatial_normalization_sha256: str = ""
     g1_camera_spatial_contract: dict | None = None
     g1_camera_spatial_calibration_sha256: str = ""
     g1_camera_spatial_normalization_sha256: str = ""

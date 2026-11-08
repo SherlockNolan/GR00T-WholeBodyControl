@@ -1,3 +1,5 @@
+> Active Spatial architecture: [camera-heading state62/history10, H45/RTC15](workspace_ops/reference_spatial/README.md). Historical profiles below remain for checkpoint compatibility.
+
 > Active camera Spatial85 history3/image3 physical-loss and demand previous30 profile: [workspace_ops/camera_spatial](workspace_ops/camera_spatial/README.md).
 
 > Latest camera-frame Spatial85 / previous30 training and inference: [workspace_ops/camera_spatial](workspace_ops/camera_spatial/README.md).

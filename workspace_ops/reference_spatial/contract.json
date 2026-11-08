@@ -1,0 +1,15 @@
+{
+  "version": "g1-cameraheading62-h10-dt02-i3-h45-rtc15-ar20-v1",
+  "state_frames": 10,
+  "state_period": 0.02,
+  "image_frames": 3,
+  "image_period": 0.3,
+  "horizon": 45,
+  "action_period": 0.02,
+  "replan_period": 0.3,
+  "inference_steps": 4,
+  "state_dim": 62,
+  "action_dim": 62,
+  "previous_steps": 30,
+  "query_shift": 15
+}

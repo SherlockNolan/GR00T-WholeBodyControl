@@ -1,0 +1,5 @@
+{
+  "batch_size": 256,
+  "service_lead_shards": 5,
+  "scope": "Measured GR00T H200 example only; choose native-backbone batch by memory probe before enabling resource-file override"
+}
