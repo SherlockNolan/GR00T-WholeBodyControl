@@ -13,7 +13,7 @@ from g1_reference_spatial.history_geometry import interpolate_stream
 
 @dataclass(frozen=True)
 class CameraSpatialContract:
-    version: str = "g1-cameraheading62-h10-dt02-i3-h45-rtc15-ar20-v1"
+    version: str = "g1-cameraheading62-groundxy-h10-dt02-i3-h45-rtc15-ar20-v2"
     state_frames: int = 10
     state_period: float = 0.02
     image_frames: int = 3
@@ -65,11 +65,11 @@ def pack_camera_state(p, q, controls, anchor_p, anchor_q):
 
 
 def camera_heading_anchor(position, quaternion):
-    """Measured LEFT optical position + horizontal optical-forward heading.
+    """Measured LEFT optical XY at ground Z=0 + optical-forward heading.
 
     Optical axes are Xright/Ydown/Zforward. Euler yaw of an optical rotation
     uses the wrong axis: heading comes from its +Z sightline projected to XY.
-    The camera's full XYZ is the origin; no pitch/roll and no ground-Z reset.
+    The origin is [camera_x, camera_y, 0]; yaw only, no camera height/pitch/roll.
     """
     position = np.asarray(position, np.float64)
     forward = Rotation.from_quat(quaternion).as_matrix()[:, 2]
@@ -80,7 +80,9 @@ def camera_heading_anchor(position, quaternion):
     ):
         raise ValueError("Camera heading is undefined for a vertical/nonfinite optical view")
     yaw = np.arctan2(forward[1], forward[0])
-    return position.copy(), Rotation.from_euler("z", yaw).as_quat()
+    anchor = position.copy()
+    anchor[2] = 0.0
+    return anchor, Rotation.from_euler("z", yaw).as_quat()
 
 
 def reanchor_sample(sample, anchor_position, anchor_quaternion):

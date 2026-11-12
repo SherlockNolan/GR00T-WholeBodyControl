@@ -1,0 +1,7 @@
+{
+  "version": "all-supply-cap-v3",
+  "target": 1.0,
+  "prefetch_margin": 0.0,
+  "selection_seed": 9142,
+  "consumer_cap": 0.5
+}

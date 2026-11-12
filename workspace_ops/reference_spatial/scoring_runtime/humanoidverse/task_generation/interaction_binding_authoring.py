@@ -45,18 +45,10 @@ from scripts.g1_interactive_ik_planner_core import (
 )
 from scripts.generate_g1_task18_door_motion import VLA_PICKER_DOF_NAMES
 
-from humanoidverse.deploy_gripper.motion_reference_postprocess import (
-    G1_LOWER_BODY_JOINTS,
-)
+from humanoidverse.deploy_gripper.motion_reference_postprocess import G1_LOWER_BODY_JOINTS
 
 from .scene_graph import SceneGraph
-from .schemas import (
-    InteractionSemantic,
-    InteractionTemplate,
-    PhaseType,
-    Pose,
-    SceneInstance,
-)
+from .schemas import InteractionSemantic, InteractionTemplate, PhaseType, Pose, SceneInstance
 
 AUTHORING_SCHEMA = "g1_interaction_binding_authoring_v7"
 LEGACY_AUTHORING_SCHEMA = "g1_interaction_binding_authoring_v1"

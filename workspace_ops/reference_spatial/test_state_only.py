@@ -143,6 +143,7 @@ def test_native_loader_skips_missing_depth_and_projects_nothing(tmp_path, monkey
     dataset._rng_identity = None
     dataset._augmentation_rng = None
     dataset.rows = [dict(language="test", images={})]
+    dataset.camera_names = ("left", "right")
     dataset.index = [(0, 1.0)]
     times = np.arange(0, 1.01, 0.1)
     for eye in ["left", "right"]:

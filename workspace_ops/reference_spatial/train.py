@@ -9,7 +9,7 @@ The base model is an existing LOCAL checkpoint; no implicit model download.
 import argparse
 import os
 
-from g1_reference_spatial.profile import MODEL_PREVIOUS_FRACTION
+from g1_reference_spatial import quota
 from g1_reference_spatial.sharded_pair_order import configured_sampling
 
 os.environ.setdefault("GROOT_VLM_FEATURES_ONLY", "1")
@@ -67,6 +67,11 @@ def main():
         default=json.loads((Path(__file__).parent / "backbone.json").read_text())["backbone"],
     )
     parser.add_argument("--processor-path", type=Path)
+    parser.add_argument(
+        "--action-head-base",
+        type=Path,
+        help="GR00T checkpoint supplying the identical shared DiT; required for Psi0/Pi0.5",
+    )
     parser.add_argument("--vlm-config", type=Path)
     parser.set_defaults(
         camera_spatial=True,
@@ -149,9 +154,9 @@ def main():
             (args.output / "camera_spatial_loss_normalization.json").write_text(
                 json.dumps(
                     dict(
-                        recipe="oct23-rtc15-cameraheading62-h10-ar20-v1",
+                        recipe="rtc15-single-blend-pose-derivatives-v1",
                         empirical_loss_normalization=False,
-                        temporal_scaling="original fixed physical tolerances",
+                        temporal_scaling="fixed physical tolerances; all temporal terms share final-total budget",
                         temporal_cap=0.20,
                         adjacent_rotation_smooth_weight=0.0,
                         adjacent_rotation_smooth_formula="mean((1-abs(quat_dot))**2)",
@@ -224,7 +229,7 @@ def main():
     )
 
     if args.camera_spatial:
-        LOSS_RECIPE = "oct23-rtc15-cameraheading62-h10-ar20-v1"
+        LOSS_RECIPE = "rtc15-single-blend-pose-derivatives-v1"
         loss_path = args.output / "camera_spatial_loss_normalization.json"
         from g1_reference_spatial.feedback import save_json
 
@@ -234,7 +239,7 @@ def main():
                 dict(
                     recipe=LOSS_RECIPE,
                     empirical_loss_normalization=False,
-                    temporal_scaling="original fixed physical tolerances",
+                    temporal_scaling="fixed physical tolerances; all temporal terms share final-total budget",
                     temporal_cap=0.20,
                     adjacent_rotation_smooth_weight=0.0,
                     adjacent_rotation_smooth_formula="mean((1-abs(quat_dot))**2)",
@@ -265,11 +270,16 @@ def main():
             image_random_walk=bool(data.augmenter and data.augmenter.config.image_random_walk),
             image_geometric_policy="recorded RGB preserved in state-only mode; existing photometric unchanged",
             walk_before_unified_reference_anchor=True,
-            query_anchor_source="measured_left_camera_XYZ_optical_forward_heading",
+            query_anchor_source="measured_input_camera_groundXY_optical_forward_heading",
             state_shape=[10, 62],
-            image_shape=[3, 2, 320, 320, 3],
+            image_shape=[3, len(data.rows[0]["images"]), 320, 320, 3],
             state_dropout_probability=0.2,
-            previous_mixture=dict(model=0.2, dropout=0.0, random_walk=0.0, gt=0.8),
+            previous_mixture=dict(
+                model=quota.model_limit(),
+                dropout=0.0,
+                random_walk=0.0,
+                gt=1.0 - quota.model_limit(),
+            ),
             temporal_total_fraction_cap=0.20,
             loss_recipe=LOSS_RECIPE,
             query_pairs=not args.single_query,
@@ -278,21 +288,25 @@ def main():
             gt_blend_start_tick=15,
             gt_blend_full_tick=30,
             derivative_reference="same detached previous-to-GT blended trajectory",
+            temporal_recipe=json.loads(
+                (Path(__file__).parent / "rtc_native_config.json").read_text()
+            ),
             supervision_reference="ALL branches:RTC0:15 unscored,C2blend15:30,GT30:45; GT previous equals GT, model previous is detached aligned prediction",
             previous_target_source="cleanGT or anchor-corrected model feedback; no previous augmentation",
             paired_flow_time=True,
             rotation_flow_source="identity",
             independent_continuity_loss=False,
+            cross_query_consistency=False,
+            derivative_boundary_context="RTC ticks13/14 included, scored endpoints start15",
+            derivative_orders=[1, 2],
+            rotation_derivatives="SO3 spatial increments and increment differences",
             adjacent_rotation_smooth_weight=0.0,
             adjacent_rotation_smooth_formula="mean((1-abs(quat_dot))**2)",
         )
         if not args.feedback_root and not args.no_augmentation:
             parser.error("Camera-Spatial augmented training requires --feedback-root")
         if args.feedback_root:
-            from g1_reference_spatial.feedback import (
-                CameraPreviousStore,
-                save_json,
-            )
+            from g1_reference_spatial.feedback import CameraPreviousStore, save_json
 
             namespace = hashlib.sha256(
                 (
@@ -319,7 +333,8 @@ def main():
                     root=str(args.feedback_root.resolve()),
                     namespace=namespace,
                     max_checkpoint_age_steps=6500,
-                    target_model_fraction=MODEL_PREVIOUS_FRACTION,
+                    target_model_fraction=quota.model_limit(),
+                    previous_selection=quota.contract(),
                     injection_start_step=args.feedback_start_step,
                     query_pool_size=args.feedback_query_pool_size,
                     exact_future_demand=not args.single_query,
@@ -411,6 +426,10 @@ def main():
                     no_head_reinitialization=True,
                 )
             else:
+                if not args.action_head_base:
+                    parser.error(
+                        "Psi0/Pi0.5 require --action-head-base pointing to the same GR00T checkpoint"
+                    )
                 if not args.processor_path:
                     parser.error("Native backbone requires --processor-path")
                 model, processor, migration = initialize(
@@ -420,10 +439,15 @@ def main():
                     calibration_hash=calibration_hash,
                     normalizer_hash=normalizer.fingerprint(),
                     vlm_config_path=args.vlm_config,
+                    action_head_base=args.action_head_base,
                 )
             model.finalize_trainable()
         for config in (model.config, model.action_head.config):
-            config.g1_camera_loss_recipe = "oct23-rtc15-cameraheading62-h10-ar20-v1"
+            from g1_reference_spatial.trajectory_supervision import configure_supervision
+
+            configure_supervision(config)
+            config.g1_reference_spatial_previous_model_fraction = quota.model_limit()
+            config.g1_camera_loss_recipe = "rtc15-single-blend-pose-derivatives-v1"
             config.g1_spatial_unified_temporal_max_total_fraction = 0.20
     data.processor = processor
     data.normalizer = normalizer
@@ -724,6 +748,13 @@ def main():
 
         train_dataset = CameraSpatialQueryPairs(data)
     callbacks = [SaveCameraContract()]
+    if os.environ.get("CAMERA_LR_EXTENSION_PROFILE"):
+        from g1_reference_spatial.owner_lr_tail import OwnerLRTail
+
+        callbacks.append(
+            OwnerLRTail(os.environ["CAMERA_LR_EXTENSION_PROFILE"], resume_state["global_step"])
+        )
+
     if args.swanlab_project:
         from swanlab.integration.transformers import SwanLabCallback
 

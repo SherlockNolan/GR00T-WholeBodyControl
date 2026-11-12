@@ -25,21 +25,17 @@ from torch.distributions import Beta
 from transformers import PretrainedConfig as Gr00tN1d7Config
 from transformers.feature_extraction_utils import BatchFeature
 
-from ..native_decoders import NativeTransformerAdapter
-from .embodiment_conditioned_mlp import (
-    CategorySpecificMLP,
-    MultiEmbodimentActionEncoder,
-)
+from ..trajectory_supervision import temporal_supervision_loss
+from .dit import AlternateVLDiT, DiT, SelfAttentionTransformer
+from .embodiment_conditioned_mlp import CategorySpecificMLP, MultiEmbodimentActionEncoder
 from .g1_query_loss_priority import query_loss_priority
 from .g1_rtc_legacy_losses import (
     G1SpatialActionDecoder,
     G1SpatialConditioner,
     action_group_slices,
     build_group_loss_weight,
-    g1_spatial_async_overlap_consistency_losses,
     g1_spatial_extra_control_losses,
     g1_spatial_keypoint_position_losses,
-    g1_spatial_physics_losses,
     g1_spatial_rotation_losses,
     normalize_quat_xyzw,
     parse_action_groups,
@@ -54,7 +50,6 @@ from .g1_spatial_receding_v2_head import (
     build_receding_v2_residual_base,
     encode_receding_v2_action_residual,
     finalize_receding_v2_action_output,
-    g1_spatial_receding_v2_physics_losses,
     parse_receding_v2_action_groups,
     reconstruct_receding_v2_absolute_action,
 )
@@ -222,7 +217,19 @@ class Gr00tN1d7ActionHead(nn.Module):
         self.hidden_size = config.hidden_size
         self.input_embedding_dim = config.input_embedding_dim
 
-        self.model = NativeTransformerAdapter(config)
+        if config.use_alternate_vl_dit:
+            self.model = AlternateVLDiT(
+                **config.diffusion_model_cfg,
+                cross_attention_dim=config.backbone_embedding_dim,
+                attend_text_every_n_blocks=config.attend_text_every_n_blocks,
+            )
+            logger.info("Using AlternateVLDiT for diffusion model")
+        else:
+            self.model = DiT(
+                **config.diffusion_model_cfg,
+                cross_attention_dim=config.backbone_embedding_dim,
+            )
+            logger.info("Using DiT for diffusion model")
         self.action_dim = config.max_action_dim
         self.action_horizon = config.action_horizon
         self.num_inference_timesteps = config.num_inference_timesteps
@@ -250,10 +257,10 @@ class Gr00tN1d7ActionHead(nn.Module):
                 or residual_previous40
                 or int(getattr(config, "g1_spatial_rtc_prefix_steps", 15)) != 15
                 or getattr(config, "g1_spatial_rtc_training_prefix_source", "gt80_model20_causal")
-                != "gt80_model20_causal"
+                not in {"gt80_model20_causal", "gt_or_same_run_causal_model"}
             ):
                 raise ValueError(
-                    "RTC requires aligned previous30 transport, prefix15 and causal GT80/model20 prefixes"
+                    "RTC requires aligned previous30 transport, prefix15 and same-run causal GT/model prefixes"
                 )
         if residual_previous40 and absolute_previous40:
             raise ValueError(
@@ -352,7 +359,7 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         vl_self_attention_cfg = getattr(config, "vl_self_attention_cfg", None)
         if vl_self_attention_cfg and vl_self_attention_cfg.get("num_layers", 0) > 0:
-            raise ValueError("Native adapter does not add a VLM self-attention stage")
+            self.vl_self_attention = SelfAttentionTransformer(**vl_self_attention_cfg)
         else:
             self.vl_self_attention = nn.Identity()
 
@@ -949,6 +956,7 @@ class Gr00tN1d7ActionHead(nn.Module):
         sa_embs = torch.cat((state_features, action_features), dim=1)
         if self.g1_spatial_action_groups is not None:
             _require_finite_g1_tensor("state_action_embeddings", sa_embs)
+        vl_attn_mask = backbone_output.backbone_attention_mask
         dit_timesteps = (
             rtc_token_timesteps(
                 t_discretized,
@@ -966,9 +974,7 @@ class Gr00tN1d7ActionHead(nn.Module):
             model_output, _ = self.model(
                 hidden_states=sa_embs,
                 encoder_hidden_states=vl_embeds,
-                native_prefix_key_values=backbone_output.get("prefix_key_values"),
-                native_state_valid=action_input.get("state_valid"),
-                encoder_attention_mask=backbone_output.backbone_attention_mask,
+                encoder_attention_mask=vl_attn_mask,
                 timestep=dit_timesteps,
                 return_all_hidden_states=True,
                 image_mask=image_mask,
@@ -978,9 +984,7 @@ class Gr00tN1d7ActionHead(nn.Module):
             model_output, _ = self.model(
                 hidden_states=sa_embs,
                 encoder_hidden_states=vl_embeds,
-                native_prefix_key_values=backbone_output.get("prefix_key_values"),
-                native_state_valid=action_input.get("state_valid"),
-                encoder_attention_mask=backbone_output.backbone_attention_mask,
+                encoder_attention_mask=vl_attn_mask,
                 timestep=dit_timesteps,
                 return_all_hidden_states=True,
             )
@@ -1223,68 +1227,6 @@ class Gr00tN1d7ActionHead(nn.Module):
                     self.g1_spatial_action_groups,
                 )
                 _require_finite_g1_tensor("reconstructed_absolute_action_estimate", action_estimate)
-        if (
-            self.g1_spatial_action_groups is not None
-            and float(getattr(self.config, "g1_spatial_physics_loss_weight", 0.0)) > 0.0
-        ):
-            # Physics losses are evaluated at the reconstructed endpoint, not
-            # on the vector field itself. Dense v2 trajectories additionally
-            # decode to physical units and divide finite differences by the
-            # fixed 20 ms reference dt; v1 retains its historical formulation.
-            if bool(getattr(self.config, "use_g1_spatial_receding_v2_head", False)):
-                if (
-                    "g1_spatial_action_offset" not in action_input
-                    or "g1_spatial_action_scale" not in action_input
-                ):
-                    raise KeyError(
-                        "Spatial v2 physics loss requires physical action affine metadata"
-                    )
-                offset = action_input.g1_spatial_action_offset.to(
-                    device=action_estimate.device, dtype=torch.float32
-                ).view(-1, 1, action_estimate.shape[-1])
-                scale = action_input.g1_spatial_action_scale.to(
-                    device=action_estimate.device, dtype=torch.float32
-                ).view(-1, 1, action_estimate.shape[-1])
-                physical_action_estimate = action_estimate.float() * scale + offset
-                physics_terms = g1_spatial_receding_v2_physics_losses(
-                    physical_action_estimate,
-                    self.g1_spatial_action_groups,
-                    action_mask,
-                    reference_dt_s=float(getattr(self.config, "g1_spatial_reference_step_s", 0.02)),
-                )
-            else:
-                physics_terms = g1_spatial_physics_losses(
-                    action_estimate,
-                    self.g1_spatial_action_groups,
-                    action_mask,
-                    quat_group=str(
-                        getattr(self.config, "g1_spatial_quat_group", "future_heading_key_rot")
-                    ),
-                    quat_width=int(getattr(self.config, "g1_spatial_quat_width", 4)),
-                )
-            physics_loss = torch.zeros((), device=loss.device, dtype=loss.dtype)
-            physics_loss = physics_loss + float(
-                getattr(self.config, "g1_spatial_quat_unit_loss_weight", 1.0)
-            ) * physics_terms.get("quat_unit", torch.zeros_like(physics_loss))
-            physics_loss = physics_loss + float(
-                getattr(self.config, "g1_spatial_quat_smooth_loss_weight", 0.25)
-            ) * physics_terms.get("quat_geodesic_smooth", torch.zeros_like(physics_loss))
-            physics_loss = physics_loss + float(
-                getattr(self.config, "g1_spatial_temporal_accel_loss_weight", 0.01)
-            ) * physics_terms.get("temporal_accel", torch.zeros_like(physics_loss))
-            for name, term in physics_terms.items():
-                _require_finite_g1_tensor(f"physics_{name}", term)
-                loss_metrics[f"loss/physics/{name}"] = term.detach()
-            _require_finite_g1_tensor("physics_loss", physics_loss)
-            physics_weight = float(getattr(self.config, "g1_spatial_physics_loss_weight", 0.05))
-            loss_metrics["loss/physics"] = physics_loss.detach()
-            loss_metrics["loss/physics_weighted"] = (physics_weight * physics_loss).detach()
-            loss = (
-                loss
-                + float(getattr(self.config, "g1_spatial_physics_loss_weight", 0.05)) * physics_loss
-            )
-            _require_finite_g1_tensor("total_loss", loss)
-
         keypoint_position_loss = None
         keypoint_position_terms = {}
         rotation_geodesic_loss = None
@@ -1496,243 +1438,28 @@ class Gr00tN1d7ActionHead(nn.Module):
                     ).detach()
                 loss = loss + extra_control_weight * extra_control_loss
                 _require_finite_g1_tensor("total_loss_with_extra_control", loss)
-        if pair_count > 0:
-            required_metadata = (
-                "g1_spatial_query_anchor_xy_yaw",
-                "g1_spatial_trajectory_origin_time_s",
-            )
-            missing_metadata = [name for name in required_metadata if name not in action_input]
-            if missing_metadata:
-                raise KeyError(
-                    f"Paired G1 consistency batch is missing loss-only metadata: {missing_metadata}"
-                )
-            async_consistency_terms = g1_spatial_async_overlap_consistency_losses(
-                action_estimate,
-                action_input.g1_spatial_action_offset,
-                action_input.g1_spatial_action_scale,
-                self.g1_spatial_action_groups,
-                action_mask,
-                action_input.g1_spatial_query_anchor_xy_yaw,
-                action_input.g1_spatial_trajectory_origin_time_s,
-                pair_count,
-                reference_step_s=float(getattr(self.config, "g1_spatial_reference_step_s", 0.1)),
-                position_tolerance_m=float(
-                    getattr(
-                        self.config,
-                        "g1_spatial_consistency_position_tolerance_m",
-                        0.01,
-                    )
-                ),
-                rotation_tolerance_rad=float(
-                    getattr(
-                        self.config,
-                        "g1_spatial_consistency_rotation_tolerance_rad",
-                        0.0349065850,
-                    )
-                ),
-                wrist_tolerance_rad=float(
-                    getattr(
-                        self.config,
-                        "g1_spatial_consistency_wrist_tolerance_rad",
-                        0.03,
-                    )
-                ),
-                hand_joint_tolerance_rad=float(
-                    getattr(
-                        self.config,
-                        "g1_spatial_consistency_hand_joint_tolerance_rad",
-                        0.10,
-                    )
-                ),
-                decay_s=float(getattr(self.config, "g1_spatial_consistency_decay_s", 0.5)),
-                activation_step=(
-                    None
-                    if int(getattr(self.config, "g1_spatial_consistency_activation_step", -1)) < 0
-                    else int(getattr(self.config, "g1_spatial_consistency_activation_step", -1))
-                ),
-                pre_activation_weight=float(
-                    getattr(
-                        self.config,
-                        "g1_spatial_consistency_pre_activation_weight",
-                        0.25,
-                    )
-                ),
-                position_velocity_tolerance_m_s=float(
-                    getattr(
-                        self.config,
-                        "g1_spatial_consistency_position_velocity_tolerance_m_s",
-                        0.10,
-                    )
-                ),
-                position_acceleration_tolerance_m_s2=float(
-                    getattr(
-                        self.config,
-                        "g1_spatial_consistency_position_acceleration_tolerance_m_s2",
-                        1.0,
-                    )
-                ),
-                rotation_velocity_tolerance_rad_s=float(
-                    getattr(
-                        self.config,
-                        "g1_spatial_consistency_rotation_velocity_tolerance_rad_s",
-                        0.5,
-                    )
-                ),
-            )
-            position_consistency_weight = float(
-                getattr(self.config, "g1_spatial_consistency_position_loss_weight", 0.05)
-            )
-            rotation_consistency_weight = float(
-                getattr(self.config, "g1_spatial_consistency_rotation_loss_weight", 0.05)
-            )
-            hand_consistency_weight = float(
-                getattr(self.config, "g1_spatial_consistency_hand_joint_loss_weight", 0.02)
-            )
-            wrist_consistency_weight = float(
-                getattr(self.config, "g1_spatial_consistency_wrist_loss_weight", 0.05)
-            )
-            position_velocity_consistency_weight = float(
-                getattr(
-                    self.config,
-                    "g1_spatial_consistency_position_velocity_loss_weight",
-                    0.0,
-                )
-            )
-            position_acceleration_consistency_weight = float(
-                getattr(
-                    self.config,
-                    "g1_spatial_consistency_position_acceleration_loss_weight",
-                    0.0,
-                )
-            )
-            rotation_velocity_consistency_weight = float(
-                getattr(
-                    self.config,
-                    "g1_spatial_consistency_rotation_velocity_loss_weight",
-                    0.0,
-                )
-            )
-            raw_async_consistency_loss = (
-                position_consistency_weight * async_consistency_terms["position_normalized_huber"]
-                + rotation_consistency_weight * async_consistency_terms["rotation_normalized_huber"]
-                + wrist_consistency_weight
-                * async_consistency_terms.get("wrist_normalized_huber", torch.zeros_like(loss))
-                + hand_consistency_weight
-                * async_consistency_terms.get("hand_joint_normalized_huber", torch.zeros_like(loss))
-                + position_velocity_consistency_weight
-                * async_consistency_terms.get(
-                    "position_velocity_normalized_huber", torch.zeros_like(loss)
-                )
-                + position_acceleration_consistency_weight
-                * async_consistency_terms.get(
-                    "position_acceleration_normalized_huber", torch.zeros_like(loss)
-                )
-                + rotation_velocity_consistency_weight
-                * async_consistency_terms.get(
-                    "rotation_velocity_normalized_huber", torch.zeros_like(loss)
-                )
-            )
-            trainer_step = int(getattr(self, "_g1_spatial_trainer_global_step", 0))
-            consistency_schedule_scale = _g1_spatial_consistency_schedule_scale(
-                trainer_step,
-                int(getattr(self.config, "g1_spatial_consistency_warmup_steps", 0)),
-                int(getattr(self.config, "g1_spatial_consistency_ramp_steps", 0)),
-            )
-            scheduled_consistency_loss = consistency_schedule_scale * raw_async_consistency_loss
-            max_primary_fraction = float(
-                getattr(
-                    self.config,
-                    "g1_spatial_consistency_max_primary_fraction",
-                    0.0,
-                )
-            )
-            if max_primary_fraction > 0.0:
-                # Compare detached scalar magnitudes only.  Ground-truth
-                # physical objectives remain fully differentiable; the budget
-                # merely scales the auxiliary overlap gradient when needed.
-                primary_budget = max_primary_fraction * loss.detach().clamp_min(0.0)
-                consistency_budget_scale = torch.clamp(
-                    primary_budget / (scheduled_consistency_loss.detach().abs() + 1e-8),
-                    max=1.0,
-                )
-            else:
-                consistency_budget_scale = torch.ones_like(loss.detach())
-            effective_consistency_scale = consistency_schedule_scale * consistency_budget_scale
-            async_consistency_loss = effective_consistency_scale * raw_async_consistency_loss
-            for name, term in async_consistency_terms.items():
-                _require_finite_g1_tensor(f"async_consistency_{name}", term)
-                metric_prefix = (
-                    "metric"
-                    if name
-                    in {
-                        "position_rmse_m",
-                        "rotation_mean_deg",
-                        "wrist_mae_rad",
-                        "hand_joint_mae_rad",
-                        "position_velocity_rmse_m_s",
-                        "position_acceleration_rmse_m_s2",
-                        "rotation_velocity_rmse_rad_s",
-                        "delta_s_mean",
-                        "overlap_steps_mean",
-                    }
-                    else "loss"
-                )
-                loss_metrics[f"{metric_prefix}/consistency/{name}"] = term.detach()
-            loss_metrics["loss/consistency/position_weighted"] = (
-                effective_consistency_scale
-                * position_consistency_weight
-                * async_consistency_terms["position_normalized_huber"]
-            ).detach()
-            loss_metrics["loss/consistency/rotation_weighted"] = (
-                effective_consistency_scale
-                * rotation_consistency_weight
-                * async_consistency_terms["rotation_normalized_huber"]
-            ).detach()
-            loss_metrics["loss/consistency/hand_joint_weighted"] = (
-                effective_consistency_scale
-                * hand_consistency_weight
-                * async_consistency_terms.get("hand_joint_normalized_huber", torch.zeros_like(loss))
-            ).detach()
-            loss_metrics["loss/consistency/wrist_weighted"] = (
-                effective_consistency_scale
-                * wrist_consistency_weight
-                * async_consistency_terms.get("wrist_normalized_huber", torch.zeros_like(loss))
-            ).detach()
-            loss_metrics["loss/consistency/position_velocity_weighted"] = (
-                effective_consistency_scale
-                * position_velocity_consistency_weight
-                * async_consistency_terms.get(
-                    "position_velocity_normalized_huber", torch.zeros_like(loss)
-                )
-            ).detach()
-            loss_metrics["loss/consistency/position_acceleration_weighted"] = (
-                effective_consistency_scale
-                * position_acceleration_consistency_weight
-                * async_consistency_terms.get(
-                    "position_acceleration_normalized_huber", torch.zeros_like(loss)
-                )
-            ).detach()
-            loss_metrics["loss/consistency/rotation_velocity_weighted"] = (
-                effective_consistency_scale
-                * rotation_velocity_consistency_weight
-                * async_consistency_terms.get(
-                    "rotation_velocity_normalized_huber", torch.zeros_like(loss)
-                )
-            ).detach()
-            loss_metrics["loss/consistency/raw_weighted"] = raw_async_consistency_loss.detach()
-            loss_metrics["metric/consistency/trainer_step"] = torch.as_tensor(
-                trainer_step, device=loss.device, dtype=torch.float32
-            )
-            loss_metrics["metric/consistency/schedule_scale"] = torch.as_tensor(
-                consistency_schedule_scale, device=loss.device, dtype=torch.float32
-            )
-            loss_metrics["metric/consistency/budget_scale"] = consistency_budget_scale.detach()
-            loss_metrics["metric/consistency/max_primary_fraction"] = torch.as_tensor(
-                max_primary_fraction, device=loss.device, dtype=torch.float32
-            )
-            loss_metrics["loss/consistency/weighted"] = async_consistency_loss.detach()
-            loss = loss + async_consistency_loss
-            _require_finite_g1_tensor("total_loss_with_async_consistency", loss)
+        # The detached blend target already defines recovery from the real
+        # previous plan. Two current predictions must not pull each other away
+        # from their different blend targets. Pairing is retained for sampling,
+        # matched diffusion time and the existing demand-cache protocol only.
+        loss_metrics["loss/primary"] = loss.detach()
+        physical_estimate = (
+            action_estimate.float() * action_input.g1_spatial_action_scale.float()[:, None]
+            + action_input.g1_spatial_action_offset.float()[:, None]
+        )
+        temporal_loss, temporal_metrics = temporal_supervision_loss(
+            loss,
+            physical_estimate,
+            action_input.g1_spatial_action_target,
+            action_mask,
+            rtc_mask,
+            self.config,
+            int(getattr(self, "_g1_spatial_trainer_global_step", 0)),
+        )
+        loss_metrics.update(temporal_metrics)
+        loss_metrics["metric/temporal/cross_query_enabled"] = loss.new_zeros(())
+        loss = loss + temporal_loss
+        _require_finite_g1_tensor("total_loss_with_blend_derivatives", loss)
         loss_metrics["loss/total"] = loss.detach()
 
         importance_group_ids = None
@@ -2026,9 +1753,6 @@ class Gr00tN1d7ActionHead(nn.Module):
                 model_output = self.model(
                     hidden_states=sa_embs,
                     encoder_hidden_states=vl_embeds,
-                    native_prefix_key_values=backbone_output.get("prefix_key_values"),
-                    native_state_valid=action_input.get("state_valid"),
-                    encoder_attention_mask=backbone_output.backbone_attention_mask,
                     timestep=dit_timesteps,
                     image_mask=backbone_output.image_mask,
                     backbone_attention_mask=backbone_output.backbone_attention_mask,
@@ -2037,9 +1761,6 @@ class Gr00tN1d7ActionHead(nn.Module):
                 model_output = self.model(
                     hidden_states=sa_embs,
                     encoder_hidden_states=vl_embeds,
-                    native_prefix_key_values=backbone_output.get("prefix_key_values"),
-                    native_state_valid=action_input.get("state_valid"),
-                    encoder_attention_mask=backbone_output.backbone_attention_mask,
                     timestep=dit_timesteps,
                 )
             pred = self.action_decoder(model_output, embodiment_id)

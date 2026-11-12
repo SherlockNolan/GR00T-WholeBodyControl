@@ -142,6 +142,7 @@ def produce(
         lanes = prioritize_cohort(rollin_cache, lanes, batch_size)
     commits = cached_commits
     inference_queries = 0
+    rejected_predictions = 0
     data_seconds = collate_seconds = inference_seconds = 0.0
     while lanes:
         batch_started = time.monotonic()
@@ -305,6 +306,7 @@ def produce(
             )
             for lane, chunk, error in zip(active, chunks, errors):
                 if error is not None:
+                    rejected_predictions += 1
                     # A bad initial/model prediction is never published as
                     # valid feedback. Retain demand for retry with newer weights;
                     # other lanes and the learner keep running.
@@ -342,6 +344,7 @@ def produce(
                     if hasattr(model, "_rope_index_cpu")
                     else {},
                     inference_queries=inference_queries,
+                    rejected_predictions=rejected_predictions,
                     gpu_peak_gib=torch.cuda.max_memory_allocated() / 2**30
                     if model.device.type == "cuda"
                     else 0,
@@ -372,6 +375,7 @@ def produce(
                 if hasattr(model, "_rope_index_cpu")
                 else {},
                 inference_queries=inference_queries,
+                rejected_predictions=rejected_predictions,
                 gpu_peak_gib=torch.cuda.max_memory_allocated() / 2**30
                 if model.device.type == "cuda"
                 else 0,
@@ -467,7 +471,6 @@ def main():
             ram_gib=16,
         )
         if os.environ.get("CAMERA_FROZEN_FEATURE_ROOT")
-        and json.loads((Path(__file__).parent / "backbone.json").read_text())["backbone"] == "gr00t"
         else None
     )
     model, loaded_step, data = None, None, None
@@ -569,10 +572,7 @@ def main():
                 model, processor = load_model(checkpoint)
                 model = model.cuda().eval()
                 model.action_head.float()
-                if (
-                    not hasattr(model.config, "backbone_kind")
-                    and os.environ.get("CAMERA_ROPE_INDEX_CPU", "0") == "1"
-                ):
+                if os.environ.get("CAMERA_ROPE_INDEX_CPU", "0") == "1":
                     from g1_reference_spatial.rope_index_cpu import RopeIndexCPU
 
                     model._rope_index_cpu = RopeIndexCPU(
@@ -580,10 +580,7 @@ def main():
                         Path(os.environ["CAMERA_PRODUCER_RESOURCE_FILE"]).parent
                         / "ROPE_INDEX_CANARY_VERIFIED.json",
                     )
-                if (
-                    not hasattr(model.config, "backbone_kind")
-                    and os.environ.get("CAMERA_LAST_HIDDEN_ONLY", "0") == "1"
-                ):
+                if os.environ.get("CAMERA_LAST_HIDDEN_ONLY", "0") == "1":
                     from g1_reference_spatial.last_hidden_only import LastHiddenOnly
 
                     model._last_hidden_only = LastHiddenOnly(
@@ -591,10 +588,7 @@ def main():
                         Path(os.environ["CAMERA_PRODUCER_RESOURCE_FILE"]).parent
                         / "LAST_HIDDEN_CANARY_VERIFIED.json",
                     )
-                if (
-                    not hasattr(model.config, "backbone_kind")
-                    and os.environ.get("CAMERA_VISION_MEMO", "0") == "1"
-                ):
+                if os.environ.get("CAMERA_VISION_MEMO", "0") == "1":
                     from g1_reference_spatial.vision_memo import VisionMemo
 
                     model._vision_memo = VisionMemo(
@@ -630,7 +624,10 @@ def main():
                     data._feature_memo = feature_memo
                 loaded_step = step
 
+            last_progress = {}
+
             def progress(value):
+                last_progress.update(value)
                 save_json(
                     store.root / "PRODUCER_PROGRESS.json",
                     dict(at=time.time(), checkpoint_step=step, demands=len(pending), **value),
@@ -647,6 +644,10 @@ def main():
                 rollin_cache=rollin_cache,
                 max_wall_seconds=float(os.environ.get("CAMERA_PRODUCER_SLICE_SECONDS", "10")),
             )
+            with (store.root / "SERVICE_METRICS.jsonl").open("a") as metrics:
+                metrics.write(
+                    json.dumps(dict(at=time.time(), checkpoint_step=step, **last_progress)) + "\n"
+                )
             if planned_indices is not None and count == len(pending):
                 save_json(
                     store.root / "READY_QUERY_POOL.json",

@@ -104,7 +104,7 @@ def tiny(alternate=False):
     return head, inp, backbone
 
 
-def test_heading_is_optical_forward_not_optical_x_axis_and_keeps_camera_height():
+def test_heading_is_optical_forward_not_optical_x_axis_and_uses_ground_z():
     q = Rotation.from_euler("zy", [0.7, 1.1]).as_quat()
     p = np.array([1.0, 2.0, 1.4])
     ap, aq = camera_heading_anchor(p, q)
@@ -112,7 +112,7 @@ def test_heading_is_optical_forward_not_optical_x_axis_and_keeps_camera_height()
     f = Rotation.from_quat(q).as_matrix()[:, 2]
     np.testing.assert_allclose(r[:2, 0], f[:2] / np.linalg.norm(f[:2]), atol=1e-12)
     np.testing.assert_allclose(r[:, 2], [0, 0, 1], atol=1e-12)
-    np.testing.assert_array_equal(ap, p)
+    np.testing.assert_array_equal(ap, [p[0], p[1], 0.0])
 
 
 def test_history10_dense_and_bootstrap_and_anchor_roundtrip():
@@ -120,7 +120,7 @@ def test_history10_dense_and_bootstrap_and_anchor_roundtrip():
     s = build_sample(e, 1.0)
     assert s["state"].shape == (10, 62)
     np.testing.assert_allclose(s["state_times"], np.arange(0.82, 1.001, 0.02), atol=1e-9)
-    np.testing.assert_array_equal(s["anchor_position"], e["camera_positions"][50])
+    np.testing.assert_array_equal(s["anchor_position"], [*e["camera_positions"][50, :2], 0.0])
     p, q, u = unpack_camera_action(s["action"], s["anchor_position"], s["anchor_quaternion"])
     np.testing.assert_allclose(p, e["command_positions"][50:95], atol=1e-7)
     np.testing.assert_allclose(u, 0)
@@ -231,7 +231,7 @@ def test_padded_rank_fillers_have_no_loss_and_global132_is_preserved():
 
 
 def test_flow_rotation_targets_use_a_continuous_lift_through_pi():
-    import gr00t.model.modules.g1_rtc_oct23_core as core
+    from g1_reference_spatial.rtc_shared import core
 
     h, x, b = tiny()
     h.train()
@@ -390,7 +390,7 @@ def test_new_demand_reuses_existing_full_causal_prefix(tmp_path, restart_from_di
 
 
 def test_every_historical_primary_loss_uses_one_blended_target_and_suffix_mask(monkeypatch):
-    import gr00t.model.modules.g1_rtc_oct23_core as core
+    from g1_reference_spatial.rtc_shared import core
 
     h, x, b = tiny()
     h.train()
@@ -482,7 +482,7 @@ def test_late_feedback_never_moves_measured_camera_anchor_or_measured_state():
     np.testing.assert_allclose(batch["camera_previous"][0].numpy(), previous, atol=1e-6)
 
 
-def test_gt_selector_is_bit_exact_even_if_previous_differs():
+def test_gt_suffix_is_bit_exact_with_actual_previous_prefix():
     h, x, b = tiny()
     h.train()
     x["camera_previous"][..., :18] += 0.5
@@ -499,7 +499,9 @@ def test_gt_selector_is_bit_exact_even_if_previous_differs():
         x.camera_action_offset,
         x.camera_action_scale,
     )
-    assert torch.equal(target[0], x.action[0]) and torch.equal(norm[0], x.action[0])
+    assert torch.equal(target[0, :15], x.camera_previous[0, :15])
+    assert torch.equal(target[0, 15:], x.action[0, 15:])
+    assert torch.equal(norm[0, 15:], x.action[0, 15:])
     assert not torch.equal(target[1, 15:29], x.action[1, 15:29])
 
 

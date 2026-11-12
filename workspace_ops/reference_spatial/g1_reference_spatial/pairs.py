@@ -10,6 +10,7 @@ import math
 import numpy as np
 from torch.utils.data import Dataset, Sampler
 
+from . import quota
 from .feedback import FeedbackClockUnavailable, save_json
 from .profile import MODEL_PREVIOUS_FRACTION
 from .sharded_pair_order import configured_sampling, pair_order, sampling_contract
@@ -133,6 +134,14 @@ class CameraPairDemandSampler(Sampler):
             # increase effective batch or request model feedback.
             rows += [(rows[0][0], 0.99, 0.99, 0.0)] * (self.padded_pairs - self.global_pairs)
             plan.extend(rows)
+        if not hasattr(self, "_quota_shard_segments"):
+            self._quota_shard_segments = {}
+        self._quota_shard_segments[self.epoch] = self.shard_segments
+        for old in list(self._quota_shard_segments):
+            if old < self.epoch - 1:
+                self._quota_shard_segments.pop(old)
+        if quota.enabled():
+            quota.candidate_mask(self, plan, self.epoch)
         return plan
 
     def publish(self, plan, cursor):
@@ -145,22 +154,36 @@ class CameraPairDemandSampler(Sampler):
             return  # No fabricated ages or step0 fallback.
         end = min(len(plan), cursor + self.padded_pairs * self.lookahead_steps)
         requests = {}
-        for pos in range(cursor, end):
-            needed_step = self.epoch * self.steps_per_epoch + pos // self.padded_pairs
-            if needed_step < max(current, store.start_step):
-                continue
-            pair, first_draw, next_draw, weight = plan[pos]
-            if weight == 0:
-                continue
-            for i, draw in zip(self.dataset.pairs[pair], (first_draw, next_draw)):
-                if draw >= MODEL_PREVIOUS_FRACTION:
+        if quota.enabled():
+            rows = quota.requests(
+                self,
+                plan,
+                self.epoch,
+                max(
+                    current,
+                    store.start_step,
+                    self.epoch * self.steps_per_epoch + cursor // self.padded_pairs,
+                ),
+                self.epoch * self.steps_per_epoch + end // self.padded_pairs,
+            )
+            requests = {store.key(row["episode"], row["t0"]): row for row in rows}
+        else:
+            for pos in range(cursor, end):
+                needed_step = self.epoch * self.steps_per_epoch + pos // self.padded_pairs
+                if needed_step < max(current, store.start_step):
                     continue
-                ep, t = self.dataset.dataset.index[i]
-                if t < 0.3 - 1e-7:
-                    continue  # Honest bootstrap: there was no previous query.
-                key = store.key(ep, t)
-                if key not in requests:
-                    requests[key] = dict(episode=int(ep), t0=float(t), needed_step=needed_step)
+                pair, first_draw, next_draw, weight = plan[pos]
+                if weight == 0:
+                    continue
+                for i, draw in zip(self.dataset.pairs[pair], (first_draw, next_draw)):
+                    if draw >= MODEL_PREVIOUS_FRACTION:
+                        continue
+                    ep, t = self.dataset.dataset.index[i]
+                    if t < 0.3 - 1e-7:
+                        continue  # Honest bootstrap: there was no previous query.
+                    key = store.key(ep, t)
+                    if key not in requests:
+                        requests[key] = dict(episode=int(ep), t0=float(t), needed_step=needed_step)
         save_json(
             store.root / "demand_slots" / f"rank{self.rank}.json",
             dict(
@@ -169,7 +192,7 @@ class CameraPairDemandSampler(Sampler):
                 published_step=current,
                 through_step=self.epoch * self.steps_per_epoch + end // self.padded_pairs,
                 lookahead_steps=self.lookahead_steps,
-                model_fraction=MODEL_PREVIOUS_FRACTION,
+                model_fraction=quota.model_limit(),
                 query_sampling=self.sampling,
                 requests=list(requests.values()),
             ),

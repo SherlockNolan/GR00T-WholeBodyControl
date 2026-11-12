@@ -5,6 +5,10 @@ import torch
 
 
 def bind_previous(batch, dataset, feedback, *, training_step=None):
+    from . import quota
+
+    if quota.enabled():
+        return quota.bind_available_pairs(batch, dataset, feedback, training_step=training_step)
     if feedback is None or not getattr(feedback, "exact_demand", False):
         return
     requested = batch.get("camera_feedback_requested")

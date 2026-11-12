@@ -300,8 +300,9 @@ class WorkhorseHistoryAugmenter:
             with open(calibration) as stream:
                 calibration = json.load(stream)
         self.rays, self.intrinsics, self.left_T_eye = [], [], []
-        left = np.asarray(calibration["eyes"]["left"]["torso_T_optical"], np.float64)
-        for eye in ("left", "right"):
+        names = ("mono",) if "mono" in calibration["eyes"] else ("left", "right")
+        left = np.asarray(calibration["eyes"][names[0]]["torso_T_optical"], np.float64)
+        for eye in names:
             info = calibration["eyes"][eye]
             values = info["outer_crop320"]["intrinsics"]
             k = np.array(

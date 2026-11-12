@@ -27,7 +27,7 @@ EXPECTED = dict(
     reference_dt_s=0.02,
     vla_query_interval_steps=15,
     tracker_window_horizon=10,
-    query_anchor_source="measured_left_camera_XYZ_optical_forward_heading",
+    query_anchor_source="measured_left_camera_groundXY_optical_forward_heading",
     previous_chunk_conditioning=True,
     rtc_inference=True,
     rtc_algorithm="H45_RTC15_flow_prefix_inpainting_no_extra_previous_tokens",
@@ -153,7 +153,7 @@ def validate_checkpoint(checkpoint, manifest):
         g1_spatial_rtc_enabled=True,
         g1_spatial_rtc_prefix_steps=15,
         g1_spatial_previous_chunk_horizon=30,
-        g1_spatial_query_anchor_source="measured_left_camera_heading",
+        g1_spatial_query_anchor_source="measured_left_camera_ground_xy_heading",
     )
     for key, value in expected.items():
         if config.get(key) != value:

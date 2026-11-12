@@ -33,7 +33,7 @@ class VisionMemo:
             ep, t0 = data.index[index]
             row = data.rows[ep]
             selected = []
-            for eye in ("left", "right"):
+            for eye in data.camera_names:
                 spec = row["images"][eye]
                 ids, _ = image_indices(
                     np.asarray(spec["timestamps"], np.float64),

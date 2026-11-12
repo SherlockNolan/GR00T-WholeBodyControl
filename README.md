@@ -1,3 +1,5 @@
+> Active action head: [one shared GR00T Spatial DiT, RTC15 and single blend-trajectory supervision](workspace_ops/reference_spatial/README.md). Only the frozen VLM differs across GR00T/Psi0/Pi0.5.
+
 > Active Spatial architecture: [camera-heading state62/history10, H45/RTC15](workspace_ops/reference_spatial/README.md). Historical profiles below remain for checkpoint compatibility.
 
 > Active camera Spatial85 history3/image3 physical-loss and demand previous30 profile: [workspace_ops/camera_spatial](workspace_ops/camera_spatial/README.md).

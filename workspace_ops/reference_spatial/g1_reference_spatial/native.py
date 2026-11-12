@@ -1,8 +1,7 @@
-"""Original native VLM/decoder pairs with the common camera Spatial contract.
+"""Frozen native VLMs with one identical GR00T Spatial DiT/RTC action head.
 
-Psi0 keeps its ActionTransformerModel; Pi0.5 keeps the native AdaRMS Gemma
-expert attending to frozen per-layer PaliGemma prefix K/V. No GR00T DiT is
-instantiated for either. Strict loaders reject absent or mismatched trunks.
+Psi0 ActionTransformer and Pi0.5 action-expert weights are not loaded. Native
+VLM processing is preserved, including OpenPI's frozen language implementation.
 """
 
 import json
@@ -15,78 +14,38 @@ from transformers import AutoConfig, PretrainedConfig, PreTrainedModel
 from transformers.feature_extraction_utils import BatchFeature
 
 from .geometry import CONTRACT
-from .native_heads import Pi05SpatialHead, Psi0SpatialHead
-from .native_io import NativeProcessor, _language, load_subset, native_config
+from .head_factory import create_shared_action_head
+from .native_io import NativeProcessor, _language, load_subset, native_config, tensors
 
 
 class CameraNativeConfig(PretrainedConfig):
-    model_type = "g1_reference_spatial_native_v1"
+    model_type = "g1_reference_spatial_shared_dit_v2"
 
-    def __init__(self, backbone_kind="psi0", vlm_config=None, native_head_config=None, **kwargs):
-        expected = dict(
-            g1_reference_spatial_contract=CONTRACT.to_dict(),
-            max_state_dim=62,
-            state_history_length=CONTRACT.state_frames,
-            max_action_dim=62,
-            action_horizon=45,
-            num_inference_timesteps=4,
-            g1_spatial_previous_chunk_horizon=30,
-            g1_spatial_rtc_enabled=True,
-        )
-        for key, value in expected.items():
-            if key in kwargs and kwargs[key] != value:
-                raise ValueError(f"Incompatible camera Spatial config: {key}")
-        # Reuse the exact active RTC/loss hyperparameters; only native width,
-        # transformer family and frozen-VLM processing differ.
+    def __init__(self, backbone_kind="psi0", vlm_config=None, **kwargs):
+        if backbone_kind not in ("psi0", "pi05"):
+            raise ValueError("Expected Psi0 or Pi0.5 VLM")
+        if "native_head_config" in kwargs:
+            raise ValueError("Legacy native action decoder is incompatible with the shared DiT")
         common = json.loads((Path(__file__).parents[1] / "rtc_native_config.json").read_text())
-        for key in [
-            "model_type",
-            "architectures",
-            "backbone_config",
-            "_name_or_path",
-            "dtype",
-            "torch_dtype",
-        ]:
+        for key in ("model_type", "architectures", "_name_or_path"):
             common.pop(key, None)
-        native_h = native_head_config or default_head(backbone_kind)
-        width = int(native_h["width"])
-        vlm_width = int((vlm_config or {}).get("text_config", {}).get("hidden_size", 2048))
-        common.update(
-            hidden_size=width,
-            input_embedding_dim=width,
-            backbone_embedding_dim=vlm_width,
-            use_alternate_vl_dit=False,
-            use_vlln=False,
-            vl_self_attention_cfg={"num_layers": 0},
-            max_num_embodiments=1,
-            tune_vlln=False,
-            diffusion_model_cfg={
-                "native_decoder": backbone_kind,
-                "num_layers": native_h.get(
-                    "layers", native_h.get("expert_config", {}).get("num_hidden_layers")
-                ),
-            },
-        )
         common.update(kwargs)
+        for key, expected in dict(
+            max_state_dim=62, state_history_length=10, max_action_dim=62, action_horizon=45
+        ).items():
+            if common[key] != expected:
+                raise ValueError(f"Wrong shared action-head ABI: {key}")
+        if (
+            common["g1_shared_action_head_architecture"] != "gr00t_spatial_dit_v1"
+            or not common["use_alternate_vl_dit"]
+        ):
+            raise ValueError("All VLM adapters require the same GR00T AlternateVLDiT")
         super().__init__(**common)
-        if backbone_kind not in ["psi0", "pi05"]:
-            raise ValueError("Unknown native backbone")
         self.backbone_kind = backbone_kind
         self.vlm_config = vlm_config or {}
-        self.native_head_config = native_head_config or default_head(backbone_kind)
         self.g1_reference_spatial_contract = CONTRACT.to_dict()
-        self.g1_spatial_rotation_base_noise_std_rad = 0.5
-        self.g1_spatial_rotation_flow_reference = "identity"
         self.use_g1_reference_spatial_head = True
         self.use_g1_workhorse_head = False
-        self.max_state_dim = 62
-        self.state_history_length = CONTRACT.state_frames
-        self.max_action_dim = 62
-        self.action_horizon = 45
-        self.num_inference_timesteps = 4
-        self.g1_spatial_previous_chunk_conditioning = True
-        self.g1_spatial_previous_chunk_horizon = 30
-        self.g1_spatial_rtc_enabled = True
 
 
 class CameraNativeModel(PreTrainedModel):
@@ -103,7 +62,6 @@ class CameraNativeModel(PreTrainedModel):
             from transformers import Qwen3VLForConditionalGeneration
 
             self.vlm = Qwen3VLForConditionalGeneration(vconfig)
-            self.action_head = Psi0SpatialHead(config)
         else:
             from transformers import PaliGemmaForConditionalGeneration
 
@@ -127,10 +85,15 @@ class CameraNativeModel(PreTrainedModel):
                 for name, child in list(parent._modules.items()):
                     if child is original_language:
                         parent._modules[name] = native_language
-            self.action_head = Pi05SpatialHead(config)
+        width = int(config.vlm_config["text_config"]["hidden_size"])
+        common_width = int(config.backbone_embedding_dim)
+        self.backbone_adapter = (
+            nn.Identity() if width == common_width else nn.Linear(width, common_width)
+        )
         self.vlm.requires_grad_(False).eval()
         self.collator = None
         self.post_init()
+        self.action_head = create_shared_action_head(config)
 
     def train(self, mode=True):
         super().train(mode)
@@ -139,10 +102,9 @@ class CameraNativeModel(PreTrainedModel):
 
     def finalize_trainable(self):
         self.vlm.requires_grad_(False).eval()
+        self.backbone_adapter.requires_grad_(True)
         self.action_head.float().requires_grad_(True)
         self.action_head.state_encoder.requires_grad_(False)
-        if self.config.backbone_kind == "psi0":
-            self.action_head.native.time_ins_embed.w.requires_grad_(False)
 
     def repair_rotary(self):
         from .qwen_backbone import Qwen3Backbone, _assign_inv_freq, recompute_text_rotary_inv_freq
@@ -154,7 +116,7 @@ class CameraNativeModel(PreTrainedModel):
             shim._reset_vision_rotary_inv_freq(self.vlm.config)
             shim._reset_language_rotary_inv_freq()
         else:
-            for language in [_language(self.vlm), self.action_head.expert]:
+            for language in [_language(self.vlm)]:
                 rotary = language.rotary_emb
                 inv, _ = recompute_text_rotary_inv_freq(rotary, language.config, self.device)
                 _assign_inv_freq(rotary, "inv_freq", inv, persistent=False)
@@ -196,46 +158,50 @@ class CameraNativeModel(PreTrainedModel):
                     use_cache=False,
                     logits_to_keep=torch.empty(0, dtype=torch.long, device=self.device),
                 )
-                return BatchFeature(
-                    data=dict(
-                        backbone_features=result.hidden_states[-1].float(),
-                        backbone_attention_mask=values["attention_mask"].bool(),
-                    )
+                features = result.hidden_states[-1].float()
+                mask = values["attention_mask"].bool()
+                image_mask = values["input_ids"] == self.vlm.config.image_token_id
+            else:
+                images = values.pop("images")
+                language = _language(self.vlm)
+                visual = self.native_image_features(images.flatten(0, 1))
+                visual = visual.reshape(len(images), -1, visual.shape[-1])
+                text = language.embed_tokens(values["input_ids"])
+                text = text * math.sqrt(text.shape[-1])
+                prefix = torch.cat((visual, text), 1)
+                mask = torch.cat(
+                    (
+                        torch.ones(visual.shape[:2], device=self.device, dtype=torch.bool),
+                        values["attention_mask"].bool(),
+                    ),
+                    1,
                 )
-            images = values.pop("images")
-            language = _language(self.vlm)
-            visual = self.native_image_features(images.flatten(0, 1))
-            visual = visual.reshape(len(images), -1, visual.shape[-1])
-            text = language.embed_tokens(values["input_ids"])
-            text = text * math.sqrt(text.shape[-1])
-            features = torch.cat((visual, text), 1)
-            mask = torch.cat(
-                (
-                    torch.ones(visual.shape[:2], device=self.device, dtype=torch.bool),
-                    values["attention_mask"].bool(),
-                ),
-                1,
-            )
-            allowed = mask[:, None, :, None] & mask[:, None, None, :]
-            attention = torch.where(allowed, 0.0, torch.finfo(features.dtype).min).to(
-                features.dtype
-            )
-            # Exactly one frozen native prefix pass per query; the native expert
-            # reads this cache without mutating it on each of four flow steps.
-            result = language(
-                inputs_embeds=features,
-                attention_mask=attention,
-                position_ids=mask.long().cumsum(-1) - 1,
-                use_cache=True,
-                return_dict=True,
-            )
-            return BatchFeature(
-                data=dict(
-                    backbone_features=result.last_hidden_state.float(),
-                    backbone_attention_mask=mask,
-                    prefix_key_values=result.past_key_values,
+                image_mask = torch.cat(
+                    (
+                        torch.ones(visual.shape[:2], device=self.device, dtype=torch.bool),
+                        torch.zeros(text.shape[:2], device=self.device, dtype=torch.bool),
+                    ),
+                    1,
                 )
+                allowed = mask[:, None, :, None] & mask[:, None, None, :]
+                attention = torch.where(allowed, 0.0, torch.finfo(prefix.dtype).min).to(
+                    prefix.dtype
+                )
+                result = language(
+                    inputs_embeds=prefix,
+                    attention_mask=attention,
+                    position_ids=mask.long().cumsum(-1) - 1,
+                    use_cache=False,
+                    return_dict=True,
+                )
+                features = result.last_hidden_state.float()
+        # The optional width bridge is trainable, outside the frozen VLM scope.
+        features = self.backbone_adapter(features)
+        return BatchFeature(
+            data=dict(
+                backbone_features=features, backbone_attention_mask=mask, image_mask=image_mask
             )
+        )
 
     def _head_input(self, inputs):
         return BatchFeature(
@@ -250,58 +216,66 @@ class CameraNativeModel(PreTrainedModel):
         return self.action_head.get_action(self.backbone(inputs), self._head_input(inputs), options)
 
 
-def default_head(kind):
-    if kind == "psi0":
-        return dict(width=1536, spatial_width=1536, layers=6, heads=24, head_dim=64)
+def load_shared_action_head(head, path):
+    """Load GR00T-compatible tensors and require the complete common DiT trunk."""
+    expected = head.state_dict()
+    loaded = set()
+    mismatched = []
+    with torch.no_grad():
+        for name, reader, key in tensors(path):
+            if not name.startswith("action_head."):
+                continue
+            name = name.removeprefix("action_head.")
+            if name not in expected:
+                continue
+            value = reader.get_tensor(key)
+            if value.shape != expected[name].shape:
+                mismatched.append(name)
+                continue
+            expected[name].copy_(value)
+            loaded.add(name)
+    required = {
+        name
+        for name in expected
+        if name.startswith(("model.", "vl_self_attention.", "vlln.", "position_embedding."))
+    }
+    missing = sorted(required - loaded)
+    if missing or not required:
+        raise ValueError(f"Shared GR00T action head not fully loaded: {missing[:8]}")
     return dict(
-        width=1024,
-        spatial_width=1536,
-        expert_config=dict(
-            hidden_size=1024,
-            intermediate_size=4096,
-            num_hidden_layers=18,
-            num_attention_heads=8,
-            num_key_value_heads=1,
-            head_dim=256,
-            vocab_size=257152,
-            hidden_act="gelu_pytorch_tanh",
-        ),
+        source=str(Path(path).resolve()),
+        loaded_tensors=len(loaded),
+        missing_trunk_tensors=[],
+        new_spatial_tensors=sorted(set(expected) - loaded),
+        incompatible_spatial_tensors=mismatched,
+        architecture="gr00t_spatial_dit_v1",
     )
 
 
 def initialize(
-    kind, native_base, processor_path, *, calibration_hash, normalizer_hash, vlm_config_path=None
+    kind,
+    native_base,
+    processor_path,
+    *,
+    calibration_hash,
+    normalizer_hash,
+    vlm_config_path=None,
+    action_head_base=None,
 ):
-    raw = native_config(kind, vlm_config_path)
+    if action_head_base is None:
+        raise ValueError("Supply --action-head-base with the same GR00T checkpoint for all VLMs")
     cfg = CameraNativeConfig(
         backbone_kind=kind,
-        vlm_config=raw,
-        native_head_config=default_head(kind),
+        vlm_config=native_config(kind, vlm_config_path),
         g1_reference_spatial_calibration_sha256=calibration_hash,
         g1_reference_spatial_normalization_sha256=normalizer_hash,
     )
     model = CameraNativeModel(cfg)
     prefixes = ("vlm_model.", "") if kind == "psi0" else ("paligemma_with_expert.paligemma.", "")
-    receipts = dict(vlm=load_subset(model.vlm, native_base, prefixes))
-    if kind == "psi0":
-        # All native transformer/time/view/normalization matrices must load.
-        for name in [
-            "transformer_blocks",
-            "time_ins_embed",
-            "obs_proj.views_proj",
-            "obs_proj.enc_pos",
-            "action_proj_out.adaLN_modulation",
-        ]:
-            part = model.action_head.native.get_submodule(name)
-            receipts[name] = load_subset(part, native_base, ("action_model." + name + ".",))
-    else:
-        receipts["native_gemma_expert"] = load_subset(
-            model.action_head.expert, native_base, ("paligemma_with_expert.gemma_expert.model.",)
-        )
-        for name in ["time_mlp_in", "time_mlp_out"]:
-            receipts[name] = load_subset(
-                model.action_head.get_submodule(name), native_base, (name + ".",)
-            )
+    receipts = dict(
+        vlm=load_subset(model.vlm, native_base, prefixes),
+        shared_action_head=load_shared_action_head(model.action_head, action_head_base),
+    )
     model.repair_rotary()
     model.apply_native_precision()
     model.finalize_trainable()
@@ -311,9 +285,9 @@ def initialize(
         model,
         processor,
         dict(
-            native_action_decoder_retained=True,
+            native_action_decoder_retained=False,
+            shared_gr00t_action_head=True,
             pretrained=receipts,
-            new_spatial_state_previous_action_adapters=True,
             optimizer="fresh",
             contract=CONTRACT.to_dict(),
         ),
@@ -322,12 +296,21 @@ def initialize(
 
 def load_checkpoint(path):
     path = Path(path)
+    raw = json.loads((path / "config.json").read_text())
+    if raw.get("model_type") != CameraNativeConfig.model_type:
+        raise ValueError("Legacy native-decoder checkpoint requires its pinned historical code")
     config = CameraNativeConfig.from_pretrained(str(path), local_files_only=True)
     if config.g1_reference_spatial_contract != CONTRACT.to_dict():
         raise ValueError("Wrong camera Spatial ABI")
-    model = CameraNativeModel.from_pretrained(
-        str(path), config=config, local_files_only=True, torch_dtype=torch.float32
+    model, info = CameraNativeModel.from_pretrained(
+        str(path),
+        config=config,
+        local_files_only=True,
+        torch_dtype=torch.float32,
+        output_loading_info=True,
     )
+    if info["missing_keys"] or info["unexpected_keys"] or info.get("mismatched_keys"):
+        raise ValueError("Incomplete or incompatible shared-head checkpoint")
     model.repair_rotary()
     p = json.loads((path / "camera_spatial_processor.json").read_text())
     processor = NativeProcessor(config.backbone_kind, path, max_length=p["max_length"])
@@ -341,6 +324,8 @@ def load_model(path):
     raw = json.loads((Path(path) / "config.json").read_text())
     if raw.get("model_type") == CameraNativeConfig.model_type:
         return load_checkpoint(path)
+    if raw.get("model_type") == "g1_reference_spatial_native_v1":
+        raise ValueError("Use the pinned historical native-decoder code for this checkpoint")
     if not raw.get("use_g1_reference_spatial_head"):
         raise ValueError("Require current camera-heading62 RTC checkpoint")
     from gr00t.model.gr00t_n1d7.gr00t_n1d7 import Gr00tN1d7

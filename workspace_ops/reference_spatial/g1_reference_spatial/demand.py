@@ -11,6 +11,7 @@ import os
 import time
 from pathlib import Path
 
+from . import quota
 from .dataset import CameraSpatialDataset
 from .feedback import FeedbackClockUnavailable, read_json_retry, save_json
 from .pairs import CameraPairDemandSampler, CameraSpatialQueryPairs
@@ -21,7 +22,7 @@ from .sharded_pair_order import forecast_through, sampling_contract
 def service_lead_shards():
     """Hot producer-only scheduling knob; exact sampled requests never change."""
     path = os.environ.get("CAMERA_PRODUCER_RESOURCE_FILE")
-    value = read_json_retry(path).get("service_lead_shards", 5) if path else 5
+    value = read_json_retry(path).get("service_lead_shards", 2) if path else 2
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 11:
         raise ValueError("Producer service lead must be an integer in[0,11]")
     return value
@@ -66,14 +67,18 @@ class ExactDemandForecast:
             if epoch not in self.signatures:
                 signatures = {}
                 base = epoch * self.steps_per_epoch
-                for pos, (pair, a, b, weight) in enumerate(self.plan(epoch)):
+                plan = self.plan(epoch)
+                quota_mask = (
+                    quota.candidate_mask(self.sampler, plan, epoch) if quota.enabled() else None
+                )
+                for pos, (pair, a, b, weight) in enumerate(plan):
                     if not weight:
                         continue
                     step = base + pos // self.sampler.padded_pairs
                     signatures.setdefault(step, set()).update(
                         (self.data.index[idx][0], round(float(self.data.index[idx][1]), 7))
                         for idx, draw in zip(self.pairs.pairs[pair], (a, b))
-                        if draw < MODEL_PREVIOUS_FRACTION
+                        if (quota_mask[pos] if quota.enabled() else draw < MODEL_PREVIOUS_FRACTION)
                     )
                 self.signatures[epoch] = signatures
             for request in slot["requests"]:
@@ -92,6 +97,12 @@ class ExactDemandForecast:
         for epoch in range(first // self.steps_per_epoch, (last - 1) // self.steps_per_epoch + 1):
             plan = self.plan(epoch)
             base = epoch * self.steps_per_epoch
+            if quota.enabled():
+                for row in quota.requests(self.sampler, plan, epoch, first, last):
+                    key = (row["episode"], round(row["t0"], 7))
+                    if key not in result:
+                        result[key] = row
+                continue
             for step in range(max(first, base), min(last, base + self.steps_per_epoch)):
                 begin = (step - base) * self.sampler.padded_pairs
                 for pair, a, b, weight in plan[begin : begin + self.sampler.padded_pairs]:
@@ -169,7 +180,7 @@ def main():
             published_step=current,
             through_step=min(current + args.lookahead_steps, total),
             lookahead_steps=args.lookahead_steps,
-            model_fraction=MODEL_PREVIOUS_FRACTION,
+            model_fraction=quota.model_limit(),
             query_sampling=profile.get("query_sampling", sampling_contract()),
             through_shards=11,
             requests=rows,

@@ -1,7 +1,7 @@
 """Oct23 native RTC head, measured camera-heading state10x62 and AR feedback.
 
 No additional previous tokens, no residual output, no post-hoc output blending.
-The restored native RTC math and original physical loss coefficients are reused.
+The restored native RTC math uses one blend reference for pose and derivatives.
 """
 
 import torch
@@ -78,7 +78,7 @@ class ReferenceSpatialActionHead(Gr00tN1d7ActionHead):
                 2 * (q[:, 3] * q[:, 2] + q[:, 0] * q[:, 1]),
                 1 - 2 * (q[:, 1].square() + q[:, 2].square()),
             )
-            # Same original cross-query loss, extended only to translate camera Z.
+            # Retain the sampler/cache coordinate metadata; no cross-query loss is evaluated.
             x["g1_spatial_query_anchor_xy_yaw"] = torch.cat((pos, yaw[:, None]), -1)
         return x
 

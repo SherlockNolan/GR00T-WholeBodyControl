@@ -36,7 +36,8 @@ def test_gt_exact_and_AR_only_transition_with_detached_target_and_continuous_rot
         torch.zeros(2, 62),
         torch.ones(2, 62),
     )
-    torch.testing.assert_close(target[0], gt[0], atol=0, rtol=0)
+    torch.testing.assert_close(target[0, :15], prev[0, :15], atol=0, rtol=0)
+    torch.testing.assert_close(target[0, 15:], gt[0, 15:], atol=0, rtol=0)
     torch.testing.assert_close(target[:, 30:], gt[:, 30:], atol=0, rtol=0)
     assert not target.requires_grad and not torch.equal(target[1, 15:29], gt[1, 15:29])
     for start in [0, 15, 29]:

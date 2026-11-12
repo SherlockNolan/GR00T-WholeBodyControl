@@ -7,10 +7,7 @@ import multiprocessing
 import numpy as np
 
 from g1_reference_spatial.augmentation import WorkhorseAugmentationConfig
-from g1_reference_spatial.geometry import (
-    CONTRACT,
-    build_sample,
-)
+from g1_reference_spatial.geometry import CONTRACT, build_sample
 from g1_reference_spatial.history_dataset import WorkhorseDataset
 
 from .augmentation_ref import ReferenceHistoryAugmenter as CameraSpatialAugmenter
@@ -191,9 +188,6 @@ def initialize_camera_spatial(model, *, calibration_sha256, normalization_sha256
     No old optimizer/statistics are resumed across this camera/history change.
     """
     import torch
-    from gr00t.model.modules.g1_reference_spatial import (
-        ReferenceSpatialActionHead as CameraSpatialActionHead,
-    )
 
     config, old = model.config, model.action_head
     config.use_g1_reference_spatial_head = True
@@ -226,10 +220,10 @@ def initialize_camera_spatial(model, *, calibration_sha256, normalization_sha256
     config.g1_spatial_previous_noise_anchor = config.g1_spatial_self_forcing_anchor = False
     config.g1_spatial_visual_history_frames = CONTRACT.image_frames
     config.g1_spatial_state_noise = {}
-    config.g1_spatial_query_anchor_source = "measured_left_camera_heading"
+    config.g1_spatial_query_anchor_source = "measured_left_camera_ground_xy_heading"
     config.g1_spatial_state_body_joint_angles = False
     config.g1_spatial_unified_temporal_max_total_fraction = 0.20
-    config.g1_camera_loss_recipe = "oct23-rtc15-cameraheading62-h10-ar20-v1"
+    config.g1_camera_loss_recipe = "rtc15-single-blend-pose-derivatives-v1"
     config.g1_spatial_rotation_flow_reference = "identity"
     config.state_dropout_prob = (
         0.2  # Retain old Spatial measured-state dropout; previous is never dropped.
@@ -240,9 +234,13 @@ def initialize_camera_spatial(model, *, calibration_sha256, normalization_sha256
     for key, value in native_profile.items():
         if key.startswith("g1_spatial_") or key in ("state_dropout_prob",):
             setattr(config, key, value)
-    config.g1_camera_loss_recipe = "oct23-rtc15-cameraheading62-h10-ar20-v1"
+    config.g1_camera_loss_recipe = "rtc15-single-blend-pose-derivatives-v1"
     config.max_state_dim, config.state_history_length, config.action_horizon = 62, 10, 45
-    head = CameraSpatialActionHead(config).to(device=old.device, dtype=torch.float32)
+    from .head_factory import create_shared_action_head
+    from .trajectory_supervision import configure_supervision
+
+    configure_supervision(config)
+    head = create_shared_action_head(config).to(device=old.device, dtype=torch.float32)
     prior = old.state_dict()
     compatible = {
         k: v

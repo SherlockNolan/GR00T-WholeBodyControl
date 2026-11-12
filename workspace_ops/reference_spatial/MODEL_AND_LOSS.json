@@ -1,5 +1,5 @@
 {
-  "architecture": "g1-cameraheading62-h10-dt02-i3-h45-rtc15-ar20-v1",
+  "architecture": "g1-cameraheading62-groundxy-h10-dt02-i3-h45-rtc15-ar20-v2",
   "state_shape": [
     10,
     62
@@ -27,7 +27,7 @@
   "RTC_prefix": 15,
   "RTC_loss_prefix": false,
   "extra_previous_condition_tokens": 0,
-  "anchor": "current measured left optical camera XYZ and world-horizontal optical+Z heading",
+  "anchor": "current measured left optical camera XY at ground Z=0; optical +Z horizontal yaw; no camera height, roll or pitch",
   "global_query_pairs": 132,
   "global_query_observations": 264,
   "uniform_sampling": true,
@@ -39,13 +39,15 @@
   "min_lr": 0,
   "save_steps": 5000,
   "previous": {
-    "GT": 0.8,
-    "target_causal_model": 0.2,
+    "GT": "fallback plus unselected pairs",
+    "target_causal_model": "runtime quota profile; strict cap50 example",
     "synthetic_noise": 0,
     "dropout": 0,
     "cache_age_limit": 6500,
     "exact_future_demand": true,
-    "coverage_target_not_guarantee": true
+    "coverage_target_not_guarantee": true,
+    "producer_service_lead_shards": 2,
+    "maximum_consumer_fraction": 0.5
   },
   "augmentation": {
     "image_random_walk": false,
@@ -72,20 +74,53 @@
     "measurement_noise_probability": 0.8
   },
   "supervision": {
-    "GT_branch": "original GT exactly",
+    "GT_branch": "GT suffix, actual known RTC prefix is the boundary",
     "AR_branch": "one detached previous-to-GT C2/SO3 trajectory",
-    "ticks_0_14": "unscored RTC",
-    "ticks_15_29": "AR transition or clean GT",
-    "ticks_30_44": "GT",
-    "loss_recipe": "oct23-rtc15-cameraheading62-h10-ar20-v1",
-    "cross_query_cap": 0.2,
-    "empirical_loss_normalization": false
+    "ticks_0_14": "fixed context; no direct loss",
+    "ticks_15_29": "blend pose/rotation and matched first/second derivatives",
+    "ticks_30_44": "GT pose/rotation and matched derivatives",
+    "derivative_stencils": "backward:13/14\u219215 acceleration,14\u219215 velocity,14/15\u219216 acceleration",
+    "cross_query_consistency": false,
+    "special_seam_loss": false,
+    "loss_recipe": "rtc15-single-blend-pose-derivatives-v1",
+    "temporal_cap_final_total": 0.2,
+    "empirical_loss_normalization": false,
+    "primary": {
+      "position": 8.5,
+      "spatial_pair_position": 2.125,
+      "rotation_flow": 1.0,
+      "rotation_endpoint": 0.1,
+      "wrist": 4.0,
+      "finger": 1.0
+    },
+    "temporal": {
+      "g1_spatial_temporal_accel_loss_weight": 0.0,
+      "g1_spatial_temporal_image_dropout_probs": [
+        0.15,
+        0.1,
+        0.0
+      ],
+      "g1_spatial_temporal_position_velocity_loss_weight": 0.002,
+      "g1_spatial_temporal_position_acceleration_loss_weight": 0.001,
+      "g1_spatial_temporal_rotation_velocity_loss_weight": 0.002,
+      "g1_spatial_temporal_rotation_acceleration_loss_weight": 0.001,
+      "g1_spatial_temporal_self_acceleration_loss_weight": 5e-08,
+      "g1_spatial_temporal_position_velocity_tolerance_m_s": 0.1,
+      "g1_spatial_temporal_position_acceleration_tolerance_m_s2": 1.0,
+      "g1_spatial_temporal_rotation_velocity_tolerance_rad_s": 0.35,
+      "g1_spatial_temporal_rotation_acceleration_tolerance_rad_s2": 3.5,
+      "g1_spatial_temporal_warmup_steps": 2000,
+      "g1_spatial_temporal_ramp_steps": 8000
+    },
+    "direct_adjacent_rotation_smoothing": false,
+    "duplicate_relative_rotation_supervision": false
   },
   "validation_boundary": {
-    "GR00T_source": "active frozen H200 statewalk snapshot",
-    "native_decoders": "native Psi0 transformer / native Pi05 Gemma expert; shared exact RTC mechanics",
-    "native_fullsize_GPU_throughput_measured": false,
-    "old_state85_or_workhorse_checkpoints_not_compatible": true
+    "native_VLM_tiny_CPU_forward_backward_reload": true,
+    "head_class_parameter_shapes_and_seed_identical": true,
+    "fullsize_GPU_and_physical_rollout_tested": false,
+    "native_v1_action_decoder_checkpoints_require_pinned_historical_code": true,
+    "running_remote_training_snapshot_unchanged": true
   },
   "known_rotation_limitations": {
     "GT_fullscan_max_adjacent_deg": 10.5535,
@@ -94,5 +129,27 @@
     "AR_candidate_sample_size": 2048,
     "raw_prediction_guard_deg": 90,
     "no_guarantee_all_AR_targets_below30": true
-  }
+  },
+  "compatibility": "New coordinate ABI; rebuild geometry/normalization and feedback namespace; completed70k keeps frozen XYZ code",
+  "action_head": "identical GR00T Spatial AlternateVLDiT for all3 VLMs",
+  "action_head_class": "g1_reference_spatial.rtc_shared.reference.ReferenceSpatialActionHead",
+  "supported_image_shapes": [
+    [
+      3,
+      1,
+      320,
+      320,
+      3
+    ],
+    [
+      3,
+      2,
+      320,
+      320,
+      3
+    ]
+  ],
+  "native_action_decoders": false,
+  "common_head_initialization": "same GR00T base weights and isolated CPU adapter seed42",
+  "previous_encoder": "fixed RTC prefix uses the same action_encoder as generated actions"
 }

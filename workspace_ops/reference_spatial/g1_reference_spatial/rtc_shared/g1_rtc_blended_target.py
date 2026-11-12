@@ -58,6 +58,11 @@ def build_rtc_blended_supervision(actions, physical_gt, prepared, offset, scale)
         if rows.shape != (len(actions),):
             raise ValueError("Transition source must have one flag per query")
         w = w * rows.detach().to(device=w.device, dtype=w.dtype)[:, None, None]
+    # The known prefix is the same fixed boundary in both GT/model branches.
+    # GT rows have no suffix transition, but cannot replace an executed prefix
+    # with unrelated labels when derivative stencils cross13/14→15.
+    prefix_valid = torch.cumprod((valid[:, :15] > 0.5).long(), dim=1).bool()
+    w[:, :15] = prefix_valid[..., None].to(w)
     gt = physical_gt.detach().float()
     prior = gt.clone()
     prior[:, :30] = prev * scl + off

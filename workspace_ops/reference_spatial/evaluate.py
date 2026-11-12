@@ -35,16 +35,9 @@ GROOT = Path(os.environ.get("GROOT_SPATIAL_REPO", str(HERE.parents[1]))).resolve
 POLICY_PYTHON = Path(os.environ.get("G1_EVAL_POLICY_PYTHON", sys.executable))
 POLICY_SERVER = HERE / "serve.py"
 sys.path.insert(0, str(ROBOT))
-from humanoidverse.deploy_gripper import (
-    g1_mujoco_runtime_contract as physics_contract,
-)
-from humanoidverse.deploy_gripper.bottle_grasp_profile import (
-    bottle_grasp_env_defaults,
-)
-from humanoidverse.deploy_gripper.real_deploy_camera import (
-    install_camera,
-    load_profile,
-)
+from humanoidverse.deploy_gripper import g1_mujoco_runtime_contract as physics_contract
+from humanoidverse.deploy_gripper.bottle_grasp_profile import bottle_grasp_env_defaults
+from humanoidverse.deploy_gripper.real_deploy_camera import install_camera, load_profile
 
 REAL_DEPLOY_COLLECTION_RUNTIME_PROFILE = getattr(
     physics_contract,
@@ -52,8 +45,13 @@ REAL_DEPLOY_COLLECTION_RUNTIME_PROFILE = getattr(
     "g1_real_deploy_collection_20260919_v1",
 )
 from g1_reference_spatial.geometry import CONTRACT
-from runtime_contract import validate_camera_profiles, validate_checkpoint
-from runtime_contract import validate_manifest as validate_runtime_manifest
+from runtime_contract import (
+    validate_camera_profiles,
+    validate_checkpoint,
+)
+from runtime_contract import (
+    validate_manifest as validate_runtime_manifest,
+)
 
 STATE_HISTORY, STATE_DIM = CONTRACT.state_frames, CONTRACT.state_dim
 

@@ -135,12 +135,21 @@ class G1CameraSpatialPolicy:
     def predict(self, *, t0, stereo_images, image_times, language):
         if not self.history.rows:
             raise ValueError("Measured history is empty")
+        images = np.asarray(stereo_images)
+        if (
+            images.ndim != 5
+            or images.shape[0] != CONTRACT.image_frames
+            or images.shape[1] not in (1, 2)
+            or images.shape[2:] != (320, 320, 3)
+        ):
+            raise ValueError("Require three genuine mono/stereo320 RGB exposures")
+        views = images.shape[1]
         times = np.asarray(image_times)
         if (
-            times.shape != (CONTRACT.image_frames, 2)
+            times.shape != (CONTRACT.image_frames, views)
             or not np.isfinite(times).all()
             or abs(times[-1, 0] - t0) > 1e-6
-            or (np.abs(times[:, 0] - times[:, 1]) > 0.0200001).any()
+            or (np.abs(times - times[:, :1]) > 0.0200001).any()
         ):
             raise ValueError("Invalid stereo exposure timestamps")
         wanted = np.maximum(

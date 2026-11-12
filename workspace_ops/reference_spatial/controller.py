@@ -41,11 +41,7 @@ for _name, _path in [
         _module.__path__ = [str(_path)]
         sys.modules[_name] = _module
 from g1_reference_spatial.geometry import CONTRACT  # noqa: E402
-from g1_reference_spatial.runtime import (  # noqa: E402
-    WorldChunk,
-    load_camera_calibration,
-    measured_camera_pose,
-)
+from g1_reference_spatial.runtime import WorldChunk, load_camera_calibration, measured_camera_pose  # noqa: E402
 
 
 @dataclass

@@ -29,9 +29,7 @@ if _private_scoring_root.is_dir():
     ROBOT_REPO = _private_scoring_root
 sys.path.insert(0, str(ROBOT_REPO))
 
-from humanoidverse.task_generation.physical_success import (  # noqa: E402
-    evaluate_compiled_task_replay,
-)
+from humanoidverse.task_generation.physical_success import evaluate_compiled_task_replay  # noqa: E402
 
 
 def _latest_rollout_pair(directory: Path) -> tuple[Path | None, Path | None, int]:

@@ -25,21 +25,25 @@ def format_vlm_history(processor, images, language, *, relative_times=None):
     images = np.asarray(images)
     if (
         images.ndim != 5
-        or images.shape[1:] != (2, 320, 320, 3)
+        or images.shape[1] not in (1, 2)
+        or images.shape[2:] != (320, 320, 3)
         or len(images) not in (3, 4)
         or images.dtype != np.uint8
     ):
         raise ValueError("Expected time-major stereo RGB [4,2,320,320,3]")
     if relative_times is None:
         offsets = np.arange(1 - len(images), 1) * CONTRACT.image_period
-        relative_times = np.broadcast_to(offsets[:, None], (len(images), 2))
-    if np.shape(relative_times) != (len(images), 2) or not np.isfinite(relative_times).all():
+        relative_times = np.broadcast_to(offsets[:, None], (len(images), images.shape[1]))
+    if (
+        np.shape(relative_times) != (len(images), images.shape[1])
+        or not np.isfinite(relative_times).all()
+    ):
         raise ValueError("Need finite per-eye relative capture times")
     if hasattr(processor, "format_workhorse_history"):
         return processor.format_workhorse_history(images, language, relative_times)
     frames, content = [], []
     for i in range(len(images)):
-        for eye, name in enumerate(("left", "right")):
+        for eye, name in enumerate(("mono",) if images.shape[1] == 1 else ("left", "right")):
             frame = torch.from_numpy(np.ascontiguousarray(images[i, eye].transpose(2, 0, 1)))
             frames.append(frame)
             content.extend(

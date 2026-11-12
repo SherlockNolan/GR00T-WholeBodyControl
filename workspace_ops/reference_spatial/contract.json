@@ -1,5 +1,5 @@
 {
-  "version": "g1-cameraheading62-h10-dt02-i3-h45-rtc15-ar20-v1",
+  "version": "g1-cameraheading62-groundxy-h10-dt02-i3-h45-rtc15-ar20-v2",
   "state_frames": 10,
   "state_period": 0.02,
   "image_frames": 3,

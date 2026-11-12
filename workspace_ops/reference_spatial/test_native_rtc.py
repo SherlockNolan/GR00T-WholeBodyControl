@@ -1,5 +1,5 @@
 # ruff: noqa: E402
-"""Actual native VLM+expert: common RTC ABI, gradients and save/load parity."""
+"""Actual native VLM + identical GR00T Spatial DiT, backward and save/reload."""
 
 import sys
 from pathlib import Path
@@ -73,22 +73,26 @@ def tiny_config(kind):
             image_token_index=255,
             vocab_size=256,
         ).to_dict()
-    h = dict(width=32, spatial_width=32, layers=2, heads=4, head_dim=8)
-    if kind == "pi05":
-        h["expert_config"] = dict(
-            hidden_size=32,
-            intermediate_size=64,
-            num_hidden_layers=1,
-            num_attention_heads=4,
-            num_key_value_heads=1,
-            head_dim=8,
-            vocab_size=256,
-            hidden_act="gelu_pytorch_tanh",
-        )
     return CameraNativeConfig(
         backbone_kind=kind,
         vlm_config=vlm,
-        native_head_config=h,
+        hidden_size=32,
+        input_embedding_dim=32,
+        backbone_embedding_dim=32,
+        max_num_embodiments=32,
+        use_alternate_vl_dit=True,
+        attend_text_every_n_blocks=2,
+        diffusion_model_cfg=dict(
+            num_attention_heads=4,
+            attention_head_dim=8,
+            output_dim=32,
+            num_layers=2,
+            dropout=0.0,
+            final_dropout=False,
+            interleave_self_attention=True,
+            norm_type="ada_norm",
+        ),
+        vl_self_attention_cfg={"num_layers": 0},
         g1_reference_spatial_calibration_sha256="a" * 64,
         g1_reference_spatial_normalization_sha256="b" * 64,
         attn_dropout=0.0,
@@ -121,7 +125,7 @@ def batch(kind):
         state_valid=torch.ones(1, 10, dtype=torch.bool),
         action=a,
         action_mask=torch.ones_like(a),
-        embodiment_id=torch.zeros(1, dtype=torch.long),
+        embodiment_id=torch.full((1,), 31, dtype=torch.long),
         camera_previous=a[:, :30].clone(),
         camera_previous_valid=torch.ones(1, 30),
         camera_previous_source=torch.tensor([0]),
@@ -140,6 +144,8 @@ def test_native_rtc_full_forward_backward_and_exact_reload(kind, tmp_path):
     model.finalize_trainable()
     model.action_head._g1_spatial_trainer_global_step = 9000
     x = batch(kind)
+    assert type(model.action_head.model).__name__ == "AlternateVLDiT"
+    assert model.action_head.config.max_num_embodiments == 32
     calls = []
 
     def hook(m, args, kw):
@@ -151,11 +157,7 @@ def test_native_rtc_full_forward_backward_and_exact_reload(kind, tmp_path):
     assert torch.isfinite(out["loss"])
     out["loss"].backward()
     assert calls == [55] and all(p.grad is None for p in model.vlm.parameters())
-    trunk = (
-        model.action_head.native.transformer_blocks
-        if kind == "psi0"
-        else model.action_head.expert.layers
-    )
+    trunk = model.action_head.model
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in trunk.parameters())
     assert out["loss_metrics"]["metric/rtc/prefix_steps_mean"] == 15
     # All four inference forwards preserve the actual previous prefix, without GT.
@@ -183,7 +185,10 @@ def test_native_rtc_full_forward_backward_and_exact_reload(kind, tmp_path):
         "previous_segment" in k or "g1_spatial_previous_chunk_encoder" in k
         for k in other.state_dict()
     )
-    assert not any(type(m).__name__ in ["DiT", "AlternateVLDiT"] for m in other.modules())
+    assert type(other.action_head.model).__name__ == "AlternateVLDiT"
+    assert not any(
+        "gemma_expert" in k or ".native.transformer_blocks" in k for k in other.state_dict()
+    )
 
 
 @pytest.mark.parametrize("kind", ["psi0", "pi05"])
@@ -193,12 +198,12 @@ def test_no_GT_prefix_loss_and_native_legacy_ABI_rejected(kind):
         CameraNativeConfig(
             backbone_kind=kind,
             vlm_config=cfg.vlm_config,
-            native_head_config=cfg.native_head_config,
             max_state_dim=85,
         )
     torch.manual_seed(7)
     model = CameraNativeModel(cfg)
     model.train()
+    model.action_head._g1_spatial_trainer_global_step = 10000
     x = batch(kind)
     torch.manual_seed(22)
     before = model(x)["loss"]
@@ -231,6 +236,9 @@ def test_query_pair_native_gradient_and_budget(kind):
     assert torch.isfinite(result["loss"])
     result["loss"].backward()
     assert all(p.grad is None for p in model.vlm.parameters())
+    assert result["loss_metrics"]["metric/temporal/cross_query_enabled"] == 0
+    assert not any(k.startswith("loss/consistency/") for k in result["loss_metrics"])
+    assert result["loss_metrics"]["metric/temporal/fraction"] <= 0.2
     assert any(
         p.grad is not None and p.grad.abs().sum() > 0 for p in model.action_head.parameters()
     )

@@ -1,1 +1,1 @@
-"""Pinned Oct23 RTC mechanics; native backbones supply only the transformer."""
+"""One GR00T Spatial DiT/RTC head for all vision-language backbones."""

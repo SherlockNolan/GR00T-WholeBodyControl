@@ -183,7 +183,9 @@ class NativeProcessor:
                 tags = " ".join(
                     f"t={row['relative_times'][i, eye]:.3f}s {name} camera"
                     for i in range(len(row["relative_times"]))
-                    for eye, name in enumerate(("left", "right"))
+                    for eye, name in enumerate(
+                        ("mono",) if row["images"].shape[1] == 1 else ("left", "right")
+                    )
                 )
                 prompt = f"{tags}. {row['language']}".strip().replace("_", " ").replace("\n", " ")
                 tokens = self.tokenizer.encode(prompt, add_bos=True) + self.tokenizer.encode("\n")

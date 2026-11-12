@@ -162,6 +162,10 @@ class WorkhorseDataset(Dataset):
             json.loads(line) for line in self.manifest_path.read_text().splitlines() if line.strip()
         ]
         self.rows = rows
+        layouts = {tuple(sorted(row["images"])) for row in rows}
+        if len(layouts) != 1 or next(iter(layouts)) not in (("mono",), ("left", "right")):
+            raise ValueError("Need a uniform actual mono or calibrated stereo layout")
+        self.camera_names = next(iter(layouts))
         self.index = []
         for i, row in enumerate(rows):
             if (
@@ -171,9 +175,13 @@ class WorkhorseDataset(Dataset):
                 raise ValueError("Dataset contract/calibration differs from deployment")
             if not row.get("language", "").strip():
                 raise ValueError("Each episode needs the intended task language")
-            if row.get("crop_profile") != "stereo_outer_square_v1":
+            if row.get("crop_profile") != (
+                "recorded_mono320_v1"
+                if self.camera_names == ("mono",)
+                else "stereo_outer_square_v1"
+            ):
                 raise ValueError("Dataset must pin the existing calibrated outer-stereo crop")
-            for eye in ("left", "right"):
+            for eye in self.camera_names:
                 if row["images"][eye].get("physical_eye") != eye:
                     raise ValueError(
                         "Explicit physical eye mapping is required; historical filenames are ambiguous"
@@ -258,7 +266,7 @@ class WorkhorseDataset(Dataset):
             and augmenter.config.image_random_walk
         ):
             for row in self.rows:
-                for eye in ("left", "right"):
+                for eye in self.camera_names:
                     spec = row["images"][eye]
                     depth, parts = spec.get("depth", {}), spec.get("parts", {})
                     validate_depth_source(self.root, depth, len(spec["timestamps"]))
@@ -297,13 +305,15 @@ class WorkhorseDataset(Dataset):
         plan = self.augmenter.plan(rng) if self.augmenter is not None else None
         images, selected_times = [], []
         depths, labels = [], []
-        for eye in ("left", "right"):
+        for eye in self.camera_names:
             spec = row["images"][eye]
             times = np.asarray(spec["timestamps"], np.float64)
             ids, valid = image_indices(
                 times, t0, frames=self.contract.image_frames, period=self.contract.image_period
             )
-            if eye == "left" and not np.isclose(times[ids[-1]], t0, rtol=0, atol=1e-6):
+            if eye == self.camera_names[0] and not np.isclose(
+                times[ids[-1]], t0, rtol=0, atol=1e-6
+            ):
                 raise ValueError("t0 must be the actual newest left image capture time")
             source = self.root / spec["path"]
             if source.suffix == ".npy":
@@ -359,7 +369,10 @@ class WorkhorseDataset(Dataset):
                     )
                     chosen_extra[needed] = extra[ids[needed]]
                     destination.append(chosen_extra)
-        if (np.abs(selected_times[0] - selected_times[1]) > 0.02 + 1e-7).any():
+        if (
+            len(selected_times) == 2
+            and (np.abs(selected_times[0] - selected_times[1]) > 0.02 + 1e-7).any()
+        ):
             raise ValueError("Stereo exposure skew exceeds one control tick")
         images = np.stack(images, axis=1)  # temporal order, then physical L/R
         if self.augmenter is not None:

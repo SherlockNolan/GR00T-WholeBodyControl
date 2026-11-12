@@ -1,49 +1,32 @@
-# Camera-heading Spatial RTC15 — three native backbones
+# One GR00T Spatial DiT with three vision-language backbones
 
-This is the active portable profile. Historical `workspace_ops/camera_spatial` is retained for old checkpoints; its state85/previous-token profile is not this ABI. No job is automatically started by this release.
+The active entry is `workspace_ops/reference_spatial`. GR00T, Psi0 and Pi0.5 use the exact same `g1_reference_spatial.rtc_shared.reference.ReferenceSpatialActionHead` class, AlternateVLDiT, action encoder, state conditioner, Spatial decoder, RTC flow integration and objective. Only the frozen VLM, its native image/token processing and an optional external feature-width bridge differ. Psi0 ActionTransformer and Pi0.5 action-expert weights are not used. The native Gemma implementation remains only inside Pi0.5's frozen VLM.
 
-## Architecture
+Default head:32 DiT blocks,32heads×48dimensions (1536token width),1024output width, common2048 VLM feature width and4VLM self-attention blocks. Ten state tokens plus45 action tokens; no extra previous tokens. Previous and generated actions share the action encoder. Head-only optimization retains the historical frozen unused state_encoder. All3 initialize from the same GR00T action-head checkpoint and an isolated CPU seed42 for new adapters. Missing/incompatible DiT trunk weights are rejected.
 
-Frozen native VLM → native action transformer → shared Spatial pose decoder. GR00T keeps its Spatial DiT, Psi0 keeps its ActionTransformer blocks and time/AdaLN layers, and Pi0.5 keeps its Gemma action expert and AdaRMS/time layers. Native pretrained tensors are loaded strictly; new state/action projections are initialized for this ABI. Old state85 weights cannot be resumed as state62.
+Input state10×62 every20ms; RGB3 genuine historical exposures at−0.6/−0.3/0s, each320×320, mono or stereo. Dataset sampling may use every recorded10Hz exposure. No repeated frames are fabricated as genuine history. External image/camera geometry and state/action packing are common; Pi0.5 keeps its native224 encoder resize internally. Anchor:measured camera XY and optical-forward heading,world Z origin0. Output45×62 at20ms, query period0.3s,4flow integration steps. Aligned previous30 is old[15:45], reexpressed through world coordinates into the current measured anchor; predictions never redefine that anchor.
 
-Inputs: stereo three images per eye at −0.6/−0.3/0 s, external outer-square crops320×320 (left keeps left, right keeps right). Pi0.5 then retains its pretrained encoder224 resize; Psi0 uses its native processor identically in training and serving. Ten measured states at20ms intervals cover −0.18…0 s. State62 = wrist6 + finger14 + six-point XYZ18 + six-point xyzw24. No body23, velocity, repeated pelvis pose or gravity.
+The only supervision trajectory is a detached reference. Actual valid RTC ticks0–14 are fixed boundary context. GT rows use the GT suffix. Causal model-previous rows follow previous at15 and smoothly transition by quintic/SO3 interpolation to GT at29;30–44 remain GT. Previous receives no artificial noise or dropout. Current measured-history walk, wrist/finger sensing noise, state dropout and photometric augmentation retain the admitted settings. Flow latent noise remains distinct from previous/state augmentation.
 
-The anchor is measured left-camera XYZ, with heading from optical +Z projected onto world XY. It retains camera height. Transform measured state, GT and aligned previous into this same anchor; world recovery is `p_world=R_heading*p_local+camera_XYZ`, `q_world=q_heading*q_local`. A model previous does not replace the measured anchor.
+Primary loss is `8.5*(XYZ+.25*same-tick-pair-XYZ)+SO3_flow+.1*SO3_endpoint+4*wrist+finger`, using the same reference and suffix mask. Relative quaternion-increment supervision is disabled to avoid duplicating angular-velocity tracking. All temporal terms compare generated motion with that SAME reference:position velocity/acceleration and SO3 increment velocity/acceleration, plus one optional tiny self-acceleration regularizer on XYZ and wrists (not fingers). Coefficients/scales are explicit in `rtc_native_config.json`; defaults retain.002/.001 velocity/acceleration weights, angular scales.35rad/s and3.5rad/s², and self weight5e-8.
 
-Output45×62 at50Hz: XYZ18 + xyzw24 + wrist/fingers20. Query every15ticks (0.3s). Ten state and45 action tokens; fixed RTC15 is clamped on every flow iteration. There are no additional previous condition tokens. Previous is old[15:45], time-aligned and transported through world coordinates into the new anchor.
+Backward stencils score endpoints15–44 but retain actual RTC13/14 as context. Thus velocity14→15, acceleration13/14→15 and14/15→16 are included. Prefix values/labels never receive gradients. Unknown prefix context and holes are skipped rather than bridged. There is no cross-query prediction agreement objective, previous-only competing target, special seam loss or seam-specific weight curve. Pair batching/shared flow t remain only for the existing sampler/cache protocol and132pairs/264observations.
 
-## Supervision and loss
+All temporal terms share ONE schedule (2000step warmup,8000step smooth ramp) and ONE detached budget: `temporal/(primary+temporal)<=0.20`. The coefficient is detached so clipping does not cancel the temporal gradient. This is a final-total cap, unlike the previous cross-query cap relative to primary. Raw and actual optimized contributions are logged separately as `loss/temporal/*_raw`, `*_weighted` and `metric/temporal/fraction`.
 
-GT branch80% uses exact GT. Target20% causal model-previous branch constructs one detached transition target: ticks15–29 C2 quintic previous→GT, ticks30–44 GT. Quaternion transitions use continuous SO3 log/Exp with sign equivalence; no linear quaternion interpolation. RTC ticks0–14 are excluded from ALL losses, including cold starts and derivative stencils. No extra previous synthetic noise/dropout.
-
-Historical Oct23 physical kernels and coefficients are shared verbatim across backbones: `8.5*(XYZ+.25*relativeXYZ) + SO3_flow + .1*(absolute_SO3²+.05*adjacent_SO3_increment²) + 4*wrist + finger`, plus original small physics regularizer and query-pair world consistency. One historical consistency budget caps auxiliary contribution at20%; no new normalized objective or smoothing penalty. Affine input/action scaling retains physical floors for near-constant channels. See `rtc_native_config.json` for exact coefficients.
-
-Important validation boundary: clean3200-episode supervision audit found max adjacent SO3 10.5535°/20ms and none above30°. A2048-cache sample found four reconstructed candidate transition suffixes above30° (max38.9078°), none above90°; actual SGD consumption was not established. Continuous SO3 removes representation branch flips; this release does not claim every model-derived target is below30° and does not change the active training guard.
-
-## Augmentation
-
-Only historical measured six-point poses receive the shared WORLD SE3 random walk before anchor conversion. Support0.6s/30steps; farthest-support translation RMS10cm, hard cap12cm; rotation cap5°. Ten-state input uses the last9steps without rescaling to10cm. Current geometry/anchor, GT and previous remain clean. Wrist/finger sensing noise: probability0.8, sigma0.01/0.02rad, correlation0.8, clipped3sigma; state dropout0.2.
-
-RGB has no random walk, depth loading or reprojection. Shared brightness0.85–1.15, contrast0.85–1.15 and spatial lighting gradient±0.1 remain; all six images use the same draw. Native encoders preserve their own required processing. Depth assets can remain in source manifests but are not needed by this mode.
-
-## Portable commands
-
-Use repository-native dependencies and a compatible environment: GR00T/Psi0 Transformers4.57, Pi0.5 native adapter Transformers4.53. These are separate environments, not a combined dependency upgrade. Supply pretrained weights, native processor/tokenizer, task assets and data externally; this repository contains source only.
+Use the repository's existing environment; additional common-head dependencies are in `requirements.txt`. Psi0 uses Qwen3-VL-compatible Transformers; Pi0.5 retains its existing native Transformers environment. No model, training data or environment is bundled.
 
 ```bash
 P=workspace_ops/reference_spatial
-python "$P/prepare.py" --source-manifest /data/source.jsonl --output /data/prepared
-python "$P/train.py" --manifest /data/prepared/manifest.jsonl --calibration "$P/calibration/camera_parameters.json" --output /runs/new --prepare-only --camera-spatial
-# GR00T uses its native base export. Psi0 additionally needs --vlm-config /models/qwen3-vl/config.json;
-# Psi0/Pi0.5 need --processor-path pointing to their native processor/tokenizer.
-torchrun --standalone --nproc-per-node=5 "$P/train.py" --manifest /data/prepared/manifest.jsonl --calibration "$P/calibration/camera_parameters.json" --base-model /models/native-base --output /runs/new --camera-spatial --global-batch-size 132 --max-steps 50000 --learning-rate 2e-5 --save-steps 5000 --swanlab-project YOUR_PROJECT --swanlab-run YOUR_RUN
+python "$P/train.py" --prepare-only --manifest /data/manifest.jsonl --calibration /data/camera_parameters.json --output /runs/new
+# GR00T: --base-model is the shared GR00T pretrained checkpoint.
+# Psi0/Pi0.5: --base-model is the native VLM/policy checkpoint; also supply
+# --action-head-base /models/same-gr00t-base --processor-path /models/native-processor
+# Psi0 additionally supplies --vlm-config /models/qwen3-vl/config.json.
+torchrun --standalone --nproc-per-node=5 "$P/train.py" --manifest /data/manifest.jsonl --calibration /data/camera_parameters.json --base-model /models/base --output /runs/new --camera-spatial --global-batch-size 132 --max-steps 50000 --learning-rate 2e-5 --save-steps 5000
 python "$P/serve.py" --model-path /runs/new/checkpoint-50000 --host 127.0.0.1 --port 7967
 ```
 
-The default backbone comes from `backbone.json`. Default training is132 query pairs/264 effective observations, AdamW weight decay7e-5,1000step warmup/cosine→0,save5000/keep3. Five-rank padding contributes zero weight; do not change effective batch. `--feedback-root` and `--feedback-control-root` enable exact finite-future demand generated by `produce_fast_previous.py`; use matching run namespace, checkpoint and demand gates. First5k GT warmup,6500step maximum age.20% is a target; report accepted coverage separately and never relabel stale cache as current.
+The default VLM comes from `backbone.json`. Use spaces between each CLI option and its value (shown explicitly by `--help`). Training stays fresh50k,global132pairs264observations,AdamW weight decay7e-5,1000step LR warmup/cosine to0,save5k/keep3. Injection starts5k, accepts only same-run causal finite-demand entries within6500steps, with GT fallback. Set `CAMERA_PREVIOUS_QUOTA_PROFILE`/`CAMERA_PREVIOUS_CONSUMER_CAP_FILE` to the provided cap50 examples to match the admitted run; lead2 shards and batch256 are the measured GR00T/H200 producer example, not a promise about other VLM memory. Existing producer batching, causal generation and namespace checks are shared.
 
-Producer batching is backbone/memory dependent. `producer_resources.json` is an explicitly enabled GR00T/H200 measurement example, not an automatic native-backbone recommendation. Default CLI microbatch is conservative. Frozen-feature optimizations specific to GR00T are not applied to native Psi0/Pi0.5. Native full-model GPU throughput and physical rollout are not certified by CPU tests.
-
-`prepare_runtime.py`, `runtime_contract.py`, `controller.py`, `evaluate.py` and `run_suite.py` share camera calibration, timestamps, anchor transport and RTC policy. Check their `--help` and explicit runtime/asset arguments before physical evaluation. Load the same processor, normalization and calibration shipped with the trained checkpoint. Ten-point tracker assets/scoring runtime are external dependencies, not fabricated by this package.
-
-CPU tests cover real tiny native VLM/expert forward/backward, frozen-VLM gradients, RTC clamping, prefix exclusion, query pairs, strict save/reload, geometry/SO3 and state-only augmentation. They are not a substitute for full-scale GPU or physical validation.
+Inference and evaluation load the same shared head, normalization, calibration and native processor as training. Old native-decoder checkpoints are rejected by the new native model type instead of silently initializing a different head. Historical profiles and prior Git commits remain available. This publication does not restart or change any already-running H200 training. Tests cover tiny real VLM+DiT backward, prefix retention, derivative boundary gradients, strict loading, save/reload, camera packing and source parity; full-size GPU throughput/physical success requires separate validation.

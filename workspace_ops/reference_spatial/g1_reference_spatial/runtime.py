@@ -24,6 +24,8 @@ def load_camera_calibration(path, *, eye="left"):
         raise ValueError("Require the explicit calibrated optical convention")
     if data.get("extrinsics_parent") != "torso_link; not pelvis or world":
         raise ValueError("Unknown measured camera mount/FK contract")
+    if eye == "left" and set(data["eyes"]) == {"mono"}:
+        eye = "mono"
     transform = np.asarray(data["eyes"][eye]["torso_T_optical"], np.float64)
     if transform.shape != (4, 4) or not np.allclose(transform[3], [0, 0, 0, 1]):
         raise ValueError("Invalid camera extrinsic")

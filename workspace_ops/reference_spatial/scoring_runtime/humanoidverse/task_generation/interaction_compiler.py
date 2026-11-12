@@ -8,13 +8,7 @@ from typing import Any, Mapping
 
 from .interaction_registry import InteractionRegistry
 from .scene_graph import SceneGraph
-from .schemas import (
-    InteractionCall,
-    PhaseType,
-    Pose,
-    Predicate,
-    TaskGenerationError,
-)
+from .schemas import InteractionCall, PhaseType, Pose, Predicate, TaskGenerationError
 from .symbolic_state import SymbolicState
 
 
