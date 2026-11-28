@@ -26,6 +26,8 @@ dependencies = [
     "tyro==0.9.17",
     "click==8.1.8",
     "datasets==3.6.0",
+    # PyArrow 26 requires NumPy 2, but this project pins NumPy 1.26.
+    "pyarrow>=15,<26",
     "cryptography>=46.0.7",
     "einops==0.8.1",
     "gitpython==3.1.50",
@@ -79,9 +81,12 @@ where = ["."]
 include = ["gr00t*"]
 
 [tool.uv]
+# The dGPU wheel bootstrap enables aarch64 after preparing its torchcodec wheel.
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 required-environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "sys_platform == 'linux' and platform_machine == 'aarch64'",
 ]
 
 [tool.uv.sources]
@@ -97,9 +102,6 @@ triton = [
 flash-attn = [
     { url = "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.9cxx11abiTRUE-cp312-cp312-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
     { url = "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.9cxx11abiTRUE-cp312-cp312-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
-]
-torchcodec = [
-    { path = "scripts/deployment/dgpu/wheels/torchcodec-0.8.0-cp312-cp312-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
 ]
 tensorrt-cu12-libs = [
     { index = "nvidia-pypi", marker = "platform_machine == 'x86_64'" },
@@ -166,8 +168,12 @@ lines-after-imports = 2
 section-order = ["future", "standard-library", "third-party", "first-party", "local-folder"]
 
 [[tool.uv.index]]
+name = "aliyun-pypi"
+url = "https://mirrors.aliyun.com/pypi/simple/"
+
+[[tool.uv.index]]
 name = "nvidia-pypi"
-url = "https://pypi.nvidia.com"
+url = "https://pypi.nvidia.cn"
 explicit = true
 
 [[tool.uv.index]]

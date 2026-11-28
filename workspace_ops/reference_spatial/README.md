@@ -33,6 +33,26 @@ Inference and evaluation load the same shared head, normalization, calibration a
 
 ## Train on the ScaleGen Ravenna collection
 
+On the Ravenna host, `bash workspace_ops/reference_spatial/train_ravenna_local.sh`
+starts conversion, CPU preparation and training in order. Each launch without a
+`RUN_DIR` creates `outputs/ravenna-gr00t/<UTC timestamp>_seed42_<8 hex>/` under this
+checkout. The pipeline log is `logs/pipeline.log` and native `checkpoint-*` directories
+are at the run root. Select an existing run explicitly with `RUN_DIR` when rerunning
+its preparation stage.
+
+For SwanLab logging, start the local launcher with `WANDB_MODE=disabled` and
+pass `--swanlab-project spatialvla-ravenna --swanlab-run <run_name>`.
+Use `--logging-steps 1` for per-step training metrics. The launcher places the
+SwanLab files in `metrics/swanlab/` within the run by default.
+
+The SwanLab callback groups metrics into closed-loop task scores, offline action
+quality, optimization, RTC feedback, and performance. The run also keeps
+`metrics/training.jsonl` and its complete terminal log. Publish real evaluation
+results as flat numeric JSON in `metrics/evaluation/offline_action-<step>.json`
+or `metrics/evaluation/closed_loop-<step>.json`. Name each file for the evaluated
+checkpoint step and replace it atomically once the separate evaluator finishes.
+The callback uploads available results at their checkpoint steps during training.
+
 Supply the root of the downloaded collection from BOS, including `dataset_manifest.json`, `rollouts/`, and `rendered/`. Set `SPATIAL_ROOT` and `SCALEGEN_ROOT` to the corresponding checkout paths on the training host. Use the ScaleGen Python environment for conversion and the SpatialVLA training environment for preparation and launch.
 
 ```bash
@@ -51,6 +71,11 @@ SPATIAL_PYTHON="$SPATIAL_ROOT/.venv/bin/python" GLOBAL_PAIRS=32 MAX_STEPS=50000 
 The converter matches each video and camera stream to a verified replay, remaps the original digua paths to the downloaded collection root, and writes a separate portable training view. It center-crops genuine 10 Hz exposures to 320×320 and preserves their timestamps. The query grid is spaced by 0.3 s, with complete histories and 45-tick labels. Use `--limit 8` with a separate output directory for a quick input check.
 
 The default holdout is 5% of whole episodes, stratified by lamp and tray counts, with seed 42. The `prepare` command caches every training query and fits normalization on the training split. `manifest.val.jsonl` is held for separate evaluation. The native trainer's default augmentation and RTC objective are enabled. Its feedback directory is local to the run. The launcher uses the expert previous chunk when no causal model-previous prediction is available. The optional `produce_fast_previous.py` sidecar needs its own measured GPU budget and the same run and prepared manifest.
+
+Dataset validation runs during conversion and preparation. The converter checks
+RGB decoding and geometry before publishing the split manifests. Preparation
+checks and caches every training query. Training consumes the prepared manifest
+and normalization statistics directly.
 
 For a fresh learner, set `BASE_MODEL_DIR` to a compatible local GR00T N1.7 base checkpoint with its processor files. The launcher defaults to GPU 0–7 and 50,000 steps. With 32 global query pairs, each of eight ranks gets four pairs (eight image-history observations). Pass a comma-separated GPU list after `BASE_MODEL_DIR` to select other devices or run a smaller benchmark.
 

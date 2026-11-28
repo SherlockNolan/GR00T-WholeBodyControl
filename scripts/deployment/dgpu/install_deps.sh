@@ -67,7 +67,11 @@ fi
 
 cd "$REPO_ROOT"
 
-echo "Running uv sync (torch==2.7.1+cu128 from pytorch-cu128 index)..."
+if [ "$ARCH" = "aarch64" ]; then
+    bash "$SCRIPT_DIR/bootstrap_wheels.sh"
+fi
+
+echo "Running uv sync..."
 uv sync
 
 echo "Installing package in editable mode..."

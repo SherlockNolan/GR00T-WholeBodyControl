@@ -52,7 +52,6 @@ def main():
     parser.add_argument("--learning-rate", type=float, default=2e-5)
     parser.add_argument("--weight-decay", type=float, default=7e-5)
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--validated-data", type=Path)
     parser.add_argument("--logging-steps", type=int, default=10)
     parser.add_argument("--save-steps", type=int, default=5000)
     parser.add_argument("--augmentation-config", type=Path)
@@ -453,24 +452,6 @@ def main():
             config.g1_spatial_unified_temporal_max_total_fraction = 0.20
     data.processor = processor
     data.normalizer = normalizer
-    # Force actual stereo input decoding before allocating an optimizer/job.
-    if args.validated_data:
-        receipt = json.loads(args.validated_data.read_text())
-        if not (
-            receipt.get("passed")
-            and receipt["manifest_sha256"] == hashlib.sha256(args.manifest.read_bytes()).hexdigest()
-            and receipt["calibration_sha256"] == calibration_hash
-            and receipt["episodes"] == len(data.rows)
-            and receipt["queries"] == len(data)
-        ):
-            raise ValueError("Prepared data receipt does not certify this exact dataset")
-        data[0]
-    else:
-        seen = set()
-        for first, (episode, _) in enumerate(data.index):
-            if episode not in seen:
-                data[first]
-                seen.add(episode)
     if int(os.environ.get("RANK", "0")) == 0:
         (args.output / "architecture_migration.json").write_text(
             json.dumps(migration, indent=2) + "\n"
@@ -558,6 +539,7 @@ def main():
                 )
 
         def on_train_begin(self, arguments, state, control, **kwargs):
+            self.last_time, self.last_step = time.monotonic(), state.global_step
             if args.camera_spatial and data.feedback and state.is_world_process_zero:
                 data.feedback.write_training_step(state.global_step)
             if resume_state is not None:
@@ -605,12 +587,11 @@ def main():
         def on_log(self, arguments, state, control, logs=None, **kwargs):
             if state.is_world_process_zero and logs:
                 now = time.monotonic()
-                values = dict(logs, step=state.global_step)
                 if state.global_step > self.last_step:
-                    values["seconds_per_step"] = (now - self.last_time) / (
-                        state.global_step - self.last_step
-                    )
-                print(json.dumps(values), flush=True)
+                    step_count = state.global_step - self.last_step
+                    logs["seconds_per_step"] = (now - self.last_time) / step_count
+                    logs["steps_in_log_interval"] = step_count
+                print(json.dumps(dict(logs, step=state.global_step)), flush=True)
                 self.last_time, self.last_step = now, state.global_step
 
         def on_save(self, arguments, state, control, **kwargs):
@@ -692,6 +673,18 @@ def main():
             if args.camera_spatial:
                 metrics = dict(outputs.get("loss_metrics", {}))
                 observed = inputs["inputs"]
+                if (
+                    data.feedback is not None
+                    and data.feedback.exact_demand
+                    and not quota.enabled()
+                    and self.state.global_step >= data.feedback.start_step
+                ):
+                    request = observed["camera_feedback_requested"].flatten().float()
+                    source = observed["camera_previous_source"].flatten()
+                    weight = observed.get("camera_sample_weight", torch.ones_like(request))
+                    requested = (request > 0.5).float() * weight.flatten()
+                    metrics["metric/previous/requests_per_batch"] = requested.sum()
+                    metrics["metric/previous/fallbacks_per_batch"] = (requested * (source != 0)).sum()
                 for name in [
                     "applied",
                     "state_walk",
@@ -732,8 +725,20 @@ def main():
                 )
                 # One collective / CPU transfer for the same ordered metrics,
                 # rather than a separate synchronization for every loss term.
-                means = self.accelerator.gather(values[None]).mean(0).cpu().tolist()
-                logs.update(zip(keys, means))
+                gpu = self.accelerator.device.type == "cuda"
+                if gpu:
+                    peak_mib = torch.cuda.max_memory_allocated() / (1024**2)
+                    values = torch.cat((values, values.new_tensor([peak_mib])))
+                gathered = self.accelerator.gather(values[None])
+                logs.update(zip(keys, gathered[:, :len(keys)].mean(0).cpu().tolist()))
+                if gpu:
+                    logs["peak_gpu_allocated_mib"] = gathered[:, -1].max().item()
+                if "metric/previous/requests_per_batch" in logs:
+                    requests = logs["metric/previous/requests_per_batch"] * world_size
+                    fallbacks = logs.pop("metric/previous/fallbacks_per_batch") * world_size
+                    logs["metric/previous/requests_per_batch"] = requests
+                    if requests:
+                        logs["metric/previous/fallback_rate"] = fallbacks / requests
                 if "metric/augmentation/translation_sq" in logs:
                     logs["metric/augmentation/translation_rms_cm"] = (
                         100 * max(0.0, logs["metric/augmentation/translation_sq"]) ** 0.5
@@ -758,10 +763,12 @@ def main():
         )
 
     if args.swanlab_project:
-        from swanlab.integration.transformers import SwanLabCallback
+        from g1_reference_spatial.swanlab_logging import SpatialSwanLabCallback
 
         callbacks.append(
-            SwanLabCallback(project=args.swanlab_project, experiment_name=args.swanlab_run)
+            SpatialSwanLabCallback(
+                project=args.swanlab_project, experiment_name=args.swanlab_run, output=args.output
+            )
         )
     if args.wandb_project:
         from g1_reference_spatial.wandb_logging import make_callback

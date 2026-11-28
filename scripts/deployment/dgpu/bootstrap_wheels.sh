@@ -1,7 +1,5 @@
 #!/bin/bash
-# Build missing aarch64 dGPU wheels before the root pyproject's path sources are
-# resolved by uv sync. Dependency pins are the source of truth; the pyproject
-# path sources are updated to point at the matching generated wheel names.
+# Build the aarch64 torchcodec wheel, then enable aarch64 resolution in uv.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -67,54 +65,38 @@ print(dep_match.group(1))
 PY
 }
 
-update_pyproject_path_source() {
-    python3 - "$PYPROJECT" "$1" "$2" <<'PY'
+configure_aarch64() {
+    python3 - "$PYPROJECT" "$TORCHCODEC_PATH" <<'PY'
 import pathlib
 import re
 import sys
 
 pyproject_path = pathlib.Path(sys.argv[1])
-package = sys.argv[2]
-expected_path = sys.argv[3]
-text = pyproject_path.read_text()
+wheel_path = sys.argv[2]
+original = text = pyproject_path.read_text()
+marker = "sys_platform == 'linux' and platform_machine == 'aarch64'"
 
-source_block_match = re.search(
-    rf"^{re.escape(package)}\s*=\s*\[(.*?)^\]",
-    text,
-    flags=re.MULTILINE | re.DOTALL,
-)
-if source_block_match is None:
-    raise SystemExit(f"ERROR: [tool.uv.sources] entry not found for {package}")
+for setting in ("environments", "required-environments"):
+    block = re.search(rf"^{setting} = \[\n(.*?)^\]", text, re.MULTILINE | re.DOTALL)
+    if block is None:
+        raise SystemExit(f"ERROR: [tool.uv] setting not found: {setting}")
+    if marker not in block[1]:
+        end = block.end(1)
+        text = text[:end] + f'    "{marker}",\n' + text[end:]
 
-block_start, block_end = source_block_match.span(1)
-block = source_block_match.group(1)
+source = f'torchcodec = [\n    {{ path = "{wheel_path}", marker = "{marker}" }},\n]\n'
+block = re.search(r"^torchcodec = \[\n.*?^\]\n", text, re.MULTILINE | re.DOTALL)
+if block is not None:
+    text = text[:block.start()] + source + text[block.end():]
+else:
+    header = "[tool.uv.sources]\n"
+    if header not in text:
+        raise SystemExit("ERROR: [tool.uv.sources] table not found")
+    text = text.replace(header, header + source, 1)
 
-entry_pattern = re.compile(r"\{[^\n]*path\s*=\s*\"([^\"]+)\"[^\n]*\}")
-matches = list(entry_pattern.finditer(block))
-aarch64_matches = [
-    match
-    for match in matches
-    if "platform_machine == 'aarch64'" in match.group(0)
-    and "scripts/deployment/dgpu/wheels/" in match.group(1)
-]
-if len(aarch64_matches) != 1:
-    raise SystemExit(
-        f"ERROR: expected exactly one dGPU aarch64 path source for {package}, "
-        f"found {len(aarch64_matches)}"
-    )
-
-match = aarch64_matches[0]
-current_path = match.group(1)
-if current_path == expected_path:
-    print(f"{package} path source already points to {expected_path}")
-    raise SystemExit(0)
-
-entry = match.group(0)
-updated_entry = entry.replace(f'path = "{current_path}"', f'path = "{expected_path}"')
-updated_block = block[: match.start()] + updated_entry + block[match.end() :]
-updated_text = text[:block_start] + updated_block + text[block_end:]
-pyproject_path.write_text(updated_text)
-print(f"Updated {package} path source: {current_path} -> {expected_path}")
+if text != original:
+    pyproject_path.write_text(text)
+print(f"Configured aarch64 torchcodec source: {wheel_path}")
 PY
 }
 
@@ -136,9 +118,8 @@ TORCHCODEC_PATH="scripts/deployment/dgpu/wheels/$(basename "$TORCHCODEC_WHEEL")"
 echo "Expected dGPU aarch64 wheels from dependency pins:"
 echo "  torchcodec==$TORCHCODEC_VERSION -> $TORCHCODEC_PATH"
 
-update_pyproject_path_source "torchcodec" "$TORCHCODEC_PATH"
-
 if [ "${DGPU_WHEEL_BOOTSTRAP_VALIDATE_ONLY:-0}" = "1" ]; then
+    configure_aarch64
     exit 0
 fi
 
@@ -149,6 +130,7 @@ fi
 
 if [ -f "$TORCHCODEC_WHEEL" ]; then
     echo "Matching dGPU aarch64 torchcodec wheel already exists; skipping source build."
+    configure_aarch64
     exit 0
 fi
 
@@ -235,6 +217,7 @@ build_torchcodec() {
 
 cd "$REPO_ROOT"
 build_torchcodec
+configure_aarch64
 
 echo "dGPU aarch64 wheel bootstrap complete:"
 ls -lh "$TORCHCODEC_WHEEL"

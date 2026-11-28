@@ -26,7 +26,7 @@ if [[ $# -lt 3 || $2 != /* || $3 != /* ]]; then
 fi
 mode=$1
 dataset=$2
-run=$3
+run=$(realpath -m -- "$3")
 shift 3
 python=${SPATIAL_PYTHON:-"$repo/.venv/bin/python"}
 calibration="$dataset/camera_parameters.json"
@@ -91,7 +91,6 @@ case $mode in
             echo "Run the prepare stage first" >&2
             exit 1
         fi
-        sha256sum --check --status "$run/ravenna_source.sha256"
         IFS=, read -ra gpu_list <<< "$gpu_ids"
         declare -A seen
         for gpu in "${gpu_list[@]}"; do
