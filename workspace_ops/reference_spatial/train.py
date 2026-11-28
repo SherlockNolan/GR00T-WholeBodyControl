@@ -58,6 +58,8 @@ def main():
     parser.add_argument("--augmentation-config", type=Path)
     parser.add_argument("--swanlab-project")
     parser.add_argument("--swanlab-run")
+    parser.add_argument("--wandb-project", help="Enable rank-zero W&B metrics")
+    parser.add_argument("--wandb-run")
     parser.add_argument(
         "--no-augmentation", action="store_true", help="Explicit clean baseline for A/B tests"
     )
@@ -760,6 +762,12 @@ def main():
 
         callbacks.append(
             SwanLabCallback(project=args.swanlab_project, experiment_name=args.swanlab_run)
+        )
+    if args.wandb_project:
+        from g1_reference_spatial.wandb_logging import make_callback
+
+        callbacks.append(
+            make_callback(TrainerCallback, project=args.wandb_project, name=args.wandb_run)
         )
     trainer = WorkhorseTrainer(
         model=model,

@@ -30,3 +30,28 @@ python "$P/serve.py" --model-path /runs/new/checkpoint-50000 --host 127.0.0.1 --
 The default VLM comes from `backbone.json`. Use spaces between each CLI option and its value (shown explicitly by `--help`). Training stays fresh50k,global132pairs264observations,AdamW weight decay7e-5,1000step LR warmup/cosine to0,save5k/keep3. Injection starts5k, accepts only same-run causal finite-demand entries within6500steps, with GT fallback. Set `CAMERA_PREVIOUS_QUOTA_PROFILE`/`CAMERA_PREVIOUS_CONSUMER_CAP_FILE` to the provided cap50 examples to match the admitted run; lead2 shards and batch256 are the measured GR00T/H200 producer example, not a promise about other VLM memory. Existing producer batching, causal generation and namespace checks are shared.
 
 Inference and evaluation load the same shared head, normalization, calibration and native processor as training. Old native-decoder checkpoints are rejected by the new native model type instead of silently initializing a different head. Historical profiles and prior Git commits remain available. This publication does not restart or change any already-running H200 training. Tests cover tiny real VLM+DiT backward, prefix retention, derivative boundary gradients, strict loading, save/reload, camera packing and source parity; full-size GPU throughput/physical success requires separate validation.
+
+## Train on the ScaleGen Ravenna collection
+
+Supply the root of the downloaded collection from BOS, including `dataset_manifest.json`, `rollouts/`, and `rendered/`. Set `SPATIAL_ROOT` and `SCALEGEN_ROOT` to the corresponding checkout paths on the training host. Use the ScaleGen Python environment for conversion and the SpatialVLA training environment for preparation and launch.
+
+```bash
+P="$SPATIAL_ROOT/workspace_ops/reference_spatial"
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH="$P" \
+  "$SCALEGEN_ROOT/.venv/bin/python" -m scalegen.tools.pack_ravenna_spatial \
+    --collection "$COLLECTION_DIR" --output "$PACKED_DIR" --workers 4
+
+SPATIAL_PYTHON="$SPATIAL_ROOT/.venv/bin/python" \
+  bash "$P/train_ravenna.sh" prepare "$PACKED_DIR" "$RUN_DIR"
+
+SPATIAL_PYTHON="$SPATIAL_ROOT/.venv/bin/python" GLOBAL_PAIRS=32 MAX_STEPS=50000 \
+  bash "$P/train_ravenna.sh" train "$PACKED_DIR" "$RUN_DIR" "$BASE_MODEL_DIR"
+```
+
+The converter matches each video and camera stream to a verified replay, remaps the original digua paths to the downloaded collection root, and writes a separate portable training view. It center-crops genuine 10 Hz exposures to 320×320 and preserves their timestamps. The query grid is spaced by 0.3 s, with complete histories and 45-tick labels. Use `--limit 8` with a separate output directory for a quick input check.
+
+The default holdout is 5% of whole episodes, stratified by lamp and tray counts, with seed 42. The `prepare` command caches every training query and fits normalization on the training split. `manifest.val.jsonl` is held for separate evaluation. The native trainer's default augmentation and RTC objective are enabled. Its feedback directory is local to the run. The launcher uses the expert previous chunk when no causal model-previous prediction is available. The optional `produce_fast_previous.py` sidecar needs its own measured GPU budget and the same run and prepared manifest.
+
+For a fresh learner, set `BASE_MODEL_DIR` to a compatible local GR00T N1.7 base checkpoint with its processor files. The launcher defaults to GPU 0–7 and 50,000 steps. With 32 global query pairs, each of eight ranks gets four pairs (eight image-history observations). Pass a comma-separated GPU list after `BASE_MODEL_DIR` to select other devices or run a smaller benchmark.
+
+The launcher checks W&B credentials once before starting DDP. Set `WANDB_PROJECT` (default `spatialvla-ravenna`), `WANDB_NAME`, and optionally `WANDB_ENTITY`. It uses `WANDB_API_KEY` or an existing netrc login and switches to offline when the API check fails or times out. Use `WANDB_MODE=offline` to force offline without a probe. Rank zero writes the metrics under the run directory. If W&B initialization or logging fails, the trainer also has `wandb_metrics.jsonl`. Sync an offline W&B run later with `wandb sync "$RUN_DIR/wandb/offline-run-..."`.
