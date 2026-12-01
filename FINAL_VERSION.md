@@ -1,6 +1,6 @@
 # Latest real-deploy action-head profile — 2026-10-31
 
-Current entrypoint: [state85/history3/previous40](workspace_ops/realdeploy_previous40_20261031/README.md).
+Current entrypoint: [state85/history3/previous40](experiments/g1-realdeploy-previous40/README.md).
 It is the completed three-real-task GR00T recipe, adapted to each native backbone.
 RTC and residual output are OFF. Older profiles below remain explicit historical options.
 
@@ -8,7 +8,7 @@ RTC and residual output are OFF. Older profiles below remain explicit historical
 
 # Current Spatial action-head contract — 2026-10-29
 
-Latest entrypoint: [current self-reference adapter](workspace_ops/current_selfref10/README.md).
+Latest entrypoint: [current self-reference adapter](archive/20261129T064933Z_workspace_legacy_58901286/current_selfref10/README.md).
 This selects current state69, hard RTC20, editable20 condition tokens, the cosine
 SO(3) source prior, clean-GT unified temporal objective (≤20% final total loss),
 and10% joint model-history/model-reference-anchor self-forcing. Preserve each
@@ -20,7 +20,7 @@ available for their original checkpoints; they do not select this new recipe.
 # Latest unified Spatial RTC autoregressive training — 2026-10-26
 
 The current recipe is **RTC20 with 12% demand-generated predicted prefixes**.
-The machine-readable [training contract](workspace_ops/rtc_predicted_prefix12/training_contract.json)
+The machine-readable [training contract](archive/20261129T064933Z_workspace_legacy_58901286/rtc_predicted_prefix12/training_contract.json)
 is identical in GR00T, Psi0 and Pi0.5. Each keeps its native pretrained decoder,
 native flow-time direction, normalization and vision encoder internals.
 The shared Spatial action ABI, query pairing, conditioning semantics, masks,
@@ -41,7 +41,7 @@ Keep the6500-optimizer-step age cap and1000-step early refresh. Fresh runs start
 at the first5k checkpoint and ramp through10k. Verify actual injection fraction
 through checkpoint transitions; availability and target fraction are not coverage.
 
-Entrypoints and producer commands: [GR00T adapter guide](workspace_ops/realdeploy_rtc20_20261021/RTC_PREDICTED_PREFIX12.md).
+Entrypoints and producer commands: [GR00T adapter guide](experiments/g1-realdeploy-rtc20/RTC_PREDICTED_PREFIX12.md).
 This publication starts no jobs and includes no checkpoints or datasets.
 
 2026-10-26 publication includes the GR00T explicit-prefix startup validation fix
@@ -60,7 +60,7 @@ This branch preserves historical implementations but the current trained recipe
 is **RTC20**. The default historical baseline uses demonstrated prefixes;
 the owner-selected2026-10-23 opt-in adds12% fresh demand-generated prediction
 prefixes, using the same RTC action tokens (no extra conditioning tokens).
-See `workspace_ops/realdeploy_rtc20_20261021/RTC_PREDICTED_PREFIX12.md`.
+See `experiments/g1-realdeploy-rtc20/RTC_PREDICTED_PREFIX12.md`.
 
 - Right-eye centered-square camera input at 320×320; three image query frames.
 - Current-only state27: wrist6 + finger14 + measured pelvis position3 and
@@ -85,7 +85,7 @@ The decoded-video cache in `gr00t/utils/decoded_video_cache.py` is **I/O only**:
 it accelerates pixel reading and never creates or injects model predictions.
 
 Verified RTC config, tests, original host profiles and historical transition
-notes: `workspace_ops/realdeploy_rtc20_20261021/`. Historical launchers are not
+notes: `experiments/g1-realdeploy-rtc20/`. Historical launchers are not
 generic new-run defaults: do not launch old predicted-previous producers or
 source old non-RTC profiles. Generic model dataclass defaults remain backward
 compatible; use the verified RTC configuration explicitly.

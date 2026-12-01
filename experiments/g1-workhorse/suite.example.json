@@ -1,0 +1,17 @@
+{
+  "note": "Replace with existing immutable prepared scenes. Do not call a training-scene diagnosis unseen generalization.",
+  "stereo_profiles": {
+    "ego_left": "/YOUR/REPO/experiments/g1-workhorse/calibration/camera_left_outer320.json",
+    "ego_right": "/YOUR/REPO/experiments/g1-workhorse/calibration/camera_right_outer320.json"
+  },
+  "cases": [
+    {
+      "case_id": "left_scene01_seed01",
+      "task_id": 1,
+      "task_semantic": "left_coke_green_box",
+      "prepared_manifest": "/data/eval/scenes/left_scene01/prepared_task.json",
+      "policy_seed": 2026110400,
+      "open_container_profile": "/YOUR/REPO/experiments/g1-closed-loop-previous40/cameras/majority_profile.json"
+    }
+  ]
+}

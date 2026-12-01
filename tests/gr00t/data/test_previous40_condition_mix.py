@@ -18,7 +18,7 @@ sys.modules.setdefault("gr00t.model", package)
 
 def fixture():
     spec = importlib.util.spec_from_file_location(
-        "old_rtc_fixture", ROOT / "workspace_ops/realdeploy_rtc20_20261021/test_rtc20.py"
+        "old_rtc_fixture", ROOT / "experiments/g1-realdeploy-rtc20/test_rtc20.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

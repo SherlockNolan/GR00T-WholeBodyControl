@@ -200,7 +200,7 @@ def test_real_head_unified_forward_backward_and_inference(
 
     torch.manual_seed(527)
     spec = importlib.util.spec_from_file_location(
-        "rtc_fixture", ROOT / "workspace_ops/realdeploy_rtc20_20261021/test_rtc20.py"
+        "rtc_fixture", ROOT / "experiments/g1-realdeploy-rtc20/test_rtc20.py"
     )
     fixture_module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture_module)

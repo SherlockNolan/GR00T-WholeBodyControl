@@ -151,7 +151,7 @@ def test_full40_prediction_injection_targets_unchanged():
 
 
 def head_fixture():
-    m = load_fixture("workspace_ops/realdeploy_rtc20_20261021/test_rtc20.py", "rtc_head_fixture")
+    m = load_fixture("experiments/g1-realdeploy-rtc20/test_rtc20.py", "rtc_head_fixture")
     head, inp, back = m.tiny_head(prefix_source="mixed_predicted")
     head.config.g1_spatial_rtc_soft_overlap = True
     for name, value in dict(

@@ -16,8 +16,8 @@ export TRAIN_RTC_ENABLED=0 TRAIN_RTC_PREDICTED_PREFIX=0 TRAIN_PREVIOUS_INJECTION
 export TRAIN_MICRO_GLOBAL_BATCH_SIZE=132 TRAIN_GRADIENT_ACCUMULATION_STEPS=1
 export TRAIN_STATE_NOISE_JSON='{"probability":0.8,"position_std_m":0.01,"rotation_std_rad":0.02,"wrist_std_rad":0.01,"finger_std_rad":0.02,"clip_std":3.0}'
 mkdir -p "$ROOT"
-source "$REPO/workspace_ops/realdeploy_rtc20_20261021/h200_profiles/training_env600.sh"
-source "$REPO/workspace_ops/realdeploy_previous40_20261031/profile.env"
+source "$REPO/experiments/g1-realdeploy-rtc20/h200_profiles/training_env600.sh"
+source "$REPO/experiments/g1-realdeploy-previous40/profile.env"
 export SAVE_STEPS=5000 SAVE_TOTAL_LIMIT=3 GROOT_OPTIMIZER=adamw_torch_fused
 export GROOT_RESUME_ACTION_HEAD_FROM_FULL=0
 unset GROOT_RESUME_TAIL_ORIGIN_STEP GROOT_RESUME_TAIL_INITIAL_LR GROOT_RESUME_TAIL_MIN_LR

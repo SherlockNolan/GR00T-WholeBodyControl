@@ -55,11 +55,36 @@ tests/              # pytest suite (markers: gpu, not gpu)
 getting_started/    # User-facing guides and notebooks
 ```
 
-Ravenna runs created by `workspace_ops/reference_spatial/train_ravenna_local.sh` live under
-`outputs/ravenna-gr00t/<UTC timestamp>_seed42_<8 hex>/`. The pipeline log is
-`logs/pipeline.log` within the run. The trainer writes native `checkpoint-*` directories
-at the run root, where its resume and feedback code expects them. See the
-[Ravenna launch instructions](workspace_ops/reference_spatial/README.md#train-on-the-scalegen-ravenna-collection).
+### Ravenna SpatialVLA
+
+- `gr00t/` is the upstream package. `src/g1_reference_spatial/` is the installed SpatialVLA
+  package and preserves its import name for ScaleGen and existing checkpoints.
+- `experiments/ravenna-gr00t/configs/` owns the experiment defaults and RTC feedback
+  profiles. The launcher applies TOML defaults, then environment overrides, then CLI
+  overrides. `scripts/ravenna.sh` is the launch entry point. ScaleGen owns raw collection
+  conversion. The `prepare` stage owns geometry validation and fitting normalization.
+- Ravenna uses the root uv environment with the `ravenna` extra for SwanLab. Keep large
+  datasets in the configured shared data directory and use an ignored `datasets` symlink
+  when needed.
+- A new Run lives at `outputs/ravenna-gr00t/<UTC timestamp>_seed42_<8 hex>/`. Keep the
+  native `checkpoint-*` directories at the Run root, where saving and resume expect them.
+  Store configuration and provenance in `config.yaml` and `metadata.json`, human-readable
+  logs in `logs/`, and numeric records in `metrics/`. Use `docs/checkpoints.md` when
+  designating a checkpoint for future reference and record its native path.
+- Keep temporary checks under `scratch/` and their outputs under `outputs/_checks/`.
+  Use `outputs/_analysis/` for analysis runs, and create `artifacts/` or `results/` for
+  curated deliverables as needed. Preserve historical Run paths.
+- `experiments/g1-bottle-to-box/` owns the stereo bottle-to-box evaluator and
+  its runtime overlay. `experiments/g1-camera-spatial/`,
+  `experiments/g1-workhorse/` and `experiments/g1-closed-loop-previous40/` keep their
+  experiment-specific runners, tests and pinned resources. Existing real-deploy
+  examples use profiles under `experiments/g1-realdeploy-*/`.
+- `configs/algorithm/spatial_action_head.json` records the shared head contract and
+  implementation locations. Retired H200 material is indexed in the
+  [archive batch](archive/20261129T064933Z_workspace_legacy_58901286/README.md).
+- Use `python -m g1_reference_spatial.serve` for shared reference-Spatial inference.
+  See the [Ravenna experiment](experiments/ravenna-gr00t/README.md) for the local
+  training workflow and checkpoint reuse.
 
 ## Key entry points
 

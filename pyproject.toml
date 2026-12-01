@@ -61,6 +61,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ravenna = ["swanlab"]
 dev = [
     "boto3",
     "ruff",
@@ -77,8 +78,11 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["gr00t*"]
+where = [".", "src"]
+include = ["gr00t*", "g1_reference_spatial*"]
+
+[tool.setuptools.package-data]
+g1_reference_spatial = ["backbone.json", "rtc_native_config.json"]
 
 [tool.uv]
 # The dGPU wheel bootstrap enables aarch64 after preparing its torchcodec wheel.
@@ -132,7 +136,7 @@ junit_duration_report = "total"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["gr00t"]
+src = ["gr00t", "src"]
 exclude = [
     "__pycache__",
     ".git",

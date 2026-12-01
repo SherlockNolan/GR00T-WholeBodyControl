@@ -1,0 +1,11 @@
+gpu_ids = "0,1,2,3,4,5,6,7"
+global_query_pairs = 128
+max_steps = 50000
+save_steps = 5000
+learning_rate = 2e-5
+weight_decay = 7e-5
+data_workers = 0
+pack_workers = 4
+prep_workers = 4
+logging_steps = 1
+swanlab_project = "spatialvla-ravenna"

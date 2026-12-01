@@ -221,7 +221,7 @@ class RTCPrefixTests(unittest.TestCase):
                 )
 
     def test_actual_profile_enables12_percent_rtc_without_eager_injection(self):
-        profile = ROOT / "workspace_ops/realdeploy_rtc20_20261021/h200_profiles/training_env600.sh"
+        profile = ROOT / "experiments/g1-realdeploy-rtc20/h200_profiles/training_env600.sh"
         keys = [
             "G1_SPATIAL_RTC_ENABLED",
             "G1_SPATIAL_RTC_PREDICTED_PREFIX",

@@ -16,6 +16,10 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# Local datasets and checks
+/datasets
+/scratch/
+
 # ML / experiment outputs
 wandb/
 outputs/
